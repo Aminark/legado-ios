@@ -45,4 +45,12 @@ struct JSONPathEvaluatorTests {
         #expect(try evaluator.evaluate(path: "$.store.books[?(@.title =~ /a|b/i)].title", in: fixture).map(\.stringValue) == ["A", "B"])
         #expect(try evaluator.evaluate(path: "$.store.books[?(@.title != $.title && (@.price == 10 || @.price == 30))].title", in: fixture).map(\.stringValue) == ["A", "C"])
     }
+
+    @Test func rejectsTrailingRecursiveDescentWithoutCrashing() throws {
+        for invalid in ["$..", "$.store.."] {
+            #expect(throws: RuleEngineError.self) {
+                _ = try evaluator.evaluate(path: invalid, in: fixture)
+            }
+        }
+    }
 }

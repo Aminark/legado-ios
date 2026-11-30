@@ -9,6 +9,7 @@ public struct RuleExecutionContext: Sendable {
     var replacesEachListItem = false
     var isGeneratingExploreKinds = false
     var cancellation: RuleExecutionCancellation?
+    var requestTimeout: TimeInterval?
 
     func checkCancellation() throws {
         try cancellation?.check()
@@ -55,9 +56,36 @@ public struct RuleExecutionContext: Sendable {
 final class RuleExecutionCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    func cancel() { lock.withLock { cancelled = true } }
+    private var handlers: [UUID: @Sendable () -> Void] = [:]
+
+    func cancel() {
+        let pending: [@Sendable () -> Void] = lock.withLock {
+            guard !cancelled else { return [] }
+            cancelled = true
+            let values = Array(handlers.values)
+            handlers.removeAll()
+            return values
+        }
+        for handler in pending { handler() }
+    }
+
     func check() throws {
         if lock.withLock({ cancelled }) { throw CancellationError() }
+    }
+
+    func addHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        let alreadyCancelled: Bool = lock.withLock {
+            if cancelled { return true }
+            handlers[id] = handler
+            return false
+        }
+        if alreadyCancelled { handler() }
+        return id
+    }
+
+    func removeHandler(_ id: UUID) {
+        lock.withLock { _ = handlers.removeValue(forKey: id) }
     }
 }
 
@@ -70,14 +98,15 @@ public struct JavaScriptRuleResult: Sendable {
 /// JavaScript's synchronous network bridges can block. Keep those calls off
 /// Swift's cooperative executor and off shared actors such as the cookie policy.
 enum RuleExecutionWorker {
-    private static let rulePool = RuleExecutionThreadPool()
+    private static let rulePool = RuleExecutionThreadPool(namePrefix: "Legado.RuleWorker")
+    private static let scriptPool = RuleExecutionThreadPool(namePrefix: "Legado.ScriptWorker")
+
+    static var isCurrentWorker: Bool { RuleExecutionThreadPool.isCurrentWorker }
 
     static func run<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
         try Task.checkCancellation()
         let result = try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try operation() })
-            }
+            scriptPool.submit { continuation.resume(with: Result { try operation() }) }
         }
         try Task.checkCancellation()
         return result
@@ -105,30 +134,86 @@ enum RuleExecutionWorker {
         ready.wait()
         return try lock.withLock { try output!.get() }
     }
+
+    static func withVirtualMachine<Value>(_ operation: (JSVirtualMachine) throws -> Value) rethrows -> Value {
+        try RuleExecutionThreadPool.withVirtualMachine(operation)
+    }
+
+    static func recycleVirtualMachineIfNeeded(force: Bool = false) {
+        RuleExecutionThreadPool.recycleVirtualMachineIfNeeded(force: force)
+    }
 }
 
 /// SwiftSoup and nested JSC calls need more stack than GCD's small default.
 /// A fixed pool bounds memory/thread growth; nested calls reuse their worker.
 private final class RuleExecutionThreadPool: @unchecked Sendable {
+    private final class WorkerVMState {
+        var virtualMachine: JSVirtualMachine?
+        var evaluations = 0
+        var activeDepth = 0
+    }
+
     private static let marker = "Legado.RuleExecutionWorker"
+    private static let vmStateKey = "Legado.RuleExecutionWorker.VMState"
+    private static let vmRecycleThreshold = 64
+
     static var isCurrentWorker: Bool { Thread.current.threadDictionary[marker] as? Bool == true }
+
+    static func withVirtualMachine<Value>(_ operation: (JSVirtualMachine) throws -> Value) rethrows -> Value {
+        guard let state = Thread.current.threadDictionary[vmStateKey] as? WorkerVMState else {
+            return try autoreleasepool {
+                try operation(JSVirtualMachine())
+            }
+        }
+        let vm: JSVirtualMachine
+        if let existing = state.virtualMachine {
+            vm = existing
+        } else {
+            vm = JSVirtualMachine()
+            state.virtualMachine = vm
+            state.evaluations = 0
+        }
+        state.activeDepth += 1
+        state.evaluations += 1
+        defer { state.activeDepth -= 1 }
+        return try autoreleasepool {
+            try operation(vm)
+        }
+    }
+
+    static func recycleVirtualMachineIfNeeded(force: Bool = false) {
+        guard let state = Thread.current.threadDictionary[vmStateKey] as? WorkerVMState,
+              state.activeDepth == 0,
+              state.virtualMachine != nil,
+              force || state.evaluations >= vmRecycleThreshold else { return }
+        autoreleasepool {
+            state.virtualMachine = nil
+            state.evaluations = 0
+        }
+    }
+
     private let condition = NSCondition()
     private var jobs: [@Sendable () -> Void] = []
     private var threads: [Thread] = []
 
-    init() {
+    init(namePrefix: String) {
         for index in 0..<min(max(ProcessInfo.processInfo.activeProcessorCount, 2), 8) {
             let thread = Thread { [self] in
                 Thread.current.threadDictionary[Self.marker] = true
+                Thread.current.threadDictionary[Self.vmStateKey] = WorkerVMState()
                 while true {
                     condition.lock()
                     while jobs.isEmpty { condition.wait() }
                     let job = jobs.removeFirst()
                     condition.unlock()
                     autoreleasepool { job() }
+                    condition.lock()
+                    let isIdle = jobs.isEmpty
+                    condition.unlock()
+                    Self.recycleVirtualMachineIfNeeded(force: isIdle)
                 }
             }
-            thread.name = "Legado.RuleWorker.\(index)"
+            thread.name = "\(namePrefix).\(index)"
             thread.qualityOfService = .userInitiated
             thread.stackSize = 8 * 1_024 * 1_024
             threads.append(thread)
@@ -156,17 +241,24 @@ public final class SynchronousJavaScriptNetworkLoader: JavaScriptRedirectNetwork
     public init() {}
 
     public func load(_ request: URLRequest) throws -> HTTPResponse {
-        try load(request, followRedirects: true)
+        try load(request, followRedirects: true, cancellation: nil)
     }
 
     public func load(_ original: URLRequest, followRedirects: Bool) throws -> HTTPResponse {
+        try load(original, followRedirects: followRedirects, cancellation: nil)
+    }
+
+    func load(
+        _ original: URLRequest,
+        followRedirects: Bool,
+        cancellation: RuleExecutionCancellation?
+    ) throws -> HTTPResponse {
+        try cancellation?.check()
         let settings = ApplicationSettingsStore.shared.settings
         let request = settings.configure(original)
         let address = try ApplicationSettingsStore.shared.hostsMap(for: settings)[request.url?.host?.lowercased() ?? ""]
         if followRedirects || (settings.proxy.isEmpty && address != nil) {
-            let semaphore = DispatchSemaphore(value: 0)
-            let lock = NSLock()
-            nonisolated(unsafe) var result: Result<HTTPResponse, Error>?
+            let signal = BlockingRequestSignal<HTTPResponse>()
             // The synchronous JS caller waits for this request. Detached tasks
             // otherwise default to medium priority and cause priority inversion
             // during interactive search/source switching.
@@ -179,15 +271,19 @@ public final class SynchronousJavaScriptNetworkLoader: JavaScriptRedirectNetwork
                     value = .success(response)
                 } catch HTTPClientError.statusResponse(let response) { value = .success(response) }
                 catch { value = .failure(error) }
-                lock.withLock { result = value }
-                semaphore.signal()
+                signal.complete(value)
             }
-            guard semaphore.wait(timeout: .now() + max(1, request.timeoutInterval) + 1) == .success else {
+            let cancelToken = cancellation?.addHandler {
+                task.cancel()
+                signal.complete(.failure(CancellationError()))
+            }
+            defer { if let cancelToken { cancellation?.removeHandler(cancelToken) } }
+            let timeout = min(max(request.timeoutInterval, 1), 180)
+            guard signal.wait(timeout: timeout + 1) else {
                 task.cancel()
                 throw URLError(.timedOut)
             }
-            lock.lock(); let value = result; lock.unlock()
-            return try value?.get() ?? { throw HTTPClientError.nonHTTPResponse }()
+            return try signal.result().get()
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .always
@@ -201,7 +297,7 @@ public final class SynchronousJavaScriptNetworkLoader: JavaScriptRedirectNetwork
         defer { session.finishTasksAndInvalidate() }
         let started = Date()
         do {
-            let response = try load(request, session: session)
+            let response = try load(request, session: session, cancellation: cancellation)
             DiagnosticLog.shared.network(request, status: response.statusCode, startedAt: started)
             return response
         } catch {
@@ -210,10 +306,13 @@ public final class SynchronousJavaScriptNetworkLoader: JavaScriptRedirectNetwork
         }
     }
 
-    private func load(_ request: URLRequest, session: URLSession) throws -> HTTPResponse {
-        let semaphore = DispatchSemaphore(value: 0)
-        let lock = NSLock()
-        nonisolated(unsafe) var output: Result<HTTPResponse, Error>?
+    private func load(
+        _ request: URLRequest,
+        session: URLSession,
+        cancellation: RuleExecutionCancellation?
+    ) throws -> HTTPResponse {
+        try cancellation?.check()
+        let signal = BlockingRequestSignal<HTTPResponse>()
         let task = session.dataTask(with: request) { data, response, error in
             let result: Result<HTTPResponse, Error>
             if let error {
@@ -230,21 +329,43 @@ public final class SynchronousJavaScriptNetworkLoader: JavaScriptRedirectNetwork
             } else {
                 result = .failure(HTTPClientError.nonHTTPResponse)
             }
-            lock.lock()
-            output = result
-            lock.unlock()
-            semaphore.signal()
+            signal.complete(result)
         }
+        let cancelToken = cancellation?.addHandler {
+            task.cancel()
+            signal.complete(.failure(CancellationError()))
+        }
+        defer { if let cancelToken { cancellation?.removeHandler(cancelToken) } }
         task.resume()
         let timeout = min(max(request.timeoutInterval, 1), 180)
-        guard semaphore.wait(timeout: .now() + timeout + 1) == .success else {
+        guard signal.wait(timeout: timeout + 1) else {
             task.cancel()
             throw URLError(.timedOut)
         }
-        lock.lock()
-        let result = output
-        lock.unlock()
-        return try result?.get() ?? { throw HTTPClientError.nonHTTPResponse }()
+        return try signal.result().get()
+    }
+}
+
+private final class BlockingRequestSignal<Value: Sendable>: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var stored: Result<Value, Error>?
+
+    func complete(_ value: Result<Value, Error>) {
+        let shouldSignal: Bool = lock.withLock {
+            guard stored == nil else { return false }
+            stored = value
+            return true
+        }
+        if shouldSignal { semaphore.signal() }
+    }
+
+    func wait(timeout: TimeInterval) -> Bool {
+        semaphore.wait(timeout: .now() + timeout) == .success
+    }
+
+    func result() -> Result<Value, Error> {
+        lock.withLock { stored ?? .failure(HTTPClientError.nonHTTPResponse) }
     }
 }
 
@@ -316,8 +437,10 @@ public struct JavaScriptRuleEvaluator: Sendable {
         result: JSONValue,
         executionContext: RuleExecutionContext
     ) throws -> JavaScriptRuleResult {
-        try evaluate(script: script, result: result, executionContext: executionContext,
-                     virtualMachine: JSVirtualMachine(), stringifyResult: false)
+        try RuleExecutionWorker.withVirtualMachine { virtualMachine in
+            try evaluate(script: script, result: result, executionContext: executionContext,
+                         virtualMachine: virtualMachine, stringifyResult: false)
+        }
     }
 
     func settingVariable(_ key: String, value: String, context: RuleExecutionContext) throws -> RuleExecutionContext {
@@ -351,11 +474,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
     ) async throws -> Book {
         try await RuleExecutionWorker.run {
             let variables = book.variable.flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) } ?? [:]
-            let result = try evaluate(
-                script: script + "\n;JSON.stringify(book)", result: .null,
-                executionContext: .init(variables: variables, baseURL: book.bookUrl, source: source, book: book),
-                virtualMachine: JSVirtualMachine(), stringifyResult: false, bookRefresher: refresher
-            )
+            let result = try RuleExecutionWorker.withVirtualMachine { virtualMachine in
+                try evaluate(
+                    script: script + "\n;JSON.stringify(book)", result: .null,
+                    executionContext: .init(variables: variables, baseURL: book.bookUrl, source: source, book: book),
+                    virtualMachine: virtualMachine, stringifyResult: false, bookRefresher: refresher
+                )
+            }
             var updated: Book
             do { updated = try JSONDecoder().decode(Book.self, from: Data(result.value.stringValue.utf8)) }
             catch { throw RuleEngineError.invalidInput(rule: script, expected: "更新前脚本产生了无效书籍字段：\(error.localizedDescription)") }
@@ -1117,8 +1242,9 @@ public struct JavaScriptRuleEvaluator: Sendable {
               let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
             throw RuleEngineError.invalidInput(rule: rawURL, expected: "java.get/head/post URL")
         }
-        let milliseconds = Self.number(timeoutValue) ?? 30_000
-        var request = URLRequest(url: url, timeoutInterval: min(max(milliseconds / 1_000, 1), 180))
+        let baseTimeout = min(max((Self.number(timeoutValue) ?? 30_000) / 1_000, 1), 180)
+        let timeout = executionContext.requestTimeout.map { min(baseTimeout, max($0, 1)) } ?? baseTimeout
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method.uppercased()
         request.httpShouldHandleCookies = executionContext.source?.enabledCookieJar == true
         var requestHeaders = try executionContext.source.map { try BookSourceHeaderResolver().resolve($0) } ?? [:]
@@ -1137,7 +1263,9 @@ public struct JavaScriptRuleEvaluator: Sendable {
             if !merged.isEmpty { request.setValue(merged, forHTTPHeaderField: "Cookie") }
         }
         let response: HTTPResponse
-        if let redirectLoader = networkLoader as? any JavaScriptRedirectNetworkLoading {
+        if let syncLoader = networkLoader as? SynchronousJavaScriptNetworkLoader {
+            response = try syncLoader.load(request, followRedirects: false, cancellation: executionContext.cancellation)
+        } else if let redirectLoader = networkLoader as? any JavaScriptRedirectNetworkLoading {
             response = try redirectLoader.load(request, followRedirects: false)
         } else {
             response = try networkLoader.load(request)
@@ -1170,13 +1298,16 @@ public struct JavaScriptRuleEvaluator: Sendable {
         )
         requestContext.cancellation = executionContext.cancellation
         requestContext.nestedRuleDepth = executionContext.nestedRuleDepth
+        requestContext.requestTimeout = executionContext.requestTimeout
         let prepared = try requestBuilder.prepare(rawURL, context: requestContext, baseURL: base, defaultHeaders: headers)
         if prepared.useWebView {
             throw RuleEngineError.unsupportedRule(rule: rawURL, feature: "JS 内 WKWebView 请求")
         }
         let milliseconds = Self.number(timeoutValue)
-        let timeout = milliseconds.map { min(max($0 / 1_000, 1), 180) }
+        let defaultTimeout = executionContext.requestTimeout
             ?? min(max(Double(source?.respondTime ?? 30_000) / 1_000, 5), 180)
+        let rawTimeout = milliseconds.map { min(max($0 / 1_000, 1), 180) } ?? defaultTimeout
+        let timeout = executionContext.requestTimeout.map { min(rawTimeout, max($0, 1)) } ?? rawTimeout
         var request = prepared.urlRequest(timeout: timeout, handleCookies: source?.enabledCookieJar == true)
         if source?.enabledCookieJar == true {
             let stored = LegadoCookieStore.shared.cookieHeader(for: prepared.url.absoluteString)
@@ -1190,7 +1321,12 @@ public struct JavaScriptRuleEvaluator: Sendable {
         for attempt in 0..<attempts {
             try executionContext.checkCancellation()
             do {
-                var response = try networkLoader.load(request)
+                var response: HTTPResponse
+                if let syncLoader = networkLoader as? SynchronousJavaScriptNetworkLoader {
+                    response = try syncLoader.load(request, followRedirects: true, cancellation: executionContext.cancellation)
+                } else {
+                    response = try networkLoader.load(request)
+                }
                 try executionContext.checkCancellation()
                 response.requestedCharset = prepared.charset
                 response.requestVariables = prepared.variables
@@ -1703,10 +1839,45 @@ public struct JavaScriptRuleEvaluator: Sendable {
     private static func stringify(_ value: Any?) -> String {
         guard let value else { return "" }
         if let value = value as? String { return value }
+        if value is NSDictionary || value is NSArray {
+            if isAcyclicContainer(value),
+               JSONSerialization.isValidJSONObject(value),
+               let data = try? JSONSerialization.data(withJSONObject: value),
+               let string = String(data: data, encoding: .utf8) {
+                return string
+            }
+            return JSONValue.bridge(value).stringValue
+        }
         if JSONSerialization.isValidJSONObject(value),
            let data = try? JSONSerialization.data(withJSONObject: value),
            let string = String(data: data, encoding: .utf8) { return string }
         return String(describing: value)
+    }
+
+    private static func isAcyclicContainer(_ value: Any) -> Bool {
+        var visited = Set<ObjectIdentifier>()
+        var remaining = 10_000
+        func walk(_ node: Any, depth: Int) -> Bool {
+            guard depth < 64, remaining > 0 else { return false }
+            remaining -= 1
+            if let dict = node as? NSDictionary {
+                let id = ObjectIdentifier(dict)
+                guard visited.insert(id).inserted else { return false }
+                defer { visited.remove(id) }
+                for (_, item) in dict {
+                    if !walk(item, depth: depth + 1) { return false }
+                }
+            } else if let array = node as? NSArray {
+                let id = ObjectIdentifier(array)
+                guard visited.insert(id).inserted else { return false }
+                defer { visited.remove(id) }
+                for item in array {
+                    if !walk(item, depth: depth + 1) { return false }
+                }
+            }
+            return true
+        }
+        return walk(value, depth: 0)
     }
 
     private static func firstURL(_ value: Any?) -> String {

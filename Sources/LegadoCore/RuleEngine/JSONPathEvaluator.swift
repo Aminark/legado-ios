@@ -134,6 +134,9 @@ public struct JSONPathEvaluator: Sendable {
         from start: String.Index,
         original: String
     ) throws -> (selector: Selector, next: String.Index) {
+        guard start < rule.endIndex else {
+            throw RuleEngineError.malformedRule(rule: original, detail: "JSONPath 属性名不能为空")
+        }
         if rule[start] == "*" {
             return (.wildcard, rule.index(after: start))
         }

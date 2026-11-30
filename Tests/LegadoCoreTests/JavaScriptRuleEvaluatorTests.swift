@@ -540,6 +540,41 @@ struct JavaScriptRuleEvaluatorTests {
         #expect(result.values.isEmpty)
         #expect(result.diagnostics.contains { $0.code == "rule.resource_limit" })
     }
+
+    @Test func handlesCyclicJavaScriptObjectsWithoutStackOverflow() throws {
+        let evaluator = JavaScriptRuleEvaluator()
+        let result = try evaluator.evaluate(
+            script: "var a = { name: 'ok' }; a.self = a; java.put('cyclic', a); a",
+            result: .null,
+            executionContext: .init()
+        )
+        #expect(result.value["name"] == .string("ok"))
+        #expect(result.value["self"] == .null)
+        #expect(result.variables["cyclic"]?.contains("ok") == true)
+    }
+
+    @Test func runsScriptWorkerOnDedicatedLargeStackAndIsolatesReusedVMGlobals() async throws {
+        let onWorker = try await RuleExecutionWorker.run {
+            RuleExecutionWorker.isCurrentWorker
+        }
+        #expect(onWorker)
+
+        let evaluator = JavaScriptRuleEvaluator()
+        let leaked = try await RuleExecutionWorker.runRule {
+            var sawLeak = false
+            for index in 0..<80 {
+                let outcome = try evaluator.evaluate(
+                    script: "var prior = (typeof leakedGlobal !== 'undefined'); leakedGlobal = \(index); prior ? 'LEAKED' : 'CLEAN'",
+                    result: .null,
+                    executionContext: .init()
+                )
+                if outcome.value.stringValue != "CLEAN" { sawLeak = true }
+                RuleExecutionWorker.recycleVirtualMachineIfNeeded()
+            }
+            return sawLeak
+        }
+        #expect(!leaked)
+    }
 }
 
 private struct InactiveWebScriptNetworkMock: JavaScriptNetworkLoading {

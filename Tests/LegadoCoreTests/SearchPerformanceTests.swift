@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import LegadoCore
 
@@ -130,6 +131,61 @@ struct SearchPerformanceTests {
         #expect(try await slow.value.decodedText == "released")
     }
 
+    @Test @MainActor func batchTestOptionsCapItemsComplexConcurrencyAndSkipHistory() async throws {
+        let webView = DelayedPerformanceWebView()
+        let history = BookSearchHistory()
+        var sources = (0..<4).map { idx -> BookSource in
+            var s = source("web-\(idx)")
+            s.searchUrl = #"/search,{"webView":true}"#
+            return s
+        }
+        var manyItems = source("many")
+        manyItems.searchUrl = "/many?q={{key}}"
+        sources.append(manyItems)
+
+        let started = StartedSourceRecorder()
+        let service = BookSearchService(
+            transport: ManyItemsSearchTransport(itemCount: 80),
+            webViewExecutor: webView,
+            history: history
+        )
+        var outcomes: [String: SourceSearchOutcome] = [:]
+        for await value in service.searchOutcomes(
+            keyword: "书",
+            sources: sources,
+            maximumConcurrentSources: 6,
+            includeDisabled: true,
+            maximumConcurrentComplexSources: 1,
+            maximumItemsPerSource: 20,
+            maximumResponseBytes: 4 * 1_024 * 1_024,
+            recordHistory: false,
+            onSourceStarted: { id in started.record(id) }
+        ) {
+            outcomes[value.sourceID] = value
+        }
+        #expect(outcomes.count == 5)
+        #expect(webView.maximumRunning == 1)
+        #expect(outcomes[manyItems.id]?.books.count == 20)
+        #expect(started.ids().count == 5)
+    }
+
+    @Test func urlSessionTransportRejectsResponsesExceedingConfiguredByteLimit() async throws {
+        let server = try OversizedResponseLoopbackServer(bodyBytes: 64 * 1_024)
+        let port = try await server.start()
+        defer { server.stop() }
+
+        let transport = URLSessionHTTPTransport()
+        var prepared = try LegadoURLBuilder().prepare("http://127.0.0.1:\(port)/large")
+        prepared.maximumResponseBytes = 4 * 1_024
+
+        do {
+            _ = try await transport.data(for: prepared.urlRequest(timeout: 5))
+            Issue.record("超大响应应被字节上限拦截")
+        } catch let error as URLError {
+            #expect(error.code == .dataLengthExceedsMaximum)
+        }
+    }
+
     private func source(_ name: String) -> BookSource {
         var value = BookSource(bookSourceUrl: "https://\(name).example", bookSourceName: name)
         value.searchUrl = "/search?q={{key}}"
@@ -180,4 +236,68 @@ private final class BlockingSearchJavaScriptLoader: JavaScriptNetworkLoading, @u
         return .init(data: Data("released".utf8), statusCode: 200, headers: [:], finalURL: request.url!)
     }
     func release() { semaphore.signal() }
+}
+
+private final class StartedSourceRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+    func record(_ id: String) { lock.withLock { values.append(id) } }
+    func ids() -> [String] { lock.withLock { values } }
+}
+
+private actor ManyItemsSearchTransport: HTTPTransport {
+    private let payload: Data
+
+    init(itemCount: Int) {
+        let books = (0..<itemCount).map { #"{"name":"书\#($0)","author":"作者","url":"/book/\#($0)"}"# }
+        payload = Data("{\"books\":[\(books.joined(separator: ","))]}".utf8)
+    }
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        .init(data: payload, statusCode: 200, headers: [:], finalURL: request.url!)
+    }
+}
+
+private final class OversizedResponseLoopbackServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "legado.oversized.loopback.test")
+    private let listener: NWListener
+    private let bodyBytes: Int
+    private var continuation: CheckedContinuation<UInt16, Error>?
+
+    init(bodyBytes: Int) throws {
+        self.bodyBytes = bodyBytes
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+    }
+
+    func start() async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                self.continuation = continuation
+                self.listener.stateUpdateHandler = { [weak self] state in
+                    guard let self, let continuation = self.continuation else { return }
+                    if case .ready = state, let port = self.listener.port {
+                        self.continuation = nil
+                        continuation.resume(returning: port.rawValue)
+                    } else if case .failed(let error) = state {
+                        self.continuation = nil
+                        continuation.resume(throwing: error)
+                    }
+                }
+                let size = self.bodyBytes
+                self.listener.newConnectionHandler = { connection in
+                    connection.start(queue: self.queue)
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                        var response = Data("HTTP/1.1 200 OK\r\nContent-Length: \(size)\r\nConnection: close\r\n\r\n".utf8)
+                        response.append(Data(repeating: 0x41, count: size))
+                        connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                    }
+                }
+                self.listener.start(queue: self.queue)
+            }
+        }
+    }
+
+    func stop() { listener.cancel() }
 }

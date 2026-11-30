@@ -9,6 +9,7 @@ public enum HTTPMethod: String, Codable, Sendable {
 public struct URLTemplateContext: Sendable {
     var cancellation: RuleExecutionCancellation?
     var nestedRuleDepth = 0
+    var requestTimeout: TimeInterval?
     public var key: String?
     public var page: Int?
     public var variables: [String: String]
@@ -46,6 +47,7 @@ public struct URLTemplateContext: Sendable {
 
 public struct PreparedRequest: Sendable {
     var redirectOrigin: URL?
+    var maximumResponseBytes: Int?
     public var suppressesUserAgent: Bool
     public var ruleURL: String
     /// Expanded URL rule including options, for replaying a detail page that
@@ -137,13 +139,16 @@ public struct PreparedRequest: Sendable {
         request.httpBody = method == .post ? body : nil
         request.httpShouldHandleCookies = handleCookies
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
-        if suppressesUserAgent || redirectOrigin != nil {
+        if suppressesUserAgent || redirectOrigin != nil || maximumResponseBytes != nil {
             let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
             if suppressesUserAgent {
                 URLProtocol.setProperty(true, forKey: "LegadoSuppressUserAgent", in: mutable)
             }
             if let redirectOrigin {
                 URLProtocol.setProperty(redirectOrigin.absoluteString, forKey: ReviewPageAddress.redirectOriginKey, in: mutable)
+            }
+            if let maximumResponseBytes {
+                URLProtocol.setProperty(maximumResponseBytes, forKey: LegadoHTTPRequestProperty.maximumResponseBytes, in: mutable)
             }
             return mutable as URLRequest
         }
@@ -464,6 +469,7 @@ public struct LegadoURLBuilder: Sendable {
             )
         execution.cancellation = context.cancellation
         execution.nestedRuleDepth = context.nestedRuleDepth
+        execution.requestTimeout = context.requestTimeout
         return try JavaScriptRuleEvaluator(rssVariableStore: rssVariableStore).evaluate(
             script: script, result: result, executionContext: execution
         )

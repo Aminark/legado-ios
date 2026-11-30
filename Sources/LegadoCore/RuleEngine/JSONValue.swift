@@ -80,7 +80,19 @@ public extension JSONValue {
     }
 
     static func bridge(_ value: Any?) -> JSONValue {
-        guard let value else { return .null }
+        var visited = Set<ObjectIdentifier>()
+        var remainingNodes = 100_000
+        return bridge(value, depth: 0, visited: &visited, remainingNodes: &remainingNodes)
+    }
+
+    private static func bridge(
+        _ value: Any?,
+        depth: Int,
+        visited: inout Set<ObjectIdentifier>,
+        remainingNodes: inout Int
+    ) -> JSONValue {
+        guard let value, depth < 64, remainingNodes > 0 else { return .null }
+        remainingNodes -= 1
         if value is NSNull { return .null }
         if let value = value as? JSONValue { return value }
         if let value = value as? String { return .string(value) }
@@ -90,14 +102,51 @@ public extension JSONValue {
             if CFGetTypeID(value) == CFBooleanGetTypeID() { return .bool(value.boolValue) }
             return .number(value.doubleValue)
         }
-        if let value = value as? [Any] { return .array(value.map(bridge)) }
-        if let value = value as? [String: Any] { return .object(value.mapValues(bridge)) }
-        if let value = value as? NSDictionary {
+        // Check reference containers before Swift value bridging so cyclic
+        // graphs produced by JavaScriptCore's JSValue.toObject() keep their
+        // object identity and terminate on the first back-edge.
+        if let dict = value as? NSDictionary {
+            let id = ObjectIdentifier(dict)
+            guard visited.insert(id).inserted else { return .null }
+            defer { visited.remove(id) }
             var object: [String: JSONValue] = [:]
-            for (key, item) in value { object[String(describing: key)] = bridge(item) }
+            object.reserveCapacity(dict.count)
+            for (key, item) in dict {
+                if remainingNodes <= 0 { break }
+                object[String(describing: key)] = bridge(item, depth: depth + 1, visited: &visited, remainingNodes: &remainingNodes)
+            }
             return .object(object)
         }
-        if let value = value as? NSArray { return .array(value.map(bridge)) }
+        if let array = value as? NSArray {
+            let id = ObjectIdentifier(array)
+            guard visited.insert(id).inserted else { return .null }
+            defer { visited.remove(id) }
+            var items: [JSONValue] = []
+            items.reserveCapacity(min(array.count, remainingNodes))
+            for item in array {
+                if remainingNodes <= 0 { break }
+                items.append(bridge(item, depth: depth + 1, visited: &visited, remainingNodes: &remainingNodes))
+            }
+            return .array(items)
+        }
+        if let value = value as? [Any] {
+            var items: [JSONValue] = []
+            items.reserveCapacity(min(value.count, remainingNodes))
+            for item in value {
+                if remainingNodes <= 0 { break }
+                items.append(bridge(item, depth: depth + 1, visited: &visited, remainingNodes: &remainingNodes))
+            }
+            return .array(items)
+        }
+        if let value = value as? [String: Any] {
+            var object: [String: JSONValue] = [:]
+            object.reserveCapacity(value.count)
+            for (key, item) in value {
+                if remainingNodes <= 0 { break }
+                object[key] = bridge(item, depth: depth + 1, visited: &visited, remainingNodes: &remainingNodes)
+            }
+            return .object(object)
+        }
         return .string(String(describing: value))
     }
 }

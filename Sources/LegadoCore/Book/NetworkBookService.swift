@@ -224,7 +224,8 @@ public struct NetworkBookService: Sendable {
         response: HTTPResponse,
         book initialBook: Book,
         source: BookSource,
-        context: RuleExecutionContext = .init()
+        context: RuleExecutionContext = .init(),
+        predecoded: (text: String, json: JSONValue?)? = nil
     ) async -> BookDetailReport {
         var book = initialBook
         guard let rules = source.ruleBookInfo else {
@@ -232,7 +233,11 @@ public struct NetworkBookService: Sendable {
                 code: "detail.configuration", message: "书源缺少详情规则", rule: book.bookUrl
             )])
         }
-        var document = PageDocument(response: response)
+        var document = if let predecoded {
+            PageDocument(text: predecoded.text, json: predecoded.json, baseURL: response.finalURL.absoluteString)
+        } else {
+            PageDocument(response: response)
+        }
         var diagnostics: [RuleDiagnostic] = []
         var execution = context
         execution.variables = decodeVariables(book.variable).merging(response.requestVariables) { _, value in value }
@@ -300,7 +305,8 @@ public struct NetworkBookService: Sendable {
         response: HTTPResponse,
         bookURL: String,
         source: BookSource,
-        context: RuleExecutionContext
+        context: RuleExecutionContext,
+        predecoded: (text: String, json: JSONValue?)? = nil
     ) async -> SourceSearchOutcome {
         // An empty list with no detail rules is a legitimate no-result page.
         guard source.ruleBookInfo != nil else { return .init(sourceID: source.id, books: [], diagnostics: []) }
@@ -308,7 +314,7 @@ public struct NetworkBookService: Sendable {
         seed.originName = source.bookSourceName
         seed.type = source.bookSourceType
         seed.originOrder = source.customOrder
-        let detail = await analyzeDetail(response: response, book: seed, source: source, context: context)
+        let detail = await analyzeDetail(response: response, book: seed, source: source, context: context, predecoded: predecoded)
         let book = detail.book
         guard !book.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .init(sourceID: source.id, books: [], diagnostics: detail.diagnostics)
@@ -992,6 +998,10 @@ public struct NetworkBookService: Sendable {
 
         init(response: HTTPResponse) {
             let (text, json) = response.decodeTextAndJSON()
+            self.init(text: text, json: json, baseURL: response.finalURL.absoluteString)
+        }
+
+        init(text: String, json: JSONValue?, baseURL: String) {
             if let json {
                 value = json
                 isHTML = false
@@ -999,7 +1009,7 @@ public struct NetworkBookService: Sendable {
                 value = .string(text)
                 isHTML = true
             }
-            baseURL = response.finalURL.absoluteString
+            self.baseURL = baseURL
         }
 
         init(value: JSONValue, baseURL: String, isFragment: Bool = false) {

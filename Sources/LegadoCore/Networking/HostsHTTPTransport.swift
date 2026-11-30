@@ -110,7 +110,13 @@ private final class HostsRequestOperation: @unchecked Sendable {
             if let error { self.finish(.failure(error)); return }
             if let data { self.buffer.append(data) }
             do {
-                if let response = try HostsHTTPResponseDecoder.decode(self.buffer, url: self.request.url!, method: self.request.httpMethod ?? "GET", complete: complete) {
+                if let response = try HostsHTTPResponseDecoder.decode(
+                    self.buffer,
+                    url: self.request.url!,
+                    method: self.request.httpMethod ?? "GET",
+                    complete: complete,
+                    maximumBytes: LegadoHTTPRequestProperty.maximumResponseBytes(for: self.request)
+                ) {
                     if self.request.httpShouldHandleCookies {
                         let cookies = HTTPCookie.cookies(withResponseHeaderFields: response.headers, for: response.finalURL)
                         cookies.forEach { HTTPCookieStorage.shared.setCookie($0) }
@@ -133,8 +139,15 @@ private final class HostsRequestOperation: @unchecked Sendable {
 }
 
 public enum HostsHTTPResponseDecoder {
-    public static func decode(_ data: Data, url: URL, method: String = "GET", complete: Bool = false) throws -> HTTPResponse? {
-        guard data.count <= 64 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
+    public static func decode(
+        _ data: Data,
+        url: URL,
+        method: String = "GET",
+        complete: Bool = false,
+        maximumBytes: Int = 64 * 1024 * 1024
+    ) throws -> HTTPResponse? {
+        let limit = max(maximumBytes, 1_024)
+        guard data.count <= limit else { throw URLError(.dataLengthExceedsMaximum) }
         guard let boundary = data.range(of: Data("\r\n\r\n".utf8)) else {
             if data.count > 64 * 1024 { throw URLError(.badServerResponse) }
             return nil
@@ -145,7 +158,7 @@ public enum HostsHTTPResponseDecoder {
               let status = Int(statusLine.split(separator: " ").dropFirst().first ?? "") else { throw URLError(.badServerResponse) }
         let remaining = Data(data[boundary.upperBound...])
         if (100...199).contains(status) && status != 101 {
-            return try decode(remaining, url: url, method: method, complete: complete)
+            return try decode(remaining, url: url, method: method, complete: complete, maximumBytes: limit)
         }
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
@@ -157,10 +170,10 @@ public enum HostsHTTPResponseDecoder {
         let body: Data
         if method == "HEAD" || status == 204 || status == 304 { body = Data() }
         else if headers["transfer-encoding"]?.lowercased() == "chunked" {
-            guard let decoded = try decodeChunks(remaining) else { return nil }
+            guard let decoded = try decodeChunks(remaining, maximumBytes: limit) else { return nil }
             body = decoded
         } else if let rawLength = headers["content-length"] {
-            guard let length = Int(rawLength), length >= 0, length <= 64 * 1024 * 1024 else { throw URLError(.badServerResponse) }
+            guard let length = Int(rawLength), length >= 0, length <= limit else { throw URLError(.dataLengthExceedsMaximum) }
             guard remaining.count >= length else { return nil }
             body = Data(remaining.prefix(length))
         } else {
@@ -173,7 +186,7 @@ public enum HostsHTTPResponseDecoder {
         return .init(data: body, statusCode: status, headers: headers, finalURL: url)
     }
 
-    private static func decodeChunks(_ data: Data) throws -> Data? {
+    private static func decodeChunks(_ data: Data, maximumBytes: Int) throws -> Data? {
         var offset = data.startIndex
         var body = Data()
         let newline = Data("\r\n".utf8)
@@ -181,7 +194,7 @@ public enum HostsHTTPResponseDecoder {
             guard let line = data.range(of: newline, in: offset..<data.endIndex) else { return nil }
             let value = String(decoding: data[offset..<line.lowerBound], as: UTF8.self).components(separatedBy: ";")[0]
             guard let count = Int(value.trimmingCharacters(in: .whitespaces), radix: 16), count >= 0,
-                  count <= 64 * 1024 * 1024 else { throw URLError(.badServerResponse) }
+                  count <= maximumBytes, body.count + count <= maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
             offset = line.upperBound
             if count == 0 {
                 if data[offset...].starts(with: newline) || data.range(of: Data("\r\n\r\n".utf8), in: offset..<data.endIndex) != nil { return body }

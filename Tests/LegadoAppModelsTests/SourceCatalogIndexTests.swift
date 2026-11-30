@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 import LegadoCore
@@ -72,5 +73,76 @@ struct SourceCatalogIndexTests {
         #expect(sortedWeight.count == 500)
         #expect(sortedWeight.first?.weight == 1)
         #expect(sortedWeight.last?.weight == 1498)
+    }
+
+    @Test func batchTestHandlesSixHundredSourcesWithDuplicatesSkippedAndThrottledPublishes() async {
+        var sources: [BookSource] = (0..<600).map { index in
+            var source = BookSource(
+                bookSourceUrl: "https://batch-\(index).example.org",
+                bookSourceName: "批量源 \(index)"
+            )
+            if index % 20 == 0 {
+                source.searchUrl = nil
+            } else {
+                source.searchUrl = "/search?q={{key}}"
+                source.ruleSearch = .init(
+                    bookList: "$.books",
+                    name: "$.name",
+                    author: "$.author",
+                    bookUrl: "$.url"
+                )
+            }
+            return source
+        }
+        // Append duplicate IDs to verify batch test never traps on duplicate keys.
+        sources.append(sources[1])
+        sources.append(sources[2])
+
+        let service = BookSearchService(
+            transport: BatchScaleTestTransport(),
+            networkPolicy: .init(),
+            history: .init()
+        )
+        let model = SourceBatchTestModel(
+            service: service,
+            publishInterval: 0.15,
+            maximumConcurrentSources: 32
+        )
+
+        var publishCount = 0
+        let cancellable = model.$snapshot.dropFirst().sink { _ in
+            publishCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        model.start(sources: sources, keyword: "测试")
+        await model.waitUntilFinished()
+
+        #expect(!model.isTesting)
+        #expect(model.skippedCount == 30)
+        #expect(model.totalCount == 570)
+        #expect(model.completedCount == 570)
+        // Every odd testable index fails, every even non-multiple-of-20 index passes.
+        let passed = model.statuses.values.filter {
+            if case .passed = $0 { return true }
+            return false
+        }.count
+        let stillTesting = model.statuses.values.filter { $0 == .testing }.count
+        #expect(stillTesting == 0)
+        #expect(passed + model.failedCount == 570)
+        #expect(model.selectedFailedIDs.count == model.failedCount)
+        #expect(publishCount < 100)
+    }
+}
+
+private actor BatchScaleTestTransport: HTTPTransport {
+    private let okPayload = Data(#"{"books":[{"name":"测试书","author":"作者","url":"/b/1"}]}"#.utf8)
+    private let emptyPayload = Data(#"{"books":[]}"#.utf8)
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        let host = request.url?.host ?? ""
+        let number = Int(host.split(separator: ".").first?.replacingOccurrences(of: "batch-", with: "") ?? "") ?? 0
+        let payload = number.isMultiple(of: 2) ? okPayload : emptyPayload
+        return .init(data: payload, statusCode: 200, headers: [:], finalURL: request.url!)
     }
 }

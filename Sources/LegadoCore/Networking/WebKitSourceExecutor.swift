@@ -96,7 +96,15 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                if self.completed {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 self.continuation = continuation
+                if Task.isCancelled {
+                    self.finish(.failure(CancellationError()))
+                    return
+                }
                 installRequestCookies { [weak self] in
                     self?.beginLoading()
                 }
@@ -197,6 +205,10 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation?, withError error: Error) {
         handleNavigationFailure(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        finish(.failure(URLError(.networkConnectionLost)))
     }
 
     private func handleNavigationFailure(_ error: Error) {
@@ -389,6 +401,7 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
         if sourcePattern != nil {
             webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.resourceMessageName)
         }
+        webView.configuration.userContentController.removeAllUserScripts()
         webView.navigationDelegate = nil
         webView.stopLoading()
         continuation?.resume(with: result)
