@@ -37,6 +37,10 @@
 
 通过 TestFlight 安装无需自行签名。
 
+### SideStore 与 AltStore Classic
+
+在客户端的「Sources（源）」中添加[小浣熊阅读应用源](https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json)，即可安装应用并在发布新版后刷新更新。也可以复制 [Release 的固定订阅地址](https://github.com/Aminark/legado-ios/releases/latest/download/source.json) 添加。
+
 ### IPA 与源码安装
 
 **IPA 下载见 [GitHub Releases](https://github.com/Aminark/legado-ios/releases)，需要自行签名安装。** 请下载附件中的 `.ipa` 文件；`Source code` 是源码压缩包。

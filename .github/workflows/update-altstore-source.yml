@@ -1,0 +1,73 @@
+name: Update AltStore Source
+
+on:
+  release:
+    types: [published, edited, released]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-altstore-source
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Test source generator
+        run: python3 -m unittest discover -s scripts/tests -v
+      - name: Download the latest stable release IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases/latest" > "$RUNNER_TEMP/altstore-release.json"
+          release_tag=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag_name"])' "$RUNNER_TEMP/altstore-release.json")
+          gh release download "$release_tag" --pattern '*.ipa' --dir "$RUNNER_TEMP/altstore-ipas"
+      - name: Generate source from the IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          ipas=("$RUNNER_TEMP/altstore-ipas/"*.ipa)
+          if [ "${#ipas[@]}" -ne 1 ] || [ ! -f "${ipas[0]}" ]; then
+            echo 'Expected exactly one IPA in the latest stable release.' >&2
+            exit 1
+          fi
+          python3 scripts/update-altstore-source.py \
+            --ipa "${ipas[0]}" \
+            --release "$RUNNER_TEMP/altstore-release.json" \
+            --repository "$GH_REPO" --branch "$SOURCE_BRANCH" \
+            --output "$RUNNER_TEMP/source.json"
+          cp "$RUNNER_TEMP/source.json" docs/altstore.json
+      - name: Attach source.json to the matching release
+        shell: bash
+        run: |
+          set -euo pipefail
+          release="$RUNNER_TEMP/altstore-release.json"
+          digest="sha256:$(sha256sum < "$RUNNER_TEMP/source.json" | cut -d ' ' -f 1)"
+          if jq -e --arg digest "$digest" 'any(.assets[]; .name == "source.json" and .digest == $digest)' "$release" >/dev/null; then
+            exit 0
+          fi
+          gh release upload "$(jq -r .tag_name "$release")" "$RUNNER_TEMP/source.json" --repo "$GH_REPO" --clobber
+      - name: Commit updated source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- docs/altstore.json; then
+            echo 'Source already matches the latest stable release.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add docs/altstore.json
+          git commit -m 'chore: update AltStore source for latest release'
+          git push origin "HEAD:$SOURCE_BRANCH"
