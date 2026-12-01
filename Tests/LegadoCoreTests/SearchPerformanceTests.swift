@@ -56,6 +56,30 @@ struct SearchPerformanceTests {
         #expect(await transport.requests().count == 2)
     }
 
+    @Test func prioritizesConsistentlyFastMatchesWithinSuccessfulSources() async {
+        let history = BookSearchHistory()
+        let slow = source("slow"), fast = source("fast")
+        let input = [slow, fast]
+        let now = Date()
+        for source in input {
+            let book = SearchBook(bookURL: "book", origin: source.id, originName: source.bookSourceName, type: 0, name: "书")
+            let result = SourceSearchOutcome(sourceID: source.id, books: [book], diagnostics: [])
+            for seconds in (source.id == fast.id ? [0.1, 8, 0.2] : [2, 3, 4]) {
+                await history.record(result, duration: seconds, now: now)
+            }
+        }
+        #expect(await history.ordered(input, preferred: [], now: now).map(\.id) == [fast.id, slow.id])
+        #expect(await history.ordered(input, preferred: [slow.id], now: now) == input)
+        #expect(await history.ordered(input, preferred: [], now: now.addingTimeInterval(90_000)) == input)
+
+        let service = BookSearchService(transport: PerformanceSearchTransport(), history: history)
+        var arrivals: [String] = []
+        for await result in service.searchOutcomes(keyword: "书", sources: input, maximumConcurrentSources: 1) {
+            arrivals.append(result.sourceID)
+        }
+        #expect(arrivals == [fast.id, slow.id])
+    }
+
     @Test func historySurvivesRelaunchAndFailuresRemainEligibleForRecovery() async {
         let suite = "search.history.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }

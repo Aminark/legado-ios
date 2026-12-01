@@ -3,6 +3,26 @@ import Testing
 @testable import LegadoCore
 
 struct ContentSanitizerTests {
+    @Test func orderedChapterPreviewsAndPerBookOptOutSurviveReopen() throws {
+        var book = Book(bookUrl: "a", name: "甲")
+        let chapter = BookChapter(url: "1", title: "人物", bookUrl: "a", index: 0)
+        let rules = [ReplaceRule(id: 1, name: "正名", pattern: "李沐", replacement: "李木"),
+                     ReplaceRule(id: 2, name: "删广告", pattern: "请收藏")]
+        func render(_ book: Book) -> ContentProcessingReport {
+            ContentSanitizer().process(book: book, chapter: chapter, content: "李沐坐下。请收藏", rules: rules, previewChanges: true)
+        }
+        let active = render(book)
+        #expect(active.changes.map(\.ruleID) == [1, 2])
+        #expect(active.changes[0].before.contains("李沐"))
+        #expect(active.changes[0].after.contains("李木"))
+        book.readConfig = BookReadConfig()
+        book.readConfig?.disabledReplaceRuleIDs = [2]
+        let restored = try JSONDecoder().decode(Book.self, from: JSONEncoder().encode(book))
+        #expect(render(restored).content == "李木坐下。请收藏")
+        #expect(render(restored).effectiveRuleIDs == [1])
+        #expect(render(Book(bookUrl: "b", name: "乙")).effectiveRuleIDs == [1, 2])
+    }
+
     @Test(arguments: [false, true]) func paragraphResegmentationPreservesImageMarkupAndSignedURL(enabled: Bool) {
         var book = Book(bookUrl: "book", name: "书")
         book.readConfig = BookReadConfig()

@@ -22,6 +22,40 @@ struct SourceNetworkPolicyTests {
         #expect(SourceRateLimit(rawValue: "broken") == nil)
     }
 
+    @Test func requestLimitsAlsoApplyToProgrammaticChanges() throws {
+        var prepared = try LegadoURLBuilder().prepare(#"https://reader.example/page,{"retry":300}"#)
+        #expect(prepared.retry == 10)
+        prepared.retry = .min
+        #expect(prepared.retry == 0)
+        prepared.retry = .max
+        #expect(prepared.retry == 10)
+        for rate in ["\(Int64.max)", "1/\(Int64.max)"] {
+            let limit = try #require(SourceRateLimit(rawValue: rate))
+            var window = SourceRateWindow()
+            #expect(window.reserve(now: .max - 5, limit: limit) == 0)
+            #expect(window.reserve(now: .max, limit: limit) == 3_599_995)
+        }
+    }
+
+    @Test func imageHeaderPrecedenceAndOriginScope() async throws {
+        var source = BookSource(bookSourceUrl: "https://books.example/library", bookSourceName: "源")
+        source.header = #"{"Referer":"https://books.example/","Authorization":"source credential","X-Book-Token":"private","User-Agent":"reader"}"#
+        let builder = LegadoURLBuilder()
+        let own = try await builder.coverRequest(#"/img,{"headers":{"referer":"https://books.example/book"}}"#,
+                                                 source: source, bookURL: "https://books.example/title")
+        #expect(own.url?.absoluteString == "https://books.example/img")
+        #expect(own.value(forHTTPHeaderField: "Referer") == "https://books.example/book")
+        #expect(own.value(forHTTPHeaderField: "Authorization") == "source credential")
+        #expect(!ReviewPageAddress.permitsRedirect(for: own, to: URL(string: "https://other.example/img")))
+        let cdn = try await builder.coverRequest(#"https://img.example/a,{"headers":{"X-Image-Key":"specific"}}"#,
+                                                 source: source, bookURL: nil)
+        #expect(cdn.value(forHTTPHeaderField: "X-Image-Key") == "specific")
+        #expect(cdn.value(forHTTPHeaderField: "User-Agent") == "reader")
+        #expect(cdn.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(cdn.value(forHTTPHeaderField: "X-Book-Token") == nil)
+        #expect(!cdn.httpShouldHandleCookies)
+    }
+
     @Test func fixedWindowReservesAndReportsWait() {
         let limit = SourceRateLimit(rawValue: "2/100")!
         var window = SourceRateWindow()

@@ -58,7 +58,11 @@ public struct PreparedRequest: Sendable {
     public var headers: [String: String]
     public var body: Data?
     public var charset: String?
-    public var retry: Int
+    private var retries = 0
+    public var retry: Int {
+        get { retries }
+        set { retries = min(10, max(0, newValue)) }
+    }
     public var useWebView: Bool
     public var webJavaScript: String?
     /// Content-rule resource URL matcher, used only for a WebView request.
@@ -113,7 +117,6 @@ public struct PreparedRequest: Sendable {
         self.headers = headers
         self.body = body
         self.charset = charset
-        self.retry = retry
         self.useWebView = useWebView
         self.webJavaScript = webJavaScript
         self.sourceRegex = sourceRegex
@@ -130,6 +133,7 @@ public struct PreparedRequest: Sendable {
         self.book = book
         self.chapter = chapter
         self.rssArticle = rssArticle
+        self.retry = retry
     }
 
     public func urlRequest(timeout: TimeInterval = 30, handleCookies: Bool = true) -> URLRequest {
@@ -174,6 +178,59 @@ public struct LegadoURLBuilder: Sendable {
         let address = String(value[..<range.lowerBound])
         let options = String(value[range.lowerBound...])
         return (URL(string: address, relativeTo: baseURL)?.absoluteURL.absoluteString ?? address) + options
+    }
+
+    /// Cover addresses can carry per-image headers. Source credentials belong
+    /// to the source origin, while explicit image options belong to the image.
+    public func coverRequest(_ address: String, source: BookSource?, bookURL: String?,
+                             policy: SourceNetworkPolicy = .shared) async throws -> URLRequest {
+        let parsed = try parseOptions(address, rule: address)
+        let sourceURL = source.flatMap { URL(string: $0.id) }.flatMap(ReviewPageAddress.normalized)
+        let page = bookURL.flatMap(URL.init(string:)).flatMap(ReviewPageAddress.normalized)
+        let base = page ?? sourceURL
+        var allowed = CharacterSet.urlFragmentAllowed
+        allowed.insert(charactersIn: "%")
+        let target = URL(string: parsed.url, relativeTo: base) ?? parsed.url.addingPercentEncoding(withAllowedCharacters: allowed)
+            .flatMap { URL(string: $0, relativeTo: base) }
+        guard let target = target?.absoluteURL,
+              let url = ReviewPageAddress.normalized(target) else { throw URLError(.unsupportedURL) }
+        let sameSource = sourceURL.map { ReviewPageAddress.sameOrigin(url, $0) } == true
+        let publicHeaders = Set(["accept", "accept-language", "user-agent", "referer", "origin"])
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        if let source {
+            let headers = try await RuleExecutionWorker.run {
+                try BookSourceHeaderResolver().resolve(source, includeLoginHeader: false)
+            }
+            for (name, value) in headers where sameSource || publicHeaders.contains(name.lowercased()) {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            if sameSource {
+                for (name, value) in BookSourceRuntimeStore.shared.loginHeaders(sourceID: source.id) {
+                    request.setValue(value, forHTTPHeaderField: name)
+                }
+            }
+            if sameSource, source.enabledCookieJar == true, request.value(forHTTPHeaderField: "Cookie") == nil {
+                let cookies = await policy.cookieHeader(sourceID: source.id, url: url)
+                if !cookies.isEmpty { request.setValue(cookies, forHTTPHeaderField: "Cookie") }
+            }
+        }
+        for (name, value) in parsed.options.headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if request.value(forHTTPHeaderField: "Referer") == nil, let base = sourceURL ?? page {
+            request.setValue(URL(string: "/", relativeTo: base)?.absoluteURL.absoluteString, forHTTPHeaderField: "Referer")
+        }
+        let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+        if request.value(forHTTPHeaderField: "User-Agent") == "null" {
+            mutable.setValue(nil, forHTTPHeaderField: "User-Agent")
+            URLProtocol.setProperty(true, forKey: "LegadoSuppressUserAgent", in: mutable)
+        }
+        if request.allHTTPHeaderFields?.keys.contains(where: { !publicHeaders.contains($0.lowercased()) }) == true {
+            URLProtocol.setProperty(url.absoluteString, forKey: ReviewPageAddress.redirectOriginKey, in: mutable)
+        }
+        URLProtocol.setProperty(12 * 1_024 * 1_024, forKey: LegadoHTTPRequestProperty.maximumResponseBytes, in: mutable)
+        return ApplicationSettingsStore.shared.settings.configure(mutable as URLRequest)
     }
 
     public static func decodeLenientJSON(_ source: String, quoteUnquotedValues: Bool = false) throws -> JSONValue {

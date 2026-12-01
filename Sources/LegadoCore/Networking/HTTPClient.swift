@@ -844,7 +844,11 @@ public final class SourceWebViewExecutorRegistry: @unchecked Sendable {
 
 public struct SourceRateLimit: Sendable, Equatable {
     public var accessLimit: Int
-    public var intervalMilliseconds: Int64
+    private var interval: Int64 = 1
+    public var intervalMilliseconds: Int64 {
+        get { interval }
+        set { interval = min(3_600_000, max(1, newValue)) }
+    }
 
     public init?(rawValue: String?) {
         guard let rawValue else { return nil }
@@ -875,7 +879,8 @@ public struct SourceRateWindow: Sendable, Equatable {
     }
 
     public mutating func reserve(now: Int64, limit: SourceRateLimit) -> Int64 {
-        if frequency == 0 || now >= startedAt + limit.intervalMilliseconds {
+        let (elapsed, overflow) = now.subtractingReportingOverflow(startedAt)
+        if frequency == 0 || overflow || elapsed < 0 || elapsed >= limit.intervalMilliseconds {
             startedAt = now
             frequency = 1
             return 0
@@ -884,7 +889,7 @@ public struct SourceRateWindow: Sendable, Equatable {
             frequency += 1
             return 0
         }
-        return max(startedAt + limit.intervalMilliseconds - now, 0)
+        return limit.intervalMilliseconds - elapsed
     }
 }
 
@@ -963,8 +968,7 @@ public actor SourceNetworkPolicy {
             if !merged.isEmpty { request.setValue(merged, forHTTPHeaderField: "Cookie") }
         }
 
-        let retryCount = max(prepared.retry, 0)
-        let attempts = retryCount == Int.max ? Int.max : retryCount + 1
+        let attempts = prepared.retry + 1
         var lastError: Error = HTTPClientError.nonHTTPResponse
         for attempt in 0..<attempts {
             try Task.checkCancellation()
@@ -1061,8 +1065,7 @@ public actor SourceNetworkPolicy {
                 webPrepared.headers["Cookie"] = merged
             }
         }
-        let retryCount = max(prepared.retry, 0)
-        let attempts = retryCount == Int.max ? Int.max : retryCount + 1
+        let attempts = prepared.retry + 1
         var lastError: Error = HTTPClientError.nonHTTPResponse
         for attempt in 0..<attempts {
             do {

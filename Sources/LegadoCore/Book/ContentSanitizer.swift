@@ -124,9 +124,34 @@ struct ChapterHTMLFormatter {
     }
 }
 
+public struct RuleChangePreview: Sendable, Equatable {
+    public let ruleID: Int64
+    public let isTitle: Bool
+    public let before: String
+    public let after: String
+
+    init(rule: ReplaceRule, title: Bool, original: String, replacement: String) {
+        ruleID = rule.id
+        isTitle = title
+        var left = original.startIndex
+        var right = replacement.startIndex
+        while left < original.endIndex, right < replacement.endIndex, original[left] == replacement[right] {
+            original.formIndex(after: &left)
+            replacement.formIndex(after: &right)
+        }
+        func excerpt(_ text: String, at index: String.Index) -> String {
+            let start = text.index(index, offsetBy: -12, limitedBy: text.startIndex) ?? text.startIndex
+            return (start == text.startIndex ? "" : "…") + String(text[start..<index]) + String(text[index...].prefix(80))
+        }
+        before = excerpt(original, at: left)
+        after = excerpt(replacement, at: right)
+    }
+}
+
 public struct ContentProcessingReport: Sendable {
     public var title: String
     public var content: String
+    public var changes: [RuleChangePreview] = []
     public var effectiveRuleIDs: [Int64]
     public var removedDuplicateTitle: Bool
     public var diagnostics: [RuleDiagnostic]
@@ -154,7 +179,7 @@ public struct ContentSanitizer: Sendable {
     }
 
     public static func applicableRules(_ rules: [ReplaceRule], for book: Book) -> [ReplaceRule] {
-        rules.filter { $0.isEnabled && Self.ruleApplies($0, to: book) }
+        rules.filter { $0.isEnabled && book.readConfig?.disabledReplaceRuleIDs?.contains($0.id) != true && Self.ruleApplies($0, to: book) }
             .sorted { $0.sortOrder == $1.sortOrder ? $0.id < $1.id : $0.sortOrder < $1.sortOrder }
     }
 
@@ -165,18 +190,21 @@ public struct ContentSanitizer: Sendable {
         rules: [ReplaceRule],
         removeDuplicateTitle: Bool = true,
         resegment: Bool = true,
-        rulesPreFiltered: Bool = false
+        rulesPreFiltered: Bool = false,
+        previewChanges: Bool = false
     ) -> ContentProcessingReport {
         let ordered = rulesPreFiltered ? rules : Self.applicableRules(rules, for: book)
         var title = chapter.title
         var body = content
         var effective: [Int64] = []
+        var changes: [RuleChangePreview] = []
         var diagnostics: [RuleDiagnostic] = []
 
         for rule in ordered where rule.scopeTitle {
             let result = apply(rule, to: title, book: book, chapter: chapter)
             diagnostics += result.diagnostics
             if result.value != title, !result.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if previewChanges { changes.append(.init(rule: rule, title: true, original: title, replacement: result.value)) }
                 title = result.value
                 effective.append(rule.id)
             }
@@ -219,6 +247,7 @@ public struct ContentSanitizer: Sendable {
             let result = apply(rule, to: body, book: book, chapter: chapter)
             diagnostics += result.diagnostics
             if result.value != body {
+                if previewChanges { changes.append(.init(rule: rule, title: false, original: body, replacement: result.value)) }
                 body = result.value
                 effective.append(rule.id)
             }
@@ -226,13 +255,15 @@ public struct ContentSanitizer: Sendable {
 
         var seen = Set<Int64>()
         effective = effective.filter { seen.insert($0).inserted }
-        return .init(
+        var report = ContentProcessingReport(
             title: title,
             content: body,
             effectiveRuleIDs: effective,
             removedDuplicateTitle: removed,
             diagnostics: diagnostics
         )
+        report.changes = changes
+        return report
     }
 
     private static func ruleApplies(_ rule: ReplaceRule, to book: Book) -> Bool {

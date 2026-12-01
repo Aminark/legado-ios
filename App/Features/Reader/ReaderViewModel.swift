@@ -46,6 +46,7 @@ struct ReaderScrollChapter: Identifiable, Equatable {
     let content: String
     var error: String? = nil
     var hasComments = false
+    var changes: [RuleChangePreview] = []
 }
 
 struct ReaderChapterCommentsTarget: Identifiable {
@@ -98,6 +99,9 @@ final class ReaderViewModel: ObservableObject {
         }
     }
     @Published private(set) var imageBlocks: [ChapterContentBlock] = []
+    @Published private(set) var changePreviews: [RuleChangePreview] = []
+    private var previousChanges: [RuleChangePreview] = []
+    private var continuationChanges: [RuleChangePreview] = []
     private(set) var hasImageContent = false
     var imageSource: BookSource { source ?? BookSource(bookSourceUrl: book.origin, bookSourceName: book.originName) }
 
@@ -132,7 +136,9 @@ final class ReaderViewModel: ObservableObject {
     }
     @Published private(set) var requestedPosition: Int
     @Published private(set) var loadedFromCache = false
-    @Published private(set) var hasLoadedCurrentChapter = false
+    @Published private(set) var hasLoadedCurrentChapter = false {
+        didSet { if !hasLoadedCurrentChapter, !changePreviews.isEmpty { changePreviews = [] } }
+    }
     @Published private(set) var previousTitle = ""
     @Published private(set) var previousContent = ""
     @Published private(set) var continuationTitle = ""
@@ -153,6 +159,7 @@ final class ReaderViewModel: ObservableObject {
         directory.rows.indices.contains(currentIndex) ? directory.rows[currentIndex].number ?? 0 : 0
     }
     var onlineSourceID: String? { source?.id }
+    var chapterConfiguration: String? { source?.chapterConfiguration }
     let chapterCache: ChapterContentCache
     private var source: BookSource?
     private let localService: LocalBookService
@@ -231,7 +238,7 @@ final class ReaderViewModel: ObservableObject {
             guard scrollChapters.contains(where: { $0.id == edge }) else { return }
             let chapter = ReaderScrollChapter(
                 id: index, title: value.title, content: value.content, error: value.error,
-                hasComments: commentsTarget(at: index) != nil
+                hasComments: commentsTarget(at: index) != nil, changes: value.changes
             )
             if !scrollChapters.contains(where: { $0.id == index }) {
                 scrollChapters.append(chapter)
@@ -249,7 +256,7 @@ final class ReaderViewModel: ObservableObject {
         guard revision == scrollRevision, !Task.isCancelled,
               let slot = scrollChapters.firstIndex(where: { $0.id == index }) else { return }
         scrollChapters[slot] = .init(id: index, title: value.title, content: value.content, error: value.error,
-                                     hasComments: commentsTarget(at: index) != nil)
+                                     hasComments: commentsTarget(at: index) != nil, changes: value.changes)
         if currentIndex == index { setContinuousChapter(scrollChapters[slot]) }
     }
 
@@ -270,6 +277,7 @@ final class ReaderViewModel: ObservableObject {
         currentIndex = chapter.id
         title = chapter.title
         content = chapter.content
+        changePreviews = chapter.changes
         diagnostics = []
         hasLoadedCurrentChapter = true
         if chapter.error == nil { schedulePreload() }
@@ -277,7 +285,7 @@ final class ReaderViewModel: ObservableObject {
 
     private func scrollChapterForCurrentContent() -> ReaderScrollChapter {
         .init(id: currentIndex, title: title, content: content,
-              error: currentChapterError, hasComments: commentsTarget(at: currentIndex) != nil)
+              error: currentChapterError, hasComments: commentsTarget(at: currentIndex) != nil, changes: changePreviews)
     }
 
     private func clearContinuousReading(keepingWindow: Bool = false) {
@@ -450,6 +458,7 @@ final class ReaderViewModel: ObservableObject {
     private func display(_ processed: ContentProcessingReport, diagnostics sourceDiagnostics: [RuleDiagnostic], cached: Bool) {
         displayedChapterGeneration = chapterLoadGeneration
         loadedFromCache = cached
+        changePreviews = processed.changes
         title = processed.title
         content = processed.content
         diagnostics = sourceDiagnostics + processed.diagnostics
@@ -521,7 +530,7 @@ final class ReaderViewModel: ObservableObject {
                     // Give the newly selected chapter the source's request slot.
                     cancelPreload(keeping: [])
                     result = await contentCoordinator.load(book: book, chapter: chapter, source: source,
-                                                           nextChapterURL: nextURL, forceRefresh: true)
+                                                           nextChapterURL: nextURL, forceRefresh: forceRefresh)
                 }
             }
             fromCache = result.loadedFromCache
@@ -553,7 +562,7 @@ final class ReaderViewModel: ObservableObject {
                                             rules: [ReplaceRule]) async -> ContentProcessingReport {
         var chapter = chapter
         if let title = report.title { chapter.title = title }
-        return ContentSanitizer().process(book: book, chapter: chapter, content: report.content, rules: rules)
+        return ContentSanitizer().process(book: book, chapter: chapter, content: report.content, rules: rules, previewChanges: true)
     }
 
     func prepareAdjacentWindows() {
@@ -582,10 +591,10 @@ final class ReaderViewModel: ObservableObject {
         let needsPrevious = previousIndex != nil && !isPreviousWindowReady
         let needsNext = nextIndex != nil && !isContinuationWindowReady
 
-        async let previousValue: (title: String, content: String, error: String?)? = needsPrevious
+        async let previousValue: (title: String, content: String, error: String?, changes: [RuleChangePreview])? = needsPrevious
             ? loadAdjacentChapter(chapters[previousIndex!], rules: rules)
             : nil
-        async let nextValue: (title: String, content: String, error: String?)? = needsNext
+        async let nextValue: (title: String, content: String, error: String?, changes: [RuleChangePreview])? = needsNext
             ? loadAdjacentChapter(chapters[nextIndex!], rules: rules)
             : nil
         let resolvedNext = await nextValue
@@ -593,6 +602,7 @@ final class ReaderViewModel: ObservableObject {
         if continuationLoadedIndex == nextIndex, needsNext {
             continuationTitle = resolvedNext?.title ?? nextIndex.map { chapters[$0].title } ?? ""
             continuationContent = resolvedNext?.content ?? ""
+            continuationChanges = resolvedNext?.changes ?? []
             isContinuationWindowReady = true
         }
         let resolvedPrevious = await previousValue
@@ -600,6 +610,7 @@ final class ReaderViewModel: ObservableObject {
         if previousLoadedIndex == previousIndex, needsPrevious {
             previousTitle = resolvedPrevious?.title ?? previousIndex.map { chapters[$0].title } ?? ""
             previousContent = resolvedPrevious?.content ?? ""
+            previousChanges = resolvedPrevious?.changes ?? []
             isPreviousWindowReady = true
         }
     }
@@ -608,9 +619,9 @@ final class ReaderViewModel: ObservableObject {
         _ chapter: BookChapter,
         rules: [ReplaceRule],
         forceRefresh: Bool = false
-    ) async -> (title: String, content: String, error: String?) {
+    ) async -> (title: String, content: String, error: String?, changes: [RuleChangePreview]) {
         if !forceRefresh, rules == readingRules, let prepared = preparedContent(for: chapter) {
-            return (prepared.body.title, prepared.body.content, nil)
+            return (prepared.body.title, prepared.body.content, nil, prepared.body.changes)
         }
         let report: ChapterContentReport
         var stamp: ChapterContentStamp?
@@ -632,7 +643,7 @@ final class ReaderViewModel: ObservableObject {
                     try localService.loadContent(book: book, chapter: chapter)
                 }.value
             } catch {
-                return (chapter.title, "", error.localizedDescription)
+                return (chapter.title, "", error.localizedDescription, [])
             }
         }
         let processed = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : [])
@@ -642,7 +653,7 @@ final class ReaderViewModel: ObservableObject {
         if let stamp, error == nil, report.diagnostics.isEmpty, rules == readingRules {
             rememberPrepared(processed, chapter: chapter, stamp: stamp)
         }
-        return (processed.title, processed.content, error)
+        return (processed.title, processed.content, error, processed.changes)
     }
 
     func saveEditedContent(_ value: String) async throws {
@@ -673,6 +684,17 @@ final class ReaderViewModel: ObservableObject {
         }
         let value = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : []).content
         return value.isEmpty ? nil : value
+    }
+
+    @discardableResult
+    func setRule(_ id: Int64, disabled: Bool, position: Int) -> Book {
+        var config = book.readConfig ?? BookReadConfig()
+        var excluded = config.disabledReplaceRuleIDs ?? []
+        if disabled { excluded.insert(id) } else { excluded.remove(id) }
+        config.disabledReplaceRuleIDs = excluded.isEmpty ? nil : excluded
+        book.readConfig = config
+        invalidateProcessedContent(position: position)
+        return book
     }
 
     @discardableResult
@@ -738,6 +760,8 @@ final class ReaderViewModel: ObservableObject {
         let promotedContentResolved = isContinuationWindowReady
         currentIndex = value
         title = continuationTitle.isEmpty ? chapters[value].title : continuationTitle
+        previousChanges = changePreviews
+        changePreviews = promotedContentResolved ? continuationChanges : []
         content = continuationContent
         diagnostics = []
         requestedPosition = max(position, 0)
@@ -764,6 +788,8 @@ final class ReaderViewModel: ObservableObject {
         let promotedContentResolved = isPreviousWindowReady
         currentIndex = value
         title = previousTitle.isEmpty ? chapters[value].title : previousTitle
+        continuationChanges = changePreviews
+        changePreviews = promotedContentResolved ? previousChanges : []
         content = previousContent
         diagnostics = []
         requestedPosition = max(position, 0)

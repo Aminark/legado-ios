@@ -95,6 +95,7 @@ struct SourceCatalogIndexTests {
             return source
         }
         // Append duplicate IDs to verify batch test never traps on duplicate keys.
+        sources[1].ruleSearch?.checkKeyWord = "限定书名"
         sources.append(sources[1])
         sources.append(sources[2])
 
@@ -122,14 +123,18 @@ struct SourceCatalogIndexTests {
         #expect(model.skippedCount == 30)
         #expect(model.totalCount == 570)
         #expect(model.completedCount == 570)
-        // Every odd testable index fails, every even non-multiple-of-20 index passes.
+        // Empty result pages are inconclusive and never selected for cleanup.
         let passed = model.statuses.values.filter {
             if case .passed = $0 { return true }
             return false
         }.count
         let stillTesting = model.statuses.values.filter { $0 == .testing }.count
         #expect(stillTesting == 0)
-        #expect(passed + model.failedCount == 570)
+        let misses = model.statuses.values.filter { if case .noMatch = $0 { return true }; return false }.count
+        #expect(model.statuses[sources[1].id] == .noMatch("限定书名"))
+        #expect(misses == 299)
+        #expect(passed + misses + model.failedCount == 570)
+        #expect(model.selectedFailedIDs == [sources[3].id])
         #expect(model.selectedFailedIDs.count == model.failedCount)
         #expect(publishCount < 100)
     }
@@ -142,6 +147,10 @@ private actor BatchScaleTestTransport: HTTPTransport {
     func data(for request: URLRequest) async throws -> HTTPResponse {
         let host = request.url?.host ?? ""
         let number = Int(host.split(separator: ".").first?.replacingOccurrences(of: "batch-", with: "") ?? "") ?? 0
+        if number == 3 { throw URLError(.cannotConnectToHost) }
+        if number == 1, URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first?.value != "限定书名" {
+            throw URLError(.badURL)
+        }
         let payload = number.isMultiple(of: 2) ? okPayload : emptyPayload
         return .init(data: payload, statusCode: 200, headers: [:], finalURL: request.url!)
     }

@@ -376,3 +376,121 @@ final class WebDAVBackupCoordinator: ObservableObject {
         statusDetail = nil
     }
 }
+
+@MainActor
+final class ReaderProgressSync: ObservableObject {
+    struct Conflict {
+        let remote: WebDAVClient.ProgressFile
+        let key: String
+        let credentials: WebDAVCredentials
+    }
+
+    @Published private(set) var conflict: Conflict?
+    @Published private(set) var status = ""
+    @Published private(set) var busy = false
+    private let client = WebDAVClient()
+    private var job: Task<Void, Never>?
+    private var revision = UUID()
+
+    private func context(_ book: BookProgress) -> (WebDAVCredentials, String)? {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "webdavReadingProgress") else { return nil }
+        var credentials = WebDAVBackupCoordinator.shared.credentials
+        guard credentials.isConfigured else { return nil }
+        let directory = defaults.string(forKey: "webdavReadingDirectory") ?? "legado"
+        credentials.remoteDirectory = directory + "/bookProgress"
+        let parts = [credentials.serverURL, credentials.remoteDirectory, credentials.username, book.name, book.author]
+        let key = "readingSync." + ((try? JSONEncoder().encode(parts)) ?? Data()).base64EncodedString()
+        return (credentials, key)
+    }
+
+    private func remember(_ local: BookProgress, _ remote: BookProgress, key: String) {
+        if let data = try? JSONEncoder().encode(BookProgress.SyncBaseline(local: local, remote: remote)) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+        conflict = nil
+    }
+
+    func reset() {
+        revision = UUID()
+        job?.cancel()
+        conflict = nil
+        busy = false
+        status = ""
+    }
+
+    func check(_ local: BookProgress) {
+        reset()
+        guard let (credentials, key) = context(local) else { status = "请先在 WebDAV 云备份中配置跨设备续读"; return }
+        let token = revision
+        busy = true
+        job = Task {
+            defer { if revision == token { busy = false } }
+            do {
+                let file = try await client.readProgress(for: local, credentials: credentials)
+                guard revision == token, !Task.isCancelled else { return }
+                if let file {
+                    let baseline = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(BookProgress.SyncBaseline.self, from: $0) }
+                    let remote = file.progress
+                    switch local.syncAction(remote: remote, since: baseline) {
+                    case .synchronized:
+                        remember(local, remote, key: key)
+                        status = "进度已同步"
+                        return
+                    case .choose:
+                        conflict = Conflict(remote: file, key: key, credentials: credentials)
+                        status = "发现不同的云端进度"
+                        return
+                    case .upload: break
+                    }
+                }
+                try await client.writeProgress(local, replacing: file, credentials: credentials)
+                guard revision == token, !Task.isCancelled else { return }
+                remember(local, local, key: key)
+                status = "已保存本机进度"
+            } catch {
+                await handle(error, local: local, credentials: credentials, key: key, token: token)
+            }
+        }
+    }
+
+    func keepLocal(_ local: BookProgress) {
+        guard !busy, let choice = conflict, let (credentials, key) = context(local), key == choice.key, credentials == choice.credentials else { return }
+        let token = revision
+        busy = true
+        job = Task {
+            defer { if revision == token { busy = false } }
+            do {
+                try await client.writeProgress(local, replacing: choice.remote, credentials: credentials)
+                guard revision == token, !Task.isCancelled else { return }
+                remember(local, local, key: choice.key)
+                status = "已保存本机进度"
+            } catch {
+                await handle(error, local: local, credentials: credentials, key: key, token: token)
+            }
+        }
+    }
+
+    private func handle(_ error: Error, local: BookProgress, credentials: WebDAVCredentials, key: String, token: UUID) async {
+        guard revision == token, !Task.isCancelled else { return }
+        guard case WebDAVError.unexpectedStatus(412, _) = error else { status = error.localizedDescription; return }
+        do {
+            let updated = try await client.readProgress(for: local, credentials: credentials)
+            guard revision == token, !Task.isCancelled else { return }
+            if let updated {
+                conflict = Conflict(remote: updated, key: key, credentials: credentials)
+                status = "另一台设备刚更新了进度，请重新选择"
+            } else {
+                conflict = nil
+                status = "云端记录已被移除，请重新检查"
+            }
+        } catch { if revision == token { status = error.localizedDescription } }
+    }
+
+    func accept(_ local: BookProgress) -> Bool {
+        guard let choice = conflict, let (credentials, key) = context(local), key == choice.key, credentials == choice.credentials else { return false }
+        remember(local, choice.remote.progress, key: choice.key)
+        status = "已采用云端位置"
+        return true
+    }
+}

@@ -231,7 +231,7 @@ private struct BookshelfView: View {
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.secondary)
                                     Button { open(book) } label: {
-                                        ContinueReadingCard(book: book)
+                                        ContinueReadingCard(book: book, source: sources.source(id: book.origin))
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("继续阅读，\(book.name)，\(BookReadingPresentation.position(book))")
@@ -521,8 +521,8 @@ private struct BookshelfBookLink: View {
 
     var body: some View {
         Button(action: open) {
-            if grid { BookshelfGridItem(book: book) }
-            else { BookshelfRow(book: book, compact: compact) }
+            if grid { BookshelfGridItem(book: book, source: source) }
+            else { BookshelfRow(book: book, source: source, compact: compact) }
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -545,6 +545,7 @@ private struct BookshelfBookLink: View {
 
 private struct BookshelfGridItem: View {
     let book: Book
+    var source: BookSource? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -552,7 +553,7 @@ private struct BookshelfGridItem: View {
                 BookCoverArtwork(
                     title: book.name,
                     author: book.author,
-                    remoteURL: book.coverUrl,
+                    remoteURL: book.coverUrl, source: source, bookURL: book.bookUrl,
                     width: geometry.size.width,
                     height: geometry.size.height
                 )
@@ -604,6 +605,7 @@ private struct BookshelfBookDestination: View {
 private struct ContinueReadingCard: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let book: Book
+    var source: BookSource? = nil
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
@@ -641,7 +643,7 @@ private struct ContinueReadingCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if !dynamicTypeSize.isAccessibilitySize {
-                BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.coverUrl, width: 94, height: 140)
+                BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.coverUrl, source: source, bookURL: book.bookUrl, width: 94, height: 140)
             }
         }
         .padding(20)
@@ -951,6 +953,7 @@ struct BookshelfReadView: View {
 
 private struct BookshelfRow: View {
     let book: Book
+    var source: BookSource? = nil
     var compact = false
     @ScaledMetric(relativeTo: .body) private var coverWidth = 52
 
@@ -969,7 +972,7 @@ private struct BookshelfRow: View {
             BookCoverArtwork(
                 title: book.name,
                 author: book.author,
-                remoteURL: book.coverUrl,
+                remoteURL: book.coverUrl, source: source, bookURL: book.bookUrl,
                 width: compact ? 40 : coverWidth,
                 height: compact ? 56 : coverWidth * 1.42
             )
@@ -1203,7 +1206,7 @@ struct SearchView: View {
                     NavigationLink {
                         BookDetailView(searchBook: book, source: source)
                     } label: {
-                        SearchBookRow(book: book)
+                        SearchBookRow(book: book, source: source)
                     }
                     .buttonStyle(.plain)
                     .onAppear { resultAppeared(book) }
@@ -1415,13 +1418,14 @@ private struct SearchStateCard<Actions: View>: View {
 
 private struct SearchBookRow: View {
     let book: SearchBook
+    var source: BookSource? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
             BookCoverArtwork(
                 title: book.name,
                 author: book.author,
-                remoteURL: book.coverURL,
+                remoteURL: book.coverURL, source: source, bookURL: book.bookURL,
                 width: 52,
                 height: 74
             )

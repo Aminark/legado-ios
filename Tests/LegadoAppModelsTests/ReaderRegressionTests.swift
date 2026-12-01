@@ -398,6 +398,31 @@ struct ReaderRegressionTests {
         #expect(wrongModel.commentsTarget(at: 0) == nil)
     }
 
+    @Test func rulePreviewsFollowTheVisibleChapterAndBookOverrides() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let book = Book(bookUrl: "book", name: "书", origin: "source")
+        let chapters = (0..<2).map { BookChapter(url: "c\($0)", title: "第\($0)章", bookUrl: book.id, index: $0) }
+        let cache = ChapterContentCache(directory: directory)
+        try await cache.save(.init(bookURL: book.id, chapterURL: "c0", content: "甲原文", sourceID: book.origin))
+        try await cache.save(.init(bookURL: book.id, chapterURL: "c1", content: "乙原文", sourceID: book.origin))
+        let rules = [ReplaceRule(id: 1, name: "甲", pattern: "甲", replacement: "A"),
+                     ReplaceRule(id: 2, name: "乙", pattern: "乙", replacement: "B")]
+        let model = ReaderViewModel(book: book, chapters: chapters, initialIndex: 0,
+            source: .init(bookSourceUrl: book.origin, bookSourceName: "源"), service: SourceAwareReaderLoader(), cache: cache)
+        await model.load(rules: rules, prefetchNextChapter: false)
+        #expect(model.changePreviews.map(\.ruleID) == [1])
+        await model.prepareContinuousReading(rules: rules)
+        #expect(model.updateContinuousPosition(chapter: 1))
+        #expect(model.changePreviews.map(\.ruleID) == [2])
+        _ = model.setRule(2, disabled: true, position: 1)
+        await model.load(rules: rules, prefetchNextChapter: false)
+        #expect(model.content == "乙原文" && model.changePreviews.isEmpty)
+        _ = model.setRule(2, disabled: false, position: 1)
+        await model.load(rules: rules, prefetchNextChapter: false)
+        #expect(model.content == "B原文" && model.changePreviews.map(\.ruleID) == [2])
+    }
+
     @Test func resegmentationKeepsCachedImagesAcrossCurrentAdjacentAndContinuousContent() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

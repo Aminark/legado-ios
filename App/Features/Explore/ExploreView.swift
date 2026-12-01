@@ -467,7 +467,7 @@ private struct ExploreSourceView: View {
                 NavigationLink {
                     BookDetailView(searchBook: book, source: model.source)
                 } label: {
-                    ExploreBookRow(book: book)
+                    ExploreBookRow(book: book, source: model.source)
                 }
                 .buttonStyle(.plain)
                 .onAppear { model.loadNextPageIfNeeded(current: book) }
@@ -488,10 +488,11 @@ private struct ExploreSourceView: View {
 
 private struct ExploreBookRow: View {
     let book: SearchBook
+    let source: BookSource
 
     var body: some View {
         HStack(alignment: .top, spacing: 13) {
-            BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.coverURL, width: 52, height: 74)
+            BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.coverURL, source: source, bookURL: book.bookURL, width: 52, height: 74)
             VStack(alignment: .leading, spacing: 6) {
                 Text(book.name)
                     .font(.body.weight(.medium))

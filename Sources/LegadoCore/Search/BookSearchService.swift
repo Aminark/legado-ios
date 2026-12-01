@@ -28,6 +28,8 @@ public actor BookSearchHistory {
         var success: Date?
         var failure: Date?
         var failures = 0
+        var lastTiming: Date?
+        var successfulDurations: [TimeInterval]?
     }
     private var entries: [String: Entry]
     private let defaults: UserDefaults?
@@ -47,17 +49,34 @@ public actor BookSearchHistory {
             if let success = entry.success, now.timeIntervalSince(success) < 7 * 86_400 { return 1 }
             return 2
         }
-        return sources.enumerated().sorted {
-            let lhs = rank($0.element), rhs = rank($1.element)
-            if lhs != rhs { return lhs < rhs }
-            return $0.offset < $1.offset
-        }.map(\.element)
+        // A cold source can still precede a consistently slow source. Only compare
+        // timings within the recent-success group, keeping user choices first.
+        func latencyBand(_ source: BookSource) -> Int {
+            guard let entry = entries[source.id], let measured = entry.lastTiming,
+                  now.timeIntervalSince(measured) <= 86_400,
+                  let samples = entry.successfulDurations, samples.count >= 3 else { return 4 }
+            let median = samples.sorted()[samples.count / 2]
+            return Int(min(120, max(0, median)) * 4)
+        }
+        return sources.enumerated().map { item in
+            let group = rank(item.element)
+            return (source: item.element, group: group, band: group == 1 ? latencyBand(item.element) : 0, index: item.offset)
+        }.sorted {
+            ($0.group, $0.band, $0.index) < ($1.group, $1.band, $1.index)
+        }.map(\.source)
     }
 
-    public func record(_ outcome: SourceSearchOutcome, now: Date = Date()) {
+    public func record(_ outcome: SourceSearchOutcome, duration: TimeInterval? = nil, now: Date = Date()) {
         guard !outcome.diagnostics.contains(where: { $0.code == "search.cancelled" }) else { return }
         var entry = entries[outcome.sourceID] ?? Entry()
         if !outcome.books.isEmpty {
+            if let duration, duration.isFinite, duration >= 0 {
+                let recent = entry.lastTiming.map { now.timeIntervalSince($0) <= 86_400 } ?? false
+                var samples = recent ? entry.successfulDurations ?? [] : []
+                entry.lastTiming = now
+                samples.append(duration)
+                entry.successfulDurations = Array(samples.suffix(5))
+            }
             entry.success = now
             entry.failures = 0
         } else if outcome.diagnostics.contains(where: { $0.severity == .error }) {
@@ -182,6 +201,7 @@ public struct BookSearchService: Sendable {
         maximumItemsPerSource: Int = 200,
         maximumResponseBytes: Int = 8 * 1_024 * 1_024,
         recordHistory: Bool = true,
+        usesSourceTestKeywords: Bool = false,
         onSourceStarted: (@Sendable (String) -> Void)? = nil
     ) -> AsyncStream<SourceSearchOutcome> {
         var seen = Set<String>()
@@ -195,7 +215,7 @@ public struct BookSearchService: Sendable {
         return AsyncStream { continuation in
             let task = Task {
                 let ordered = recordHistory ? await history.ordered(enabled, preferred: preferredSourceIDs) : enabled
-                await withTaskGroup(of: SourceSearchOutcome.self) { group in
+                await withTaskGroup(of: (SourceSearchOutcome, TimeInterval).self) { group in
                     var complexRunning = 0
                     let complexLimit = min(concurrency, complexCap)
                     func isComplex(_ source: BookSource) -> Bool {
@@ -227,25 +247,27 @@ public struct BookSearchService: Sendable {
                         }
                         onSourceStarted?(source.id)
                         group.addTask {
-                            await search(
-                                keyword: keyword,
+                            let start = ProcessInfo.processInfo.systemUptime
+                            let outcome = await search(
+                                keyword: usesSourceTestKeywords ? source.testKeyword(fallback: keyword) : keyword,
                                 page: page,
                                 source: source,
                                 timeoutLimit: enabled.count > 1 ? 8 : 30,
                                 maximumItemsPerSource: maximumItemsPerSource,
                                 maximumResponseBytes: maximumResponseBytes
                             )
+                            return (outcome, ProcessInfo.processInfo.systemUptime - start)
                         }
                         return true
                     }
                     for _ in 0..<concurrency { if !enqueue() { break } }
-                    while let outcome = await group.next() {
+                    while let (outcome, duration) = await group.next() {
                         if complexIDs.contains(outcome.sourceID) { complexRunning -= 1 }
                         guard !Task.isCancelled else {
                             group.cancelAll()
                             break
                         }
-                        if recordHistory { await history.record(outcome) }
+                        if recordHistory { await history.record(outcome, duration: page == 1 ? duration : nil) }
                         continuation.yield(outcome)
                         _ = enqueue()
                     }

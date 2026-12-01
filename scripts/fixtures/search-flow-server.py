@@ -4,6 +4,7 @@ The slow source keeps the first search active after the fast source's last row
 is visible. This reproduces pagination depending only on that row's onAppear.
 """
 
+import base64
 import http.server
 import json
 import threading
@@ -23,18 +24,53 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     failed_once = set()
     retry_lock = threading.Lock()
 
+    progress_files = {}
+
+    def progress_path(self):
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        return path if path.startswith("/dav/legado/bookProgress/迁移回归第二页_测试作者 ") and path.endswith(".json") else None
+
+    def do_PUT(self):
+        path = self.progress_path()
+        if not path:
+            self.send_error(404)
+            return
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with self.retry_lock:
+            version = self.progress_files.get(path, (1, None))[0]
+            if self.headers.get("If-Match") != f'"{version}"':
+                self.send_error(412)
+                return
+            self.progress_files[path] = (version + 1, payload)
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(parsed.query)
         parts = parsed.path.strip("/").split("/")
-        if parsed.path == "/source.json":
+        session = query.get("session", ["fixture"])[0]
+        path = self.progress_path()
+        etag = None
+        if path:
+            name, author = path.rsplit("/", 1)[-1][:-5].split("_", 1)
+            android = {"name": name, "author": author, "durChapterIndex": 99, "durChapterTitle": "渡口",
+                       "durChapterPos": 0, "durChapterTime": 1764000000000}
+            with self.retry_lock:
+                version, payload = self.progress_files.get(path, (1, android))
+            etag = f'"{version}"'
+        elif parsed.path == "/source.json":
+            # Each import represents a different test library, including the
+            # (name, author) identity shared by both candidate sources.
+            session = uuid.uuid4().hex
             source = {
                 "bookSourceUrl": BASE_URL + "/search-flow/fast",
                 "bookSourceName": "搜索分页回归源",
                 "bookSourceGroup": "00 阅读回归",
                 "enabled": True,
-                "searchUrl": BASE_URL + "/search?page={{page}}&key={{key}}",
-                "ruleSearch": {"bookList": "$.books", "name": "$.name", "author": "$.author", "bookUrl": "$.url"},
+                "header": json.dumps({"X-Fixture-Reader": "legado"}),
+                "searchUrl": BASE_URL + "/search?page={{page}}&key={{key}}&session=" + session,
+                "ruleSearch": {"bookList": "$.books", "name": "$.name", "author": "$.author", "bookUrl": "$.url", "coverUrl": "$.cover"},
                 "ruleBookInfo": {"name": "$.name", "author": "$.author", "tocUrl": "$.toc"},
                 "ruleToc": {"chapterList": "$.chapters", "chapterName": "$.name", "chapterUrl": "$.url"},
                 "ruleContent": {"content": "$.content"},
@@ -42,26 +78,43 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                                "contentRule": "$.body", "authorRule": "$.author", "idRule": "$.id",
                                "nextReviewUrl": "$.next"},
             }
-            slow = dict(source, bookSourceUrl=BASE_URL + "/search-flow/slow", bookSourceName="搜索延迟回归源", searchUrl=BASE_URL + "/slow")
+            slow = dict(source, bookSourceUrl=BASE_URL + "/search-flow/slow", bookSourceName="搜索延迟回归源", searchUrl=BASE_URL + "/slow?key={{key}}&session=" + session)
             payload = [source, slow]
+        elif parsed.path == "/cover.png":
+            allowed = (self.headers.get("X-Fixture-Reader") == "legado"
+                       and self.headers.get("Referer") == BASE_URL + "/covers/")
+            if not allowed:
+                self.send_error(403)
+                return
+            image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQzIwAAAGpAOuuUmRYAAAAAElFTkSuQmCC")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(image)))
+            self.end_headers()
+            self.wfile.write(image)
+            return
         elif parsed.path == "/slow":
             time.sleep(3)
-            payload = {"books": []}
+            matches = query.get("key") == ["迁移回归第二页"]
+            payload = {"books": [{"name": "迁移回归第二页", "author": "测试作者 " + session,
+                                  "url": BASE_URL + f"/book/alternate-{session}/2"}] if matches else []}
         elif parsed.path == "/search":
             page = int(query.get("page", ["1"])[0])
             names = {1: "迁移回归第一页", 2: "迁移回归第二页"}
             # Isolate persisted reading positions and the one-shot retry between test runs.
-            payload = {"books": [{"name": names[page], "author": "测试作者",
-                                  "url": BASE_URL + f"/book/{uuid.uuid4().hex}/{page}"}] if page in names else []}
+            payload = {"books": [{"name": names[page], "author": "测试作者 " + session,
+                                  "cover": "/cover.png," + json.dumps({"headers": {"Referer": BASE_URL + "/covers/"}}),
+                                  "url": BASE_URL + f"/book/{session}/{page}"}] if page in names else []}
         elif len(parts) == 3 and parts[0] == "book":
-            payload = {"name": "迁移回归第二页", "author": "测试作者", "toc": BASE_URL + f"/toc/{parts[1]}"}
+            payload = {"name": "迁移回归第二页", "author": "测试作者 " + parts[1].removeprefix("alternate-"), "toc": BASE_URL + f"/toc/{parts[1]}"}
         elif len(parts) == 2 and parts[0] == "toc":
             payload = {"chapters": [
                 {"name": chapter[0], "url": BASE_URL + f"/chapter/{parts[1]}/{number}"}
                 for number, chapter in enumerate(CHAPTERS, 1)
             ]}
         elif len(parts) == 3 and parts[0] == "chapter" and parts[2] in ("1", "2", "3"):
-            payload = {"content": CHAPTERS[int(parts[2]) - 1][1]}
+            prefix = "候选版本：" if parts[1].startswith("alternate-") else ""
+            payload = {"content": prefix + CHAPTERS[int(parts[2]) - 1][1]}
         elif len(parts) == 4 and parts[0] == "chapter" and parts[3] == "comments":
             second_page = query.get("page") == ["2"]
             if parts[2] == "2" or second_page:
@@ -89,6 +142,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             return
         body = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(200)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

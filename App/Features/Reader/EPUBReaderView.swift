@@ -40,6 +40,7 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
 
     @Published private(set) var navigator: EPUBNavigatorViewController?
     @Published private(set) var location: Locator?
+    @Published private(set) var returnLocation: Locator?
     private var isJumping = false
     @Published private(set) var currentChapter: BookChapter?
     private var visibleChapterTask: Task<Void, Never>?
@@ -159,21 +160,32 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
         await jump(to: target)
     }
 
-    private func jump(to target: Locator) async {
+    private func jump(to target: Locator, restoring: Bool = false) async {
         guard let navigator, !isJumping else { return }
         isJumping = true
         defer { isJumping = false }
+        var origin: Locator?
+        if !restoring, returnLocation == nil { origin = await navigator.firstVisibleElementLocator() ?? location }
         let changesResource = location?.href != target.href
         guard await navigator.go(to: target, options: .init(animated: changesResource)) else {
             errorMessage = "无法跳转到这段内容"
             return
         }
+        if restoring { returnLocation = nil }
+        else if let origin, returnLocation == nil { returnLocation = origin }
         // A cross-resource jump queues the spread load. Address the fragment again
         // on the now-current spread, where Readium waits for the actual navigation.
         if changesResource, !target.locations.fragments.isEmpty {
             _ = await navigator.go(to: target)
         }
     }
+
+    func restoreReadingLocation() async {
+        guard let returnLocation else { return }
+        await jump(to: returnLocation, restoring: true)
+    }
+
+    func dismissReturnLocation() { returnLocation = nil }
 
     func go(to bookmark: Bookmark) async {
         if let json = bookmark.epubLocation, let locator = try? Locator(jsonString: json) {
@@ -387,9 +399,17 @@ struct EPUBReaderView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if model.showsControls, model.navigator != nil {
-                bottomBar
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            VStack(alignment: .trailing, spacing: 4) {
+                if model.returnLocation != nil {
+                    HStack {
+                        Button("回到跳转前的位置") { Task { await model.restoreReadingLocation() } }
+                        Button { model.dismissReturnLocation() } label: { Image(systemName: "xmark") }
+                            .accessibilityLabel("关闭返回提示")
+                    }.font(.footnote).padding(10).background(.regularMaterial, in: Capsule()).padding(.horizontal)
+                }
+                if model.showsControls, model.navigator != nil {
+                    bottomBar.transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
         }
         .animation(.easeOut(duration: 0.2), value: model.showsControls)

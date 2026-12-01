@@ -136,8 +136,40 @@ struct PortableLibraryTests {
         let second = try await completion(reopened)
         #expect(second.saved == 3 && second.failed == 0)
         #expect(await loader.calls == ["p1", "p2", "p3", "p2"])
+        var updated = source
+        updated.header = #"{"X-Layout":"new"}"#
+        try await reopened.enqueue(book: book, chapters: chapters, source: updated)
+        #expect(try await completion(reopened).saved == 3)
+        #expect(await loader.calls.suffix(3) == ["p1", "p2", "p3"])
         try await reopened.remove(book.id)
         #expect(try files.content(book: book.id, chapter: "p1") == nil)
+    }
+
+    @Test(arguments: [false, true]) func lateChapterResponseCannotOverwriteNewSettingsOrAnEdit(edit: Bool) async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = BookSource(bookSourceUrl: UUID().uuidString, bookSourceName: "源")
+        let book = Book(bookUrl: "book", name: "书", origin: source.id)
+        let chapter = BookChapter(url: "p1", title: "章", bookUrl: book.id, index: 0)
+        let cache = ChapterContentCache(directory: root)
+        let gate = InterruptedLoader()
+        let coordinator = ChapterContentCoordinator(loader: gate, cache: cache)
+        let request = Task { await coordinator.load(book: book, chapter: chapter, source: source, forceRefresh: true) }
+        for _ in 0..<200 {
+            if await gate.waiting { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(await gate.waiting)
+        defer { BookSourceRuntimeStore.shared.put(sourceID: source.id, key: "loginInfo", value: "") }
+        if edit {
+            try await coordinator.saveEditedContent(book: book, chapter: chapter, title: nil, content: "校正")
+        } else {
+            BookSourceRuntimeStore.shared.put(sourceID: source.id, key: "loginInfo", value: "新版式")
+        }
+        await gate.release()
+        let result = await request.value
+        #expect(result.report.content == (edit ? "校正" : ""))
+        #expect(try await cache.load(bookURL: book.id, chapterURL: chapter.url)?.content == (edit ? "校正" : nil))
     }
 
     @Test func interruptedBatchRecoversChaptersWrittenBeforeCheckpoint() async throws {
@@ -175,6 +207,60 @@ struct PortableLibraryTests {
         #expect(await loader.calls == ["p1"])
     }
 
+    @Test func offlineComicRetriesOnlyMissingAssetsAndReadsWithNetworkDown() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = OfflineEditionFiles(root: root.appendingPathComponent("offline"))
+        let cache = ChapterContentCache(directory: root.appendingPathComponent("transient"), offlineFiles: files)
+        let transport = OfflineImageTransport()
+        let images = ChapterImageLoader(transport: transport, policy: .init())
+        let coordinator = ChapterContentCoordinator(loader: ComicPageLoader(), cache: cache)
+        let queue = OfflineEditions(files: files, coordinator: coordinator, imageLoader: images)
+        var source = BookSource(bookSourceUrl: "https://comic.invalid", bookSourceName: "图源")
+        source.bookSourceType = 2
+        var book = Book(bookUrl: "comic", name: "漫画", origin: source.id)
+        book.durChapterIndex = 2
+        let chapters = (0..<14).map { BookChapter(url: "https://comic.invalid/ch/\($0)", title: "第\($0)话", bookUrl: book.id, index: $0) }
+        try await queue.enqueue(book: book, chapters: chapters, source: source, scope: .nextTen)
+        let partial = try await completion(queue)
+        #expect(partial.total == 10 && partial.imagesFound == 20 && partial.imagesSaved == 19 && partial.failed == 1)
+        let reopened = OfflineEditions(files: files, coordinator: coordinator, imageLoader: images)
+        try await reopened.activate(sources: [source])
+        await transport.delayRetry()
+        try await reopened.resume(book.id)
+        for _ in 0..<200 {
+            if await transport.isWaiting { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(await transport.isWaiting)
+        do { try await reopened.pause(book.id) }
+        catch { await transport.release(); throw error }
+        await transport.release()
+        let resumed = OfflineEditions(files: files, coordinator: coordinator, imageLoader: images)
+        try await resumed.activate(sources: [source])
+        try await resumed.resume(book.id)
+        let complete = try await completion(resumed)
+        #expect(complete.failed == 0 && complete.imagesSaved == 20)
+        #expect(await transport.calls == 22)
+        try await resumed.enqueue(book: book, chapters: chapters, source: source, scope: .wholeBook)
+        #expect(try await completion(resumed).total == 14)
+        try await cache.removeAll()
+        await transport.disconnect()
+        let calls = await transport.calls
+        let chapter = chapters[9]
+        let page = try #require(try await cache.load(bookURL: book.id, chapterURL: chapter.url))
+        for image in ChapterImageParser().blocks(in: page.content, baseURL: nil, allowBareURLs: true) {
+            guard case .image(let address) = image.content else { continue }
+            let bytes = try await images.load(address, source: source, book: book, chapter: chapter, offlineFiles: files)
+            #expect(bytes.starts(with: [137, 80, 78, 71]))
+        }
+        #expect(await transport.calls == calls)
+        try await resumed.remove(book.id)
+        await #expect(throws: (any Error).self) {
+            _ = try await images.load("https://comic.invalid/9-a.png", source: source, book: book, chapter: chapter, offlineFiles: files)
+        }
+    }
+
     private func completion(_ queue: OfflineEditions) async throws -> OfflineEditionProgress {
         for _ in 0..<500 {
             if let value = await queue.progress.first, value.state == .finished { return value }
@@ -207,5 +293,40 @@ private actor InterruptedLoader: ChapterContentLoading {
     func loadContent(book: Book, chapter: BookChapter, source: BookSource, nextChapterURL: String?, maxPages: Int) async -> ChapterContentReport {
         if chapter.url == "p1", !released { await withCheckedContinuation { suspended = $0 } }
         return .init(content: "正文 " + chapter.url)
+    }
+}
+
+private struct ComicPageLoader: ChapterContentLoading {
+    func loadContent(book: Book, chapter: BookChapter, source: BookSource, nextChapterURL: String?, maxPages: Int) async -> ChapterContentReport {
+        .init(content: "https://comic.invalid/\(chapter.index)-a.png\nhttps://comic.invalid/\(chapter.index)-b.png")
+    }
+}
+
+private actor OfflineImageTransport: HTTPTransport {
+    var calls = 0
+    private var online = true
+    private var failedOnce = false
+    private var hold = false
+    private var suspended: CheckedContinuation<Void, Never>?
+    var isWaiting: Bool { suspended != nil }
+    func delayRetry() { hold = true }
+    func release() {
+        hold = false
+        suspended?.resume()
+        suspended = nil
+    }
+    func disconnect() { online = false }
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        calls += 1
+        guard online, let url = request.url else { throw URLError(.notConnectedToInternet) }
+        if url.lastPathComponent == "2-b.png", !failedOnce {
+            failedOnce = true
+            throw URLError(.cannotLoadFromNetwork)
+        }
+        if hold && url.lastPathComponent == "2-b.png" {
+            await withCheckedContinuation { suspended = $0 }
+        }
+        let data = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aV9sAAAAASUVORK5CYII=")!
+        return HTTPResponse(data: data, statusCode: 200, headers: [:], finalURL: url)
     }
 }

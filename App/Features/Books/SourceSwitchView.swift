@@ -11,6 +11,7 @@ final class SourceSwitchViewModel: ObservableObject {
 
     private let book: Book
     var bookName: String { book.name }
+    var currentChapter: String? { book.durChapterTitle }
     private let service: BookSourceSwitchService
     private var selectionGeneration = 0
 
@@ -48,6 +49,7 @@ final class SourceSwitchViewModel: ObservableObject {
         return (report, source)
     }
 
+    func reportObsoletePreview() { errorMessage = "书源设置已变化，请重新选择并预览。" }
     func clearError() { errorMessage = nil }
     func reportSaveFailure() { errorMessage = "换源未能保存到书架，请重试。已保留当前书源和阅读位置。" }
     func cancelSelection() { selectionGeneration &+= 1 }
@@ -56,6 +58,9 @@ final class SourceSwitchViewModel: ObservableObject {
 struct SourceSwitchView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model: SourceSwitchViewModel
+    @State private var preview: AvailableBookSource?
+    @State private var wantsCandidates: Bool
+    @State private var selectionTask: Task<Void, Never>?
     @State private var isSaving = false
     let sources: [BookSource]
     let onSwitched: @MainActor (BookSourceSwitchReport, BookSource) async -> Bool
@@ -64,16 +69,21 @@ struct SourceSwitchView: View {
         book: Book,
         sources: [BookSource],
         demoCandidates: [BookSourceCandidate] = [],
+        suggestion: AvailableBookSource? = nil,
         onSwitched: @escaping @MainActor (BookSourceSwitchReport, BookSource) async -> Bool
     ) {
         self.sources = sources
         self.onSwitched = onSwitched
+        _preview = State(initialValue: suggestion)
+        _wantsCandidates = State(initialValue: suggestion == nil)
         _model = StateObject(wrappedValue: SourceSwitchViewModel(book: book, candidates: demoCandidates))
     }
 
     var body: some View {
         Group {
-            if model.candidates.isEmpty && (model.state == .searching || model.state == .idle) {
+            if let preview {
+                chapterPreview(preview)
+            } else if model.candidates.isEmpty && (model.state == .searching || model.state == .idle) {
                 VStack(spacing: 14) {
                     ProgressView()
                     Text("正在从其他书源查找同名作品…").foregroundStyle(.secondary)
@@ -105,11 +115,18 @@ struct SourceSwitchView: View {
         .navigationTitle("为《\(model.bookName)》换源")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                if let preview {
+                    Button("确认换源") { confirm(preview) }
+                        .disabled(isSaving)
+                        .accessibilityIdentifier("sourceSwitch.confirm")
+                }
+            }
             ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(isSaving) }
         }
         .interactiveDismissDisabled(isSaving)
-        .task { await model.load(sources: sources) }
-        .onDisappear { model.cancelSelection() }
+        .task(id: wantsCandidates) { if wantsCandidates { await model.load(sources: sources) } }
+        .onDisappear { selectionTask?.cancel(); model.cancelSelection() }
         .alert("换源失败", isPresented: Binding(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.clearError() } }
@@ -120,17 +137,51 @@ struct SourceSwitchView: View {
         }
     }
 
+    private func confirm(_ choice: AvailableBookSource) {
+        guard !isSaving else { return }
+        guard let current = sources.first(where: { $0.id == choice.source.id && $0.enabled }),
+              current.chapterConfiguration == choice.report.verifiedConfiguration else {
+            preview = nil
+            wantsCandidates = true
+            model.reportObsoletePreview()
+            return
+        }
+        isSaving = true
+        Task {
+            defer { isSaving = false }
+            if await onSwitched(choice.report, current) { dismiss() }
+            else { model.reportSaveFailure() }
+        }
+    }
+
+    private func chapterPreview(_ choice: AvailableBookSource) -> some View {
+        List {
+            Section("章节定位") {
+                if let current = model.currentChapter, !current.isEmpty {
+                    ReadingLabeledContent("当前章节", value: current)
+                }
+                ReadingLabeledContent("候选书源", value: choice.source.bookSourceName)
+                Text(choice.report.book.durChapterTitle ?? "未命名章节").font(.headline)
+                Text(choice.report.exactChapterMatch ? "按章节标题或章号匹配，请核对正文。" : "按原目录位置估算，请核对正文。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("正文预览") {
+                Text(String((choice.report.verifiedContent?.content ?? "").prefix(700)))
+                    .accessibilityIdentifier("sourceSwitch.excerpt")
+            }
+            Section {
+                Button("查看其他候选") { preview = nil; wantsCandidates = true }
+            }
+            .disabled(isSaving)
+        }
+        .listStyle(.insetGrouped)
+    }
+
     private func candidateRow(_ candidate: BookSourceCandidate) -> some View {
         Button {
-            Task {
-                if let (report, source) = await model.select(candidate, sources: sources) {
-                    isSaving = true
-                    defer { isSaving = false }
-                    if await onSwitched(report, source) {
-                        dismiss()
-                    } else {
-                        model.reportSaveFailure()
-                    }
+            selectionTask = Task {
+                if let (report, source) = await model.select(candidate, sources: sources), !Task.isCancelled {
+                    preview = AvailableBookSource(report: report, source: source)
                 }
             }
         } label: {

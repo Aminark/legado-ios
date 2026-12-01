@@ -43,7 +43,9 @@ final class EPUBReaderIntegrationTests: XCTestCase {
         readConfig.epubLocation = try locator.jsonString()
         saved.readConfig = readConfig
         saved.durChapterIndex = try XCTUnwrap(model.currentChapter).index
-        await model.go(toProgress: 0)
+        XCTAssertEqual(EPUBReaderModel.path(try XCTUnwrap(model.returnLocation).href.string), "cover.xhtml")
+        await model.restoreReadingLocation()
+        XCTAssertNil(model.returnLocation)
         try await waitForLocation("cover.xhtml", in: model)
         await model.go(toProgress: 1)
         try await waitForLocation("Text/chapter.xhtml", in: model)

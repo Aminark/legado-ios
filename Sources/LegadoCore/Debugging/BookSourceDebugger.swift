@@ -85,7 +85,7 @@ public struct BookSourceDebugger: Sendable {
         report.steps.append(.init(
             stage: .configuration,
             status: missing.isEmpty ? .passed : .failed,
-            summary: missing.isEmpty ? "搜索、详情、目录、正文规则均已配置" : "缺少：\(missing.joined(separator: "、"))",
+            summary: missing.isEmpty ? "搜索、目录和正文规则已配置" : "缺少：\(missing.joined(separator: "、"))",
             diagnostics: missing.map {
                 .init(severity: .error, code: "debug.configuration", message: "缺少\($0)配置", rule: source.bookSourceName)
             }
@@ -97,13 +97,17 @@ public struct BookSourceDebugger: Sendable {
 
         let searchStart = ProcessInfo.processInfo.systemUptime
         let search = await searchService.search(keyword: keyword, page: 1, source: source)
-        let searchStep = step(
+        var searchStep = step(
             stage: .search,
             hasOutput: !search.books.isEmpty,
             summary: search.books.isEmpty ? "没有解析到搜索结果" : "解析到 \(search.books.count) 条结果",
             diagnostics: search.diagnostics,
             started: searchStart
         )
+        if search.books.isEmpty, !search.diagnostics.contains(where: { $0.severity == .error }) {
+            searchStep.status = .warning
+            searchStep.summary = "未命中「\(keyword)」，可换词复测"
+        }
         report.steps.append(searchStep)
         guard let searchBook = search.books.first else {
             appendSkipped(after: .search, to: &report, reason: "搜索阶段没有样本书籍")
@@ -111,16 +115,22 @@ public struct BookSourceDebugger: Sendable {
         }
         report.sampleBookName = searchBook.name
 
+        guard !Task.isCancelled else { return report }
         let detailStart = ProcessInfo.processInfo.systemUptime
         let detail = await bookService.loadDetail(searchBook: searchBook, source: source)
-        report.steps.append(step(
-            stage: .detail,
-            hasOutput: !detail.book.name.isEmpty,
-            summary: "样本《\(detail.book.name)》；目录地址已\(!detail.book.tocUrl.isEmpty ? "解析" : "回退")",
-            diagnostics: detail.diagnostics,
-            started: detailStart
-        ))
+        if source.ruleBookInfo == nil {
+            report.steps.append(.init(stage: .detail, status: .skipped, summary: "未单独配置详情，使用搜索结果继续验证目录"))
+        } else {
+            report.steps.append(step(
+                stage: .detail,
+                hasOutput: !detail.book.name.isEmpty,
+                summary: "样本《\(detail.book.name)》，目录地址已\(!detail.book.tocUrl.isEmpty ? "解析" : "回退")",
+                diagnostics: detail.diagnostics,
+                started: detailStart
+            ))
+        }
 
+        guard !Task.isCancelled else { return report }
         let tocStart = ProcessInfo.processInfo.systemUptime
         let toc = await bookService.loadChapters(book: detail.book, source: source, maxPages: 5)
         report.steps.append(step(
@@ -137,6 +147,7 @@ public struct BookSourceDebugger: Sendable {
         report.sampleChapterTitle = chapter.title
 
         let next = toc.chapters.drop(while: { $0.id != chapter.id }).dropFirst().first(where: { !$0.isVolume })?.url
+        guard !Task.isCancelled else { return report }
         let contentStart = ProcessInfo.processInfo.systemUptime
         let content = await bookService.loadContent(
             book: detail.book,
@@ -160,7 +171,6 @@ public struct BookSourceDebugger: Sendable {
     private func missingConfiguration(_ source: BookSource) -> [String] {
         var missing: [String] = []
         if source.searchUrl?.isEmpty != false || source.ruleSearch == nil { missing.append("搜索") }
-        if source.ruleBookInfo == nil { missing.append("详情") }
         if source.ruleToc?.chapterList?.isEmpty != false { missing.append("目录") }
         if source.ruleContent?.content?.isEmpty != false { missing.append("正文") }
         return missing

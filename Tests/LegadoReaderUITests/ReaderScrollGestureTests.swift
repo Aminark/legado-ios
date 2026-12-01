@@ -799,9 +799,15 @@ final class ReaderScrollGestureTests: XCTestCase {
             (reader.value as? String ?? "").contains("chapter=69 ")
         }, evaluatedWith: nil)
         wait(for: [moved], timeout: 10)
-        showMenu()
-        XCTAssertTrue(app.buttons["目录"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["reader.returnToPosition"].exists)
+        let back = app.buttons["reader.returnToPosition"]
+        if !back.isHittable { showMenu() }
+        XCTAssertTrue(back.waitForExistence(timeout: 8))
+        back.tap()
+        let returned = expectation(for: NSPredicate { _, _ in
+            (try? self.value("position", in: reader)) == origin
+        }, evaluatedWith: nil)
+        wait(for: [returned], timeout: 10)
+        XCTAssertFalse(back.exists)
     }
 
     func testForwardAndReverseFlicksKeepMomentumAcrossChapterInsertion() throws {

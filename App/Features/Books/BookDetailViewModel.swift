@@ -6,7 +6,7 @@ import LegadoCore
 @MainActor
 final class BookDetailViewModel: ObservableObject {
     enum State: Equatable { case idle, loading, findingSource, ready, failed }
-    typealias SourceSwitchCommit = @MainActor (BookSourceSwitchReport) async -> Bool
+    @Published private(set) var suggestedSource: AvailableBookSource?
     typealias PreparedUpdateCommit = @MainActor (BookUpdateReport) async -> Bool
 
     @Published private(set) var state: State = .idle
@@ -104,11 +104,12 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     func load(sources: [BookSource] = [], persistDirectory: Bool = true, runPreUpdateScript: Bool? = nil, forceRefresh: Bool = false,
-              commitSourceSwitch: SourceSwitchCommit? = nil, commitPreparedUpdate: PreparedUpdateCommit? = nil) async {
+              commitPreparedUpdate: PreparedUpdateCommit? = nil) async {
         guard state == .idle else { return }
         loadGeneration &+= 1
         let generation = loadGeneration
         state = .loading
+        suggestedSource = nil
         usedStoredDirectory = false
         if searchBook == nil || restoredShelfBook {
             let stored = await updateCoordinator.storedChapters(bookURL: book.bookUrl)
@@ -164,19 +165,10 @@ final class BookDetailViewModel: ObservableObject {
         }
 
         state = .findingSource
-        if let available = await sourceSwitchService.firstAvailableSource(for: book, sources: sources) {
-            guard acceptsLoad(generation) else { return }
-            if let commitSourceSwitch, !(await commitSourceSwitch(available.report)) {
-                diagnostics.append(.init(severity: .error, code: "source_switch.persistence",
-                    message: "自动换源保存失败，已保留当前书源和阅读位置。", rule: book.bookUrl))
-                state = .failed
-                return
-            }
-            applySourceSwitch(available.report, source: available.source)
-        } else {
-            guard acceptsLoad(generation) else { return }
-            state = .failed
-        }
+        let suggestion = await sourceSwitchService.firstAvailableSource(for: book, sources: sources)
+        guard acceptsLoad(generation) else { return }
+        suggestedSource = suggestion
+        state = .failed
     }
 
     private func acceptsLoad(_ generation: Int) -> Bool {
@@ -197,6 +189,7 @@ final class BookDetailViewModel: ObservableObject {
 
     func applySourceSwitch(_ report: BookSourceSwitchReport, source: BookSource) {
         loadGeneration &+= 1
+        suggestedSource = nil
         cancelCaching()
         searchBook = nil
         book = report.book
@@ -267,13 +260,13 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     func refresh(sources: [BookSource] = [], persistDirectory: Bool = true,
-                 commitSourceSwitch: SourceSwitchCommit? = nil, commitPreparedUpdate: PreparedUpdateCommit? = nil) async {
+                 commitPreparedUpdate: PreparedUpdateCommit? = nil) async {
         cancelCaching()
         chapters = []
         diagnostics = []
         state = .idle
         await load(sources: sources, persistDirectory: persistDirectory, runPreUpdateScript: true, forceRefresh: true,
-                   commitSourceSwitch: commitSourceSwitch, commitPreparedUpdate: commitPreparedUpdate)
+                   commitPreparedUpdate: commitPreparedUpdate)
     }
 
     private func startCaching(limit: Int?) {

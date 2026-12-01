@@ -700,6 +700,7 @@ final class SourceBatchTestModel: ObservableObject {
         case waiting
         case testing
         case passed(Int)
+        case noMatch(String)
         case failed(String)
         case skipped(String)
     }
@@ -803,6 +804,7 @@ final class SourceBatchTestModel: ObservableObject {
         )
         let batchConcurrency = min(requestedConcurrency, Self.maximumBatchConcurrency)
 
+        let testWords = Dictionary(uniqueKeysWithValues: testable.map { ($0.id, $0.testKeyword(fallback: keyword)) })
         task = Task { [service] in
             for await outcome in service.searchOutcomes(
                 keyword: keyword,
@@ -813,6 +815,7 @@ final class SourceBatchTestModel: ObservableObject {
                 maximumItemsPerSource: Self.maximumBatchItemsPerSource,
                 maximumResponseBytes: Self.maximumBatchResponseBytes,
                 recordHistory: false,
+                usesSourceTestKeywords: true,
                 onSourceStarted: { [weak self] sourceID in
                     Task { @MainActor [weak self] in
                         self?.markStarted(sourceID, generation: generation)
@@ -821,12 +824,12 @@ final class SourceBatchTestModel: ObservableObject {
             ) {
                 guard !Task.isCancelled, generation == runGeneration else { return }
                 working.completedCount += 1
-                if outcome.books.isEmpty {
-                    let message = outcome.diagnostics.first(where: { $0.severity == .error })?.message
-                        ?? "没有搜索到结果"
+                if outcome.books.isEmpty, let message = outcome.diagnostics.first(where: { $0.severity == .error })?.message {
                     working.statuses[outcome.sourceID] = .failed(message)
                     working.failedCount += 1
                     working.selectedFailedIDs.insert(outcome.sourceID)
+                } else if outcome.books.isEmpty {
+                    working.statuses[outcome.sourceID] = .noMatch(testWords[outcome.sourceID] ?? keyword)
                 } else {
                     working.statuses[outcome.sourceID] = .passed(outcome.books.count)
                 }

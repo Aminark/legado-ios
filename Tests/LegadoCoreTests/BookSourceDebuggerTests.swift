@@ -45,6 +45,13 @@ struct BookSourceDebuggerTests {
         #expect(report.sampleChapterTitle == "第一章")
         #expect(report.contentPreview == "调试正文成功")
         #expect(report.passed)
+
+        source.ruleBookInfo = nil
+        var directPages = pages
+        directPages["https://debug.example.test/book/1"] = pages["https://debug.example.test/toc/1"]
+        let direct = await BookSourceDebugger(transport: DebuggerMockTransport(pages: directPages)).run(source: source, keyword: "demo")
+        #expect(direct.steps.first(where: { $0.stage == .detail })?.status == .skipped)
+        #expect(direct.passed)
     }
 
     @Test func reportsConfigurationAndSkipsAfterEmptySearch() async {
@@ -57,7 +64,7 @@ struct BookSourceDebuggerTests {
             .run(source: source, keyword: "none")
 
         #expect(report.steps.first?.status == .failed)
-        #expect(report.steps.first(where: { $0.stage == .search })?.status == .failed)
+        #expect(report.steps.first(where: { $0.stage == .search })?.status == .warning)
         #expect(report.steps.first(where: { $0.stage == .detail })?.status == .skipped)
         #expect(!report.passed)
     }

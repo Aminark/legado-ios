@@ -1315,8 +1315,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             let merged = Self.mergeCookieHeaders(stored, explicit)
             if !merged.isEmpty { request.setValue(merged, forHTTPHeaderField: "Cookie") }
         }
-        let retryCount = max(prepared.retry, 0)
-        let attempts = retryCount == Int.max ? Int.max : retryCount + 1
+        let attempts = prepared.retry + 1
         var lastError: Error = HTTPClientError.nonHTTPResponse
         for attempt in 0..<attempts {
             try executionContext.checkCancellation()
@@ -2192,6 +2191,13 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: [String: String]] = [:]
     private let persistent = PersistentRuntimeCache.shared
+    private var loginRevisions: [String: UInt64] = [:]
+
+    public func loginRevision(for sourceID: String) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return loginRevisions[sourceID, default: 0]
+    }
 
     public func get(sourceID: String, key: String) -> String {
         lock.lock()
@@ -2205,6 +2211,9 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
 
     public func put(sourceID: String, key: String, value: String) {
         lock.lock()
+        if (key == "loginInfo" || key == "loginHeader"), values[sourceID]?[key] != value {
+            loginRevisions[sourceID, default: 0] &+= 1
+        }
         values[sourceID, default: [:]][key] = value
         lock.unlock()
         persistent.put(persistentKey(sourceID: sourceID, key: key), value: value)

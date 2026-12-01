@@ -123,7 +123,7 @@ struct BookDetailRegressionTests {
         #expect(model.book.durChapterIndex == 6)
         #expect(model.book.durChapterPos == 123)
     }
-    @Test(arguments: [false, true]) func automaticSourceSwitchWaitsForSuccessfulShelfCommit(succeeds: Bool) async {
+    @Test func lookingForAReplacementLeavesOriginalSelectedUntilConfirmation() async throws {
         let oldSource = BookSource(bookSourceUrl: "https://old-detail.test", bookSourceName: "旧源")
         var newSource = BookSource(bookSourceUrl: "https://new-detail.test", bookSourceName: "新源")
         newSource.searchUrl = "/search"
@@ -135,18 +135,15 @@ struct BookDetailRegressionTests {
         let model = BookDetailViewModel(searchBook: search, source: oldSource,
             service: NetworkBookService(transport: DetailTransport()),
             chapterRepository: InMemoryBookChapterRepository(), sourceSwitchService: switcher)
-        var commits = 0
-        await model.load(sources: [newSource]) { report in
-            commits += 1
-            #expect(model.source.id == oldSource.id)
-            #expect(report.book.origin == newSource.id)
-            return succeeds
-        }
-        #expect(commits == 1)
-        #expect(model.source.id == (succeeds ? newSource.id : oldSource.id))
-        #expect(model.book.bookUrl == (succeeds ? newSource.id + "/book" : search.bookURL))
-        #expect(model.state == (succeeds ? .ready : .failed))
-        #expect(model.diagnostics.contains { $0.code == "source_switch.persistence" } == !succeeds)
+        await model.load(sources: [newSource])
+        let suggestion = try #require(model.suggestedSource)
+        #expect(model.source.id == oldSource.id)
+        #expect(model.book.bookUrl == search.bookURL)
+        #expect(suggestion.report.verifiedContent?.content.isEmpty == false)
+        model.applySourceSwitch(suggestion.report, source: suggestion.source)
+        #expect(model.source.id == newSource.id)
+        #expect(model.state == .ready)
+        #expect(model.suggestedSource == nil)
     }
     @Test func restoringShelfSourceWithSameURLKeepsSourceAndMetadataConsistent() async {
         let oldSource = BookSource(bookSourceUrl: "https://old-detail.test", bookSourceName: "旧源")

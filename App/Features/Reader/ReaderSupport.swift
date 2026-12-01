@@ -979,6 +979,7 @@ struct ReaderTableOfContents: View {
     let bookTitle: String
     let bookURL: String
     let sourceID: String?
+    let configuration: String?
     let cache: ChapterContentCache
     @Binding var descending: Bool
     let onSelect: (Int) -> Void
@@ -1053,7 +1054,7 @@ struct ReaderTableOfContents: View {
                     }
                     Spacer(minLength: 0)
                     if let sourceID {
-                        ChapterAvailabilityIcon(bookURL: bookURL, chapterURL: row.chapterURL, sourceID: sourceID, cache: cache)
+                        ChapterAvailabilityIcon(bookURL: bookURL, chapterURL: row.chapterURL, sourceID: sourceID, configuration: configuration, cache: cache)
                     }
                 }
                 .frame(minHeight: 40)
@@ -1076,6 +1077,7 @@ struct ChapterAvailabilityIcon: View {
     let bookURL: String
     let chapterURL: String
     let sourceID: String
+    let configuration: String?
     var cache: ChapterContentCache = .live()
     @State private var isCached: Bool?
 
@@ -1089,9 +1091,9 @@ struct ChapterAvailabilityIcon: View {
             }
         }
         .frame(width: 24)
-        .task(id: [bookURL, chapterURL, sourceID]) {
+        .task(id: [bookURL, chapterURL, sourceID, configuration]) {
             isCached = nil
-            let changes = await cache.availability(bookURL: bookURL, chapterURL: chapterURL, sourceID: sourceID)
+            let changes = await cache.availability(bookURL: bookURL, chapterURL: chapterURL, sourceID: sourceID, configuration: configuration)
             for await cached in changes {
                 guard !Task.isCancelled else { return }
                 isCached = cached

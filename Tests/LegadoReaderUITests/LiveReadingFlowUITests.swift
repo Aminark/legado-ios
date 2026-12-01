@@ -115,6 +115,9 @@ final class LiveReadingFlowUITests: XCTestCase {
         XCTAssertTrue(replacement.waitForExistence(timeout: 240))
         attach("07-source-candidates")
         replacement.tap()
+        let confirm = app.buttons["sourceSwitch.confirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 90))
+        confirm.tap()
         waitUntil("Source switch sheet dismissed", timeout: 90) {
             !self.app.navigationBars["为《极道天魔》换源"].exists
         }

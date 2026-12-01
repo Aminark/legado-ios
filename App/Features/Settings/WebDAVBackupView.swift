@@ -8,6 +8,8 @@ struct WebDAVBackupView: View {
     @EnvironmentObject private var activity: ReadingActivityModel
     @EnvironmentObject private var rss: RSSLibraryModel
     @EnvironmentObject private var subscriptions: RuleSubscriptionModel
+    @AppStorage("webdavReadingProgress") private var syncProgress = false
+    @AppStorage("webdavReadingDirectory") private var readingDirectory = "legado"
     @State private var deletingBackup: WebDAVRemoteBackup?
 
     private static let dateFormatter: DateFormatter = {
@@ -21,6 +23,14 @@ struct WebDAVBackupView: View {
     var body: some View {
         Form {
             connectionSection
+            Section {
+                Toggle("同步单本阅读进度", isOn: $syncProgress)
+                if syncProgress {
+                    TextField("安卓阅读目录", text: $readingDirectory).textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+            } header: { Text("跨设备续读") } footer: {
+                Text("使用上面的 WebDAV 服务器和账号。目录填安卓阅读设置中的 WebDAV 文件夹，默认 legado。打开在线文字书时检查进度，退出时保存。")
+            }
             automationSection
             actionSection
             if let preview = coordinator.previewBackup {

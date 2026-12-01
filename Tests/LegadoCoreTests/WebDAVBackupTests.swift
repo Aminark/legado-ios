@@ -5,6 +5,7 @@ import Testing
 private actor MockWebDAVServer: HTTPTransport {
     var directories: Set<String> = ["/dav/"]
     var files: [String: (data: Data, modified: Date)] = [:]
+    var versions: [String: Int] = [:]
     var expectedAuth: String
     var requestedMethods: [(method: String, path: String)] = []
 
@@ -50,6 +51,13 @@ private actor MockWebDAVServer: HTTPTransport {
             guard directories.contains(parent) else {
                 return HTTPResponse(data: Data(), statusCode: 409, headers: [:], finalURL: url)
             }
+            if request.value(forHTTPHeaderField: "If-None-Match") == "*", files[path] != nil {
+                return HTTPResponse(data: Data(), statusCode: 412, headers: [:], finalURL: url)
+            }
+            if let required = request.value(forHTTPHeaderField: "If-Match"), required != "\"v\(versions[path] ?? 0)\"" {
+                return HTTPResponse(data: Data(), statusCode: 412, headers: [:], finalURL: url)
+            }
+            versions[path, default: 0] += 1
             files[path] = (request.httpBody ?? Data(), Date())
             return HTTPResponse(data: Data(), statusCode: 201, headers: [:], finalURL: url)
 
@@ -57,7 +65,7 @@ private actor MockWebDAVServer: HTTPTransport {
             guard let item = files[path] else {
                 return HTTPResponse(data: Data(), statusCode: 404, headers: [:], finalURL: url)
             }
-            return HTTPResponse(data: item.data, statusCode: 200, headers: [:], finalURL: url)
+            return HTTPResponse(data: item.data, statusCode: 200, headers: ["ETag": "\"v\(versions[path] ?? 0)\""], finalURL: url)
 
         case "DELETE":
             files.removeValue(forKey: path)
@@ -104,6 +112,37 @@ private actor MockWebDAVServer: HTTPTransport {
 }
 
 struct WebDAVBackupTests {
+    @Test func androidProgressRoundTripsWithoutOverwritingAnotherDevice() async throws {
+        let server = MockWebDAVServer(username: "u", password: "p")
+        let client = WebDAVClient(transport: server)
+        let auth = WebDAVCredentials(serverURL: "https://test.invalid/dav/", remoteDirectory: "legado/bookProgress", username: "u", password: "p")
+        let original = Data(#"{"name":"星/海 #1%","author":"甲","durChapterIndex":99,"durChapterPos":17,"durChapterTime":98000,"durChapterTitle":"再会"}"#.utf8)
+        let android = try JSONDecoder().decode(BookProgress.self, from: original)
+        #expect(WebDAVClient.progressFilename(name: android.name, author: android.author) == "星_海 #1%_甲.json")
+        #expect(try await client.readProgress(for: android, credentials: auth) == nil)
+        try await client.writeProgress(android, replacing: nil, credentials: auth)
+        let first = try #require(try await client.readProgress(for: android, credentials: auth))
+        #expect(first.progress == android)
+        #expect(await server.files["/dav/legado/bookProgress/星_海 #1%_甲.json"] != nil)
+        var reread = android
+        reread.durChapterIndex = 79
+        reread.durChapterTime += 1000
+        reread.durChapterTitle = "来信"
+        let baseline = BookProgress.SyncBaseline(local: android, remote: android)
+        #expect(android.syncAction(remote: reread, since: baseline) == .choose)
+        #expect(reread.syncAction(remote: android, since: baseline) == .upload)
+        #expect(android.syncAction(remote: reread, since: nil) == .choose)
+        #expect(reread.syncAction(remote: reread, since: nil) == .synchronized)
+        try await client.writeProgress(reread, replacing: first, credentials: auth)
+        await #expect(throws: WebDAVError.self) { try await client.writeProgress(android, replacing: first, credentials: auth) }
+        let latest = try #require(try await client.readProgress(for: android, credentials: auth))
+        #expect(latest.progress == reread)
+        let directory = ["第一章", "来信", "再会"].enumerated().map { BookChapter(url: "c\($0.offset)", title: $0.element, bookUrl: "b", index: $0.offset) }
+        #expect(reread.destination(in: directory)?.index == 1)
+        #expect(reread.destination(in: directory)?.position == 17)
+        #expect(reread.destination(in: Array(directory.prefix(1))) == nil)
+    }
+
     @Test func htmlLoginPageIsNotAnEmptyBackupDirectory() {
         let login = Data("<html><body>Sign in</body></html>".utf8)
         #expect(throws: WebDAVError.malformedListing) {

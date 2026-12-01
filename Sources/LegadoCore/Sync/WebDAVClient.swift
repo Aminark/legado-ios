@@ -280,7 +280,10 @@ private final class WebDAVSessionTransport: NSObject, HTTPTransport, URLSessionT
         guard let http = response as? HTTPURLResponse, let url = http.url else {
             throw HTTPClientError.nonHTTPResponse
         }
-        return HTTPResponse(data: data, statusCode: http.statusCode, headers: [:], finalURL: url)
+        let headers = http.allHeaderFields.reduce(into: [String: String]()) { fields, pair in
+            if let key = pair.key as? String, let value = pair.value as? String { fields[key.lowercased()] = value }
+        }
+        return HTTPResponse(data: data, statusCode: http.statusCode, headers: headers, finalURL: url)
     }
 
     func upload(_ file: URL, for request: URLRequest) async throws -> Int {
@@ -457,6 +460,52 @@ public struct WebDAVClient: Sendable {
             try response.data.write(to: destination, options: .atomic)
         }
         return destination
+    }
+
+    public struct ProgressFile: Sendable {
+        public let progress: BookProgress
+        let etag: String?
+        let modified: String?
+    }
+
+    public static func progressFilename(name: String, author: String) -> String {
+        let forbidden = CharacterSet(charactersIn: #"\/:*?"<>|"#)
+        return (name + "_" + author).components(separatedBy: forbidden).joined(separator: "_") + ".json"
+    }
+
+    private func progressLocation(_ progress: BookProgress, credentials: WebDAVCredentials) throws -> URL {
+        let endpoint = try WebDAVEndpoint(serverURL: credentials.serverURL, remoteDirectory: credentials.remoteDirectory)
+        return endpoint.directoryURL.appendingPathComponent(Self.progressFilename(name: progress.name, author: progress.author))
+    }
+
+    /// The credentials here point at the Android bookProgress collection.
+    public func readProgress(for book: BookProgress, credentials: WebDAVCredentials) async throws -> ProgressFile? {
+        let url = try progressLocation(book, credentials: credentials)
+        let response = try await send(method: "GET", url: url, credentials: credentials, headers: ["Cache-Control": "no-cache"], body: nil)
+        if response.statusCode == 404 { return nil }
+        try validateStatus(response.statusCode, allowed: [200], context: url.lastPathComponent)
+        guard response.data.count <= 64 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+        let value = try JSONDecoder().decode(BookProgress.self, from: response.data)
+        guard value.name == book.name, value.author == book.author, value.durChapterIndex >= 0,
+              value.durChapterPos >= 0, value.durChapterTime >= 0 else { throw CocoaError(.fileReadCorruptFile) }
+        func header(_ key: String) -> String? { response.headers.first { $0.key.caseInsensitiveCompare(key) == .orderedSame }?.value }
+        return .init(progress: value, etag: header("ETag"), modified: header("Last-Modified"))
+    }
+
+    public func writeProgress(_ progress: BookProgress, replacing previous: ProgressFile?, credentials: WebDAVCredentials) async throws {
+        let url = try progressLocation(progress, credentials: credentials)
+        var headers = ["Content-Type": "application/json; charset=utf-8"]
+        if let previous {
+            if let etag = previous.etag, !etag.hasPrefix("W/") { headers["If-Match"] = etag }
+            else if let date = previous.modified { headers["If-Unmodified-Since"] = date }
+            else { throw WebDAVError.unexpectedStatus(428, "服务器未返回进度版本，无法确认云端是否已变化") }
+        } else {
+            try await ensureDirectory(credentials: credentials)
+            headers["If-None-Match"] = "*"
+        }
+        try Task.checkCancellation()
+        let response = try await send(method: "PUT", url: url, credentials: credentials, headers: headers, body: JSONEncoder().encode(progress))
+        try validateStatus(response.statusCode, allowed: [200, 201, 204], context: url.lastPathComponent)
     }
 
     public func delete(remoteFileName: String, credentials: WebDAVCredentials) async throws {

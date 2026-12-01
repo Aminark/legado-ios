@@ -19,7 +19,7 @@ struct ReaderView: View {
     @State private var sourceSwitchBook: Book?
     @StateObject private var speech = ReaderSpeechController()
     private enum ReaderSheet: String, Identifiable {
-        case bookmarks, autoRead, appearance, search, settings, clickActions, editor
+        case bookmarks, autoRead, appearance, search, settings, clickActions, editor, purification, cloudProgress
         var id: Self { self }
     }
 
@@ -56,6 +56,10 @@ struct ReaderView: View {
     @State private var isInstallingFont = false
     @State private var fontError: String?
     @State private var readerJumpPosition: Int?
+    @AppStorage("webdavReadingProgress") private var syncReadingProgress = false
+    @StateObject private var cloud = ReaderProgressSync()
+    @State private var checkedCloudBook: String?
+    @State private var returnPoint: (chapter: BookChapter, position: Int)?
     @State private var contentSearchQuery = ""
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
@@ -259,6 +263,32 @@ struct ReaderView: View {
 
     private var textReaderBody: some View {
         readerStagedModals
+            .overlay(alignment: .bottomTrailing) {
+                if let point = returnPoint, !showsReaderMenu {
+                    HStack(spacing: 6) {
+                        Button {
+                            let urlMatch = model.chapters.firstIndex { $0.url == point.chapter.url && !$0.isVolume }
+                            var original = BookProgress(book: book)
+                            original.durChapterIndex = point.chapter.index
+                            original.durChapterTitle = point.chapter.title
+                            let index = urlMatch ?? original.destination(in: model.chapters)?.index
+                            returnPoint = nil
+                            if let index { navigate(to: index, position: point.position, remembering: false) }
+                            else { readerSettingSaveError = "目录已变化，找不到跳转前的章节。" }
+                        } label: { Label("回到\(point.chapter.title)", systemImage: "arrow.uturn.backward").lineLimit(1) }
+                        .accessibilityIdentifier("reader.returnToPosition")
+                        Button { returnPoint = nil } label: { Image(systemName: "xmark") }
+                            .accessibilityLabel("关闭返回提示")
+                    }
+                    .font(.footnote).padding(10).background(.regularMaterial, in: Capsule()).padding()
+                }
+            }
+            .overlay(alignment: .top) {
+                if usesCloudProgress, cloud.conflict != nil, activeSheet == nil, !showsReaderMenu {
+                    Button("查看云端阅读位置") { activeSheet = .cloudProgress }
+                        .font(.footnote).padding(10).background(.regularMaterial, in: Capsule())
+                }
+            }
             .background { readerLoadingTasks.readerStageBoundary() }
             .background { readerObservers.readerStageBoundary() }
             .background { readerHardwareOverlay }
@@ -320,6 +350,8 @@ struct ReaderView: View {
         case .bookmarks: bookmarksSheet
         case .autoRead: autoReadControls
         case .appearance: styleControls
+        case .cloudProgress: cloudProgressSheet
+        case .purification: purificationSheet
         case .search: contentSearchSheet
         case .settings: readerSettings
         case .clickActions: clickActionSettings
@@ -335,6 +367,9 @@ struct ReaderView: View {
                     guard await library.commitSourceSwitch(oldBookURL: book.bookUrl, report: report) else { return false }
                 }
                 await activity.endReading(book)
+                returnPoint = nil
+                checkedCloudBook = nil
+                cloud.reset()
                 model.applySourceSwitch(report, source: source)
                 readerPosition = report.book.durChapterPos
                 readerJumpPosition = nil
@@ -395,6 +430,7 @@ struct ReaderView: View {
 
     private func endReaderSessionIfNeeded() {
         guard !showsTableOfContents else { return }
+        checkCloudOnExit()
         readerSessionActive = false
         speechStartGeneration &+= 1
         resumesSpeechAfterChapterLoad = false
@@ -443,6 +479,10 @@ struct ReaderView: View {
                 readerPosition = pageAnimation == 3
                     ? continuousPosition(model.requestedPosition, content: model.content)
                     : min(model.requestedPosition, max(model.content.utf16.count - 1, 0))
+            }
+            if usesCloudProgress, checkedCloudBook != book.id, let progress = currentCloudPosition {
+                checkedCloudBook = book.id
+                cloud.check(progress)
             }
             // Keep writes ordered without delaying the chapter request or its first render.
             await pending?.value
@@ -506,7 +546,9 @@ struct ReaderView: View {
                         UIScreen.main.brightness = CGFloat(readerBrightness)
                     }
                     activity.beginReading(book)
+                    if usesCloudProgress, let local = currentCloudPosition { cloud.check(local) }
                 } else {
+                    checkCloudOnExit()
                     isAutoReading = false
                     if !followsSystemBrightness {
                         UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
@@ -1162,6 +1204,17 @@ struct ReaderView: View {
                     openChapterComments(at: model.currentIndex)
                 }
                 .accessibilityIdentifier("reader.chapterComments")
+            }
+            if usesCloudProgress {
+                Button("跨设备续读", systemImage: "icloud") {
+                    showsReaderMenu = false
+                    activeSheet = .cloudProgress
+                    if let local = currentCloudPosition { cloud.check(local) }
+                }
+            }
+            Button("本章净化", systemImage: "wand.and.stars") {
+                showsReaderMenu = false
+                activeSheet = .purification
             }
             Button("搜索正文", systemImage: "magnifyingglass") {
                 showsReaderMenu = false
@@ -2938,10 +2991,110 @@ struct ReaderView: View {
     private var tableOfContents: some View {
         ReaderTableOfContents(
             directory: model.directory, currentIndex: model.currentIndex, bookTitle: book.name,
-            bookURL: model.book.bookUrl, sourceID: model.onlineSourceID, cache: model.chapterCache, descending: $tocDescending
+            bookURL: model.book.bookUrl, sourceID: model.onlineSourceID, configuration: model.chapterConfiguration,
+            cache: model.chapterCache, descending: $tocDescending
         ) { index in
             if index != model.currentIndex { navigate(to: index) }
             showsTableOfContents = false
+        }
+    }
+
+    private var usesCloudProgress: Bool {
+        syncReadingProgress && model.onlineSourceID != nil && model.imageSource.bookSourceType == 0 && library.contains(book)
+    }
+
+    private var currentCloudPosition: BookProgress? {
+        guard model.hasLoadedCurrentChapter, model.currentChapterError == nil, let chapter = model.currentChapter else { return nil }
+        let stored = library.books.first { $0.id == book.id } ?? book
+        var value = BookProgress(book: stored)
+        if value.durChapterIndex != model.currentIndex || value.durChapterPos != readerPosition || value.durChapterTime == 0 {
+            value.durChapterTime = Int64(Date().timeIntervalSince1970 * 1000)
+        }
+        value.durChapterIndex = model.currentIndex
+        value.durChapterTitle = chapter.title
+        value.durChapterPos = max(0, readerPosition)
+        value.epubLocation = nil
+        return value
+    }
+
+    private func checkCloudOnExit() {
+        if usesCloudProgress, cloud.conflict == nil, let local = currentCloudPosition { cloud.check(local) }
+    }
+
+    private func progressLabel(_ value: BookProgress) -> String {
+        let date = Date(timeIntervalSince1970: Double(value.durChapterTime) / 1000)
+        return (value.durChapterTitle ?? "章节序号 \(value.durChapterIndex)") + " · 章内位置 \(value.durChapterPos)\n" + date.formatted(date: .abbreviated, time: .standard)
+    }
+
+    private var cloudProgressSheet: some View {
+        ReadingNavigationStack {
+            List {
+                if cloud.busy { ProgressView("正在同步") }
+                if !cloud.status.isEmpty { Text(cloud.status) }
+                if let choice = cloud.conflict, let local = currentCloudPosition {
+                    Section("本机") {
+                        Text(progressLabel(local))
+                        Button("保留本机位置并上传") { cloud.keepLocal(local) }.disabled(cloud.busy)
+                    }
+                    Section("云端") {
+                        Text(progressLabel(choice.remote.progress))
+                        if let target = choice.remote.progress.destination(in: model.chapters) {
+                            Button("从云端位置继续") {
+                                var accepted = choice.remote.progress
+                                accepted.durChapterIndex = target.index
+                                accepted.durChapterTitle = model.chapters[target.index].title
+                                guard cloud.accept(accepted) else { cloud.check(local); return }
+                                navigate(to: target.index, position: target.position, remembering: false)
+                                returnPoint = nil
+                                activeSheet = nil
+                            }.disabled(cloud.busy)
+                        } else { Text("本机目录没有对应章节，请先更新目录或检查书源。") }
+                    }
+                }
+                Button("重新检查") { if let local = currentCloudPosition { cloud.check(local) } }.disabled(cloud.busy)
+            }
+            .navigationTitle("跨设备续读")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { activeSheet = nil } } }
+        }
+    }
+
+    private var purificationSheet: some View {
+        ReadingNavigationStack {
+            List {
+                let changePreviews = model.changePreviews
+                if !model.hasLoadedCurrentChapter { ProgressView("正在读取章节") }
+                else if changePreviews.isEmpty { Text(model.usesReplaceRules ? "本章没有规则改动文字" : "本书尚未开启净化") }
+                ForEach(replaceRules.rules.filter { rule in changePreviews.contains { $0.ruleID == rule.id } }) { rule in
+                    DisclosureGroup(rule.name) {
+                        ForEach(Array(changePreviews.filter { $0.ruleID == rule.id }.enumerated()), id: \.offset) { _, sample in
+                            Text(sample.isTitle ? "标题" : "正文").font(.caption)
+                            Text("原文　" + sample.before)
+                            Text("替换后　" + (sample.after.isEmpty ? "（空）" : sample.after))
+                        }
+                        Button("仅在本书停用") { changeBookRule(rule.id, disabled: true) }
+                    }
+                }
+                if !library.contains(book) {
+                    Text("本书尚未加入书架，规则开关仅在本次阅读生效。").font(.footnote)
+                }
+                let disabled = replaceRules.rules.filter { book.readConfig?.disabledReplaceRuleIDs?.contains($0.id) == true }
+                if !disabled.isEmpty {
+                    Section("本书已停用") {
+                        ForEach(disabled) { rule in Button("恢复「\(rule.name)」") { changeBookRule(rule.id, disabled: false) } }
+                    }
+                }
+            }
+            .navigationTitle("本章净化")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { activeSheet = nil } } }
+        }
+    }
+
+    private func changeBookRule(_ id: Int64, disabled: Bool) {
+        let updated = model.setRule(id, disabled: disabled, position: readerPosition)
+        saveReaderSetting(updated) { config in
+            var ids = config.disabledReplaceRuleIDs ?? []
+            if disabled { ids.insert(id) } else { ids.remove(id) }
+            config.disabledReplaceRuleIDs = ids.isEmpty ? nil : ids
         }
     }
 
@@ -3065,11 +3218,12 @@ struct ReaderView: View {
     }
 
 
-    private func navigate(to index: Int, position: Int = 0) {
+    private func navigate(to index: Int, position: Int = 0, remembering: Bool = true) {
         guard model.chapters.indices.contains(index), !model.chapters[index].isVolume else { return }
         let target = max(0, position)
         let currentPosition = model.hasLoadedCurrentChapter ? readerPosition : model.requestedPosition
         guard index != model.currentIndex || target != currentPosition else { return }
+        if remembering, returnPoint == nil, let chapter = model.currentChapter { returnPoint = (chapter, currentPosition) }
         stopSpeechForContentChange()
         saveProgress(immediate: true)
         readerJumpPosition = nil

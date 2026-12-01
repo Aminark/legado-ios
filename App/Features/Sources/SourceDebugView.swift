@@ -46,6 +46,7 @@ struct SourceDebugView: View {
             .padding(.bottom, 30)
         }
         .background(ReadingTheme.canvas)
+        .onAppear { if model.keyword.isEmpty { model.keyword = source.testKeyword(fallback: "") } }
         .navigationTitle("书源调试")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -151,6 +152,7 @@ struct SourceBatchTestView: View {
     @AppStorage("sourceTestKeyword") private var keyword = "我的"
     @State private var includesDisabled = false
     @State private var onlyShowsFailed = false
+    @State private var showsDeepCheck = false
     @State private var cleanupAction: CleanupAction?
     @State private var visibleEntries: [SourceCatalogIndex.Entry] = []
 
@@ -192,8 +194,9 @@ struct SourceBatchTestView: View {
                 Toggle("包含已停用书源", isOn: $includesDisabled)
                     .disabled(model.isTesting)
                 Toggle("只看失败", isOn: $onlyShowsFailed)
+                Button("选择书源并深测") { showsDeepCheck = true }.disabled(model.isTesting)
             } footer: {
-                Text("快速测试以搜索是否能返回结果为准。部分正常书源可能不收录当前关键词，删除前请复核或更换关键词重测。")
+                Text("优先使用书源自带的测试词。未命中不会勾选清理；深测可继续检查详情、目录和正文。")
             }
 
             if model.totalCount > 0 || model.skippedCount > 0 {
@@ -225,6 +228,9 @@ struct SourceBatchTestView: View {
                     .equatable()
                 }
             }
+        }
+        .sheet(isPresented: $showsDeepCheck) {
+            SourceDeepCheckView(sources: includesDisabled ? library.sources : library.sources.filter(\.enabled), keyword: keyword)
         }
         .navigationTitle("书源测试")
         .navigationBarTitleDisplayMode(.inline)
@@ -309,6 +315,7 @@ private struct SourceBatchTestRow: View, Equatable {
         switch status {
         case .waiting: "等待测试"
         case .testing: "正在测试…"
+        case .noMatch(let word): "未命中「\(word)」"
         case .passed(let count): "通过，搜索到 \(count) 条结果"
         case .failed(let message): message
         case .skipped(let reason): reason
@@ -319,6 +326,7 @@ private struct SourceBatchTestRow: View, Equatable {
         switch status {
         case .waiting: "clock"
         case .testing: "arrow.triangle.2.circlepath"
+        case .noMatch: "magnifyingglass"
         case .passed: "checkmark.circle.fill"
         case .failed: "xmark.circle.fill"
         case .skipped: "minus.circle"
@@ -327,11 +335,82 @@ private struct SourceBatchTestRow: View, Equatable {
 
     private var color: Color {
         switch status {
-        case .waiting, .skipped: .secondary
+        case .waiting, .skipped, .noMatch: .secondary
         case .testing: ReadingTheme.accent
         case .passed: .green
         case .failed: .red
         }
+    }
+}
+
+private struct SourceDeepCheckView: View {
+    let sources: [BookSource]
+    let keyword: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection = Set<String>()
+    @State private var filter = ""
+    @State private var reports: [String: BookSourceDebugReport] = [:]
+    @State private var run: Task<Void, Never>?
+    @State private var current: String?
+
+    var body: some View {
+        ReadingNavigationStack {
+            List {
+                let matches = filter.isEmpty ? sources : sources.filter {
+                    $0.bookSourceName.localizedCaseInsensitiveContains(filter) || $0.bookSourceGroup?.localizedCaseInsensitiveContains(filter) == true
+                }
+                ForEach(matches) { source in
+                    Button {
+                        if !selection.insert(source.id).inserted { selection.remove(source.id) }
+                    } label: {
+                        HStack {
+                            Image(systemName: selection.contains(source.id) ? "checkmark.circle.fill" : "circle")
+                            Text(source.bookSourceName)
+                            Spacer()
+                            if current == source.id { ProgressView() }
+                        }
+                    }.disabled(run != nil)
+                    if let report = reports[source.id] {
+                        DisclosureGroup(report.passed ? "已读到样本正文" : "查看诊断") {
+                            ForEach(report.steps) { step in DebugStepCard(step: step) }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("书源深测")
+            .searchable(text: $filter, prompt: "书源名或分组")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if run != nil { Button("停止") { stop() } }
+                    else { Button("深测（\(selection.count)）") { start() }.disabled(selection.isEmpty) }
+                }
+            }
+        }.onDisappear { stop() }
+    }
+
+    private func start() {
+        reports = [:]
+        let targets = sources.filter { selection.contains($0.id) }
+        run = Task {
+            let debugger = BookSourceDebugger()
+            for source in targets {
+                guard !Task.isCancelled else { return }
+                current = source.id
+                let word = source.testKeyword(fallback: keyword.isEmpty ? "我的" : keyword)
+                let report = await debugger.run(source: source, keyword: word)
+                guard !Task.isCancelled else { return }
+                reports[source.id] = report
+            }
+            current = nil
+            run = nil
+        }
+    }
+
+    private func stop() {
+        run?.cancel()
+        run = nil
+        current = nil
     }
 }
 

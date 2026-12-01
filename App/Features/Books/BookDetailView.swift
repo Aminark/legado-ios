@@ -61,10 +61,7 @@ struct BookDetailView: View {
                             let requestedBook = model.book
                             let oldURL = model.book.bookUrl
                             let wasInLibrary = library.contains(model.book)
-                            await model.refresh(sources: sourceLibrary.sources, persistDirectory: false, commitSourceSwitch: { report in
-                                guard wasInLibrary else { return true }
-                                return await library.commitSourceSwitch(oldBookURL: oldURL, report: report)
-                            }, commitPreparedUpdate: { report in
+                            await model.refresh(sources: sourceLibrary.sources, persistDirectory: false, commitPreparedUpdate: { report in
                                 guard wasInLibrary else { return true }
                                 return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
                             })
@@ -108,10 +105,7 @@ struct BookDetailView: View {
             }
             let requestedBook = model.book
             let startsLoad = model.state == .idle
-            await model.load(sources: sourceLibrary.sources, persistDirectory: false, runPreUpdateScript: shouldPersistUpdate, commitSourceSwitch: { report in
-                guard shouldPersistUpdate else { return true }
-                return await library.commitSourceSwitch(oldBookURL: oldURL, report: report)
-            }, commitPreparedUpdate: { report in
+            await model.load(sources: sourceLibrary.sources, persistDirectory: false, runPreUpdateScript: shouldPersistUpdate, commitPreparedUpdate: { report in
                 guard shouldPersistUpdate else { return true }
                 return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
             })
@@ -140,7 +134,7 @@ struct BookDetailView: View {
         }
         .sheet(isPresented: $showsSourceSwitch) {
             ReadingNavigationStack {
-                SourceSwitchView(book: model.book, sources: sourceLibrary.sources) { report, source in
+                SourceSwitchView(book: model.book, sources: sourceLibrary.sources, suggestion: model.suggestedSource) { report, source in
                     let oldURL = model.book.bookUrl
                     if library.contains(model.book) {
                         guard await library.commitSourceSwitch(oldBookURL: oldURL, report: report) else { return false }
@@ -192,7 +186,7 @@ struct BookDetailView: View {
                 BookCoverArtwork(
                     title: model.book.name,
                     author: model.book.author,
-                    remoteURL: model.book.coverUrl,
+                    remoteURL: model.book.coverUrl, source: model.source, bookURL: model.book.bookUrl,
                     width: 88,
                     height: 126
                 )
@@ -299,6 +293,11 @@ struct BookDetailView: View {
             } else if model.state == .findingSource {
                 HStack { Spacer(); ProgressView("当前源不可用，正在自动寻找可用源…"); Spacer() }
                     .padding(.vertical, 28)
+            } else if let suggestion = model.suggestedSource {
+                Text("当前目录不可用，已在「\(suggestion.source.bookSourceName)」找到可读章节。")
+                    .foregroundStyle(.secondary)
+                Button("预览并换源") { showsSourceSwitch = true }
+                    .padding(.vertical, 12)
             } else if model.state == .failed {
                 ReadingUnavailableView(
                     "没有找到可用目录",
@@ -366,6 +365,7 @@ private struct BookTableOfContentsView: View {
     }
 
     var body: some View {
+        let configuration = source.chapterConfiguration
         ReadingNavigationStack {
             List(displayedChapters) { chapter in
                 if chapter.isVolume {
@@ -379,7 +379,7 @@ private struct BookTableOfContentsView: View {
                                 .foregroundStyle(chapter.index == book.durChapterIndex ? ReadingTheme.accent : .primary)
                             if chapter.isVip { Image(systemName: "lock.fill").font(.caption).foregroundStyle(.orange) }
                             Spacer()
-                            ChapterAvailabilityIcon(bookURL: book.bookUrl, chapterURL: chapter.url, sourceID: source.id)
+                            ChapterAvailabilityIcon(bookURL: book.bookUrl, chapterURL: chapter.url, sourceID: source.id, configuration: configuration)
                         }
                         .contentShape(Rectangle())
                     }

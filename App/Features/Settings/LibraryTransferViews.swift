@@ -86,6 +86,7 @@ struct OfflineBooksView: View {
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var sources: SourceLibraryModel
     @State private var progress: [OfflineEditionProgress] = []
+    @State private var scope = OfflineEditions.Scope.nextTen
     @State private var picking = false
     @State private var loading = false
     @State private var message: String?
@@ -102,7 +103,8 @@ struct OfflineBooksView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(item.title).font(.headline)
                     ProgressView(value: Double(item.saved), total: Double(max(1, item.total)))
-                    Text("\(status(item)) · 已保存 \(item.saved)/\(item.total) 章").font(.caption)
+                    Text("\(status(item)) · 正文 \(item.textSaved)/\(item.total) 章").font(.caption)
+                    if item.imagesFound > 0 { Text("图片 \(item.imagesSaved)/\(item.imagesFound)").font(.caption) }
                     if let cause = item.message { Text(cause).font(.caption).foregroundStyle(.secondary) }
                     HStack {
                         if item.state == .waiting {
@@ -122,10 +124,14 @@ struct OfflineBooksView: View {
         .sheet(isPresented: $picking) {
             ReadingNavigationStack {
                 List {
-                    let available = library.books.filter { book in
-                        !progress.contains { $0.id == book.id } && sources.sources.contains { $0.id == book.origin && $0.enabled && $0.bookSourceType == 0 }
+                    Picker("下载范围", selection: $scope) {
+                        Text("从当前章起 10 章").tag(OfflineEditions.Scope.nextTen)
+                        Text("全书").tag(OfflineEditions.Scope.wholeBook)
                     }
-                    if available.isEmpty { Text("书架中没有可添加的在线文字书。") }
+                    let available = library.books.filter { book in
+                        sources.sources.contains { $0.id == book.origin && $0.enabled && [0, 2].contains($0.bookSourceType) }
+                    }
+                    if available.isEmpty { Text("书架中没有可下载的文字书或漫画。") }
                     ForEach(available) { book in
                         Button(book.name) { picking = false; Task { await add(book) } }
                     }
@@ -177,7 +183,7 @@ struct OfflineBooksView: View {
                 guard !chapters.isEmpty else { message = "书源没有返回可下载的章节。"; return }
                 try await database.replaceChapters(chapters, bookURL: book.id)
             }
-            try await OfflineEditions.shared.enqueue(book: book, chapters: chapters, source: source)
+            try await OfflineEditions.shared.enqueue(book: book, chapters: chapters, source: source, scope: scope)
         } catch { message = error.localizedDescription }
     }
 }

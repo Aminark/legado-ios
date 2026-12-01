@@ -217,6 +217,39 @@ public struct BookProgress: Codable, Hashable, Sendable {
     public var durChapterTime: Int64
     public var durChapterTitle: String?
 
+    public struct SyncBaseline: Codable, Sendable {
+        public let local: BookProgress
+        public let remote: BookProgress
+        public init(local: BookProgress, remote: BookProgress) { self.local = local; self.remote = remote }
+    }
+
+    public enum SyncAction: Sendable { case upload, synchronized, choose }
+
+    public func syncAction(remote: Self?, since baseline: SyncBaseline?) -> SyncAction {
+        guard let remote else { return .upload }
+        if sameReadingPlace(as: remote) { return .synchronized }
+        guard baseline?.remote.sameReadingPlace(as: remote) == true else { return .choose }
+        return baseline?.local.sameReadingPlace(as: self) == true ? .synchronized : .upload
+    }
+
+    public func sameReadingPlace(as other: Self) -> Bool {
+        durChapterIndex == other.durChapterIndex && durChapterPos == other.durChapterPos
+            && durChapterTitle == other.durChapterTitle
+    }
+
+    public func destination(in chapters: [BookChapter]) -> (index: Int, position: Int)? {
+        guard !chapters.isEmpty else { return nil }
+        if let title = durChapterTitle, !title.isEmpty {
+            let titles = chapters.indices.filter { !chapters[$0].isVolume && chapters[$0].title == title }
+            if let nearest = titles.min(by: { abs($0 - max(0, durChapterIndex)) < abs($1 - max(0, durChapterIndex)) }) {
+                return (nearest, max(0, durChapterPos))
+            }
+            return nil
+        }
+        guard chapters.indices.contains(durChapterIndex), !chapters[durChapterIndex].isVolume else { return nil }
+        return (durChapterIndex, max(0, durChapterPos))
+    }
+
     public init(book: Book) {
         epubLocation = book.readConfig?.epubLocation
         name = book.name

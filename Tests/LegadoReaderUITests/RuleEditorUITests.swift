@@ -11,6 +11,86 @@ final class RuleEditorUITests: XCTestCase {
         checkChapterComments(in: app, reader: reader)
     }
 
+    func testCloudReadingUsesAndroidTitleThenSavesLocalReread() throws {
+        guard let fixture = ProcessInfo.processInfo.environment["LEGADO_SEARCH_FLOW_FIXTURE_URL"],
+              let url = URL(string: fixture), url.host == "127.0.0.1" else { throw XCTSkip("需要本地搜索回归服务") }
+        let setup = XCUIApplication()
+        setup.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoOtherSettings"]
+        setup.launch()
+        setup.buttons["WebDAV 云备份"].tap()
+        let address = setup.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH %@", "服务器地址")).firstMatch
+        XCTAssertTrue(address.waitForExistence(timeout: 10))
+        let endpoint = url.deletingLastPathComponent().appendingPathComponent("dav").absoluteString
+        if let value = address.value as? String, value != address.placeholderValue, !value.isEmpty, value != endpoint {
+            throw XCTSkip("当前模拟器已连接其他 WebDAV 账号")
+        }
+        if address.value as? String != endpoint { address.tap(); address.typeText(endpoint + "\n") }
+        let user = setup.textFields["账号"]
+        if user.value as? String != "fixture" { user.tap(); user.typeText("fixture\n") }
+        let password = setup.secureTextFields.firstMatch
+        if password.value as? String == password.placeholderValue || (password.value as? String ?? "").isEmpty {
+            password.tap(); password.typeText("fixture\n")
+        }
+        setup.navigationBars["WebDAV 云备份"].buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(setup.navigationBars["其他设置"].waitForExistence(timeout: 5))
+        setup.terminate()
+
+        let app = try openSearchFixtureBook(pageAnimation: "0", addToShelf: true, extraArguments: ["-webdavReadingProgress", "YES"])
+        let body = app.textViews["reader.text"]
+        let banner = app.buttons["查看云端阅读位置"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 15))
+        banner.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "渡口")).firstMatch.exists)
+        app.buttons["从云端位置继续"].tap()
+        let arrived = NSPredicate { _, _ in (body.value as? String ?? "").contains("船家在渡口拾到了那枚铜钱") }
+        wait(for: [expectation(for: arrived, evaluatedWith: nil)], timeout: 10)
+        func showMenu() {
+            if !app.buttons["更多"].isHittable { body.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap() }
+        }
+        showMenu()
+        let previous = app.buttons["上一章"]
+        XCTAssertTrue(previous.waitForExistence(timeout: 5))
+        XCTAssertTrue(previous.isEnabled, app.debugDescription)
+        previous.tap()
+        let reread = NSPredicate { _, _ in (body.value as? String ?? "").contains("这是搜索分页回归的合成正文") }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: reread, object: nil)], timeout: 10),
+                       .completed, app.debugDescription)
+        showMenu()
+        app.buttons["更多"].tap()
+        app.buttons["跨设备续读"].tap()
+        XCTAssertTrue(app.staticTexts["已保存本机进度"].waitForExistence(timeout: 10))
+    }
+
+    func testChapterPreviewCanBeCancelledBeforeConfirmingSourceSwitch() throws {
+        let app = try openSearchFixtureBook(pageAnimation: "0", addToShelf: true)
+        let body = app.textViews["reader.text"]
+        let change = app.buttons["reader.changeSource"]
+        func openCandidate() {
+            if !change.isHittable {
+                body.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
+            XCTAssertTrue(change.waitForExistence(timeout: 10))
+            change.tap()
+            let candidate = app.buttons.matching(NSPredicate(
+                format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "sourceSwitch.candidate.", "搜索延迟回归源"
+            )).firstMatch
+            XCTAssertTrue(candidate.waitForExistence(timeout: 20))
+            candidate.tap()
+            let excerpt = app.staticTexts["sourceSwitch.excerpt"]
+            XCTAssertTrue(excerpt.waitForExistence(timeout: 15))
+            XCTAssertTrue(excerpt.label.contains("候选版本"))
+        }
+        XCTAssertTrue(body.waitForExistence(timeout: 15))
+        openCandidate()
+        app.buttons["取消"].tap()
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        XCTAssertFalse((body.value as? String ?? "").contains("候选版本"))
+        openCandidate()
+        app.buttons["sourceSwitch.confirm"].tap()
+        let changed = NSPredicate { _, _ in (body.value as? String)?.contains("候选版本") == true }
+        wait(for: [expectation(for: changed, evaluatedWith: nil)], timeout: 15)
+    }
+
     func testContinuousReaderOpensCommentsForTappedChapter() throws {
         let app = try openSearchFixtureBook(pageAnimation: "3")
         XCTAssertTrue(app.collectionViews["reader.continuous"].waitForExistence(timeout: 15))
@@ -54,7 +134,7 @@ final class RuleEditorUITests: XCTestCase {
         wait(for: [expectation(for: secondChapter, evaluatedWith: nil)], timeout: 10)
     }
 
-    private func openSearchFixtureBook(pageAnimation: String, addToShelf: Bool = false) throws -> XCUIApplication {
+    private func openSearchFixtureBook(pageAnimation: String, addToShelf: Bool = false, extraArguments: [String] = []) throws -> XCUIApplication {
         guard let fixture = ProcessInfo.processInfo.environment["LEGADO_SEARCH_FLOW_FIXTURE_URL"] else {
             throw XCTSkip("Use LegadoSearchFlowUITests with scripts/fixtures/search-flow-server.py")
         }
@@ -64,7 +144,7 @@ final class RuleEditorUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-uiDemoTab", "search", "-uiLegacyCompatibility",
                                "-themeMode", "1", "-precisionSearch", "0", "-pageAnim", pageAnimation,
-                               "-uiAutomationImportURL", deepLink.string!]
+                               "-uiAutomationImportURL", deepLink.string!] + extraArguments
         app.launch()
         XCTAssertTrue(app.navigationBars["书源导入预检"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["搜索分页回归源"].exists)

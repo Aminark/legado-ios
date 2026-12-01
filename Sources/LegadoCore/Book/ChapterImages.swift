@@ -131,7 +131,10 @@ public struct ChapterImageLoader: Sendable {
         self.policy = policy
     }
 
-    public func load(_ address: String, source: BookSource, book: Book, chapter: BookChapter) async throws -> Data {
+    public func load(_ address: String, source: BookSource, book: Book, chapter: BookChapter,
+                     offlineFiles: OfflineEditionFiles = .live) async throws -> Data {
+        let file = offlineFiles.imageFile(address, book: book, chapter: chapter, source: source)
+        if let data = try? Data(contentsOf: file, options: .mappedIfSafe), !data.isEmpty { return data }
         if let decode = source.ruleContent?.imageDecode, !decode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ChapterImageError.unsupportedDecode
         }
@@ -156,6 +159,7 @@ public struct ChapterImageLoader: Sendable {
            let chapterURL = URL(string: chapter.url), ["http", "https"].contains(chapterURL.scheme?.lowercased() ?? "") {
             request.headers["Referer"] = chapterURL.absoluteString
         }
+        request.maximumResponseBytes = 24 * 1024 * 1024
         let response = try await policy.execute(request, source: source, transport: transport, timeout: 30)
         guard !response.data.isEmpty else { throw ChapterImageError.emptyImage }
         return response.data

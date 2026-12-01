@@ -156,3 +156,13 @@ public struct ReviewRule: Codable, Hashable, Sendable {
 
     public init() {}
 }
+
+extension BookSource {
+    public func testKeyword(fallback: String) -> String {
+        guard let word = ruleSearch?.checkKeyWord?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !word.isEmpty, word.count <= 128,
+              !["http://", "https://", "::", "++", "--", "\n"].contains(where: word.lowercased().contains)
+        else { return fallback }
+        return word
+    }
+}
