@@ -36,20 +36,20 @@
       ],
       "versions": [
         {
-          "version": "0.1.18",
-          "buildVersion": "33",
-          "date": "2026-11-27T18:12:09Z",
-          "localizedDescription": "小浣熊阅读 0.1.18（构建 33），支持 iOS / iPadOS 15.0 及以上。\n\n- 新增 WebDAV 云备份，支持自动备份、查看历史版本和预览后合并恢复。\n- 新增微软 Edge 在线朗读和可下载的 MeloTTS 离线中文语音，保留系统朗读和自定义 HTTP TTS。\n- 更新文字和 EPUB 阅读界面，新增自动阅读调速，改善翻页、深色模式和 EPUB 排版设置。\n- 改进书源管理、网页登录和规则解析兼容性，优化书源列表与阅读统计。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验文件。真机安装尚未验证。在线阅读需自行导入书源，应用不附带书源或在线书库。\n",
-          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.18/legado-ios-v0.1.18-build33-unsigned.ipa",
-          "size": 29874799,
+          "version": "0.1.19",
+          "buildVersion": "34",
+          "date": "2026-12-02T02:22:30Z",
+          "localizedDescription": "小浣熊阅读 0.1.19（构建 34），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 修复本地 TTS 读完一章后停播的问题。系统语音和 MeloTTS 离线语音均可在后台继续读下一章，按页朗读也能自动跨章。\n- 改进书源搜索与换源预览，降低批量测源时的内存占用。\n- 支持返回跳转前的阅读位置、按书调整净化规则、补齐离线插图，以及通过 WebDAV 与安卓阅读同步单本进度。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。同页的 SHA256SUMS 可用于校验下载文件。朗读跨章已通过模拟器验证，尚未进行真机安装验证。在线阅读请自行导入书源。\n",
+          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.19/legado-ios-v0.1.19-build34-unsigned.ipa",
+          "size": 30192620,
           "minOSVersion": "15.0"
         }
       ],
-      "version": "0.1.18",
-      "versionDate": "2026-11-27T18:12:09Z",
-      "versionDescription": "小浣熊阅读 0.1.18（构建 33），支持 iOS / iPadOS 15.0 及以上。\n\n- 新增 WebDAV 云备份，支持自动备份、查看历史版本和预览后合并恢复。\n- 新增微软 Edge 在线朗读和可下载的 MeloTTS 离线中文语音，保留系统朗读和自定义 HTTP TTS。\n- 更新文字和 EPUB 阅读界面，新增自动阅读调速，改善翻页、深色模式和 EPUB 排版设置。\n- 改进书源管理、网页登录和规则解析兼容性，优化书源列表与阅读统计。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验文件。真机安装尚未验证。在线阅读需自行导入书源，应用不附带书源或在线书库。\n",
-      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.18/legado-ios-v0.1.18-build33-unsigned.ipa",
-      "size": 29874799,
+      "version": "0.1.19",
+      "versionDate": "2026-12-02T02:22:30Z",
+      "versionDescription": "小浣熊阅读 0.1.19（构建 34），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 修复本地 TTS 读完一章后停播的问题。系统语音和 MeloTTS 离线语音均可在后台继续读下一章，按页朗读也能自动跨章。\n- 改进书源搜索与换源预览，降低批量测源时的内存占用。\n- 支持返回跳转前的阅读位置、按书调整净化规则、补齐离线插图，以及通过 WebDAV 与安卓阅读同步单本进度。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。同页的 SHA256SUMS 可用于校验下载文件。朗读跨章已通过模拟器验证，尚未进行真机安装验证。在线阅读请自行导入书源。\n",
+      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.19/legado-ios-v0.1.19-build34-unsigned.ipa",
+      "size": 30192620,
       "appPermissions": {
         "entitlements": [],
         "privacy": {
