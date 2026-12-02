@@ -200,6 +200,12 @@ public struct LocalBookService: Sendable {
         return try EPUBBook(url: url).illustrations(chapter: chapter)
     }
 
+    public func epubNavigation(book: Book) throws -> [EPUBNavigationEntry] {
+        guard let url = Self.resolveLocalFileURL(for: book.bookUrl), url.pathExtension.lowercased() == "epub" else { return [] }
+        try validateFile(url)
+        return try EPUBBook(url: url).navigationEntries()
+    }
+
     private func validateFile(_ url: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else { throw LocalBookError.missingFile }
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])

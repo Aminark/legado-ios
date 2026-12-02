@@ -975,6 +975,7 @@ private struct ReaderSheetScrollEnabler: UIViewControllerRepresentable {
 
 struct ReaderTableOfContents: View {
     let directory: ReaderChapterDirectory
+    let hierarchy: ReaderChapterDirectory.Hierarchy?
     let currentIndex: Int
     let bookTitle: String
     let bookURL: String
@@ -982,6 +983,7 @@ struct ReaderTableOfContents: View {
     let configuration: String?
     let cache: ChapterContentCache
     @Binding var descending: Bool
+    @Binding var collapsed: Set<Int>
     let onSelect: (Int) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
@@ -989,11 +991,18 @@ struct ReaderTableOfContents: View {
     var body: some View {
         ReadingNavigationStack {
             ScrollViewReader { proxy in
-                let rows = directory.rows(matching: search, descending: descending)
+                let entries = hierarchy?.rows(matching: search, descending: descending, collapsed: collapsed)
+                let rows = entries == nil ? directory.rows(matching: search, descending: descending) : []
                 List {
                     Section {
-                        ForEach(rows) { row in
-                            chapterRow(row).id(row.id)
+                        if let entries {
+                            ForEach(entries) { entry in
+                                hierarchyRow(entry).id(entry.id)
+                            }
+                        } else {
+                            ForEach(rows) { row in
+                                chapterRow(row).id(row.id)
+                            }
                         }
                     } header: {
                         HStack {
@@ -1006,23 +1015,25 @@ struct ReaderTableOfContents: View {
                 }
                 .listStyle(.plain)
                 .overlay {
-                    if rows.isEmpty && !search.isEmpty { ReadingUnavailableView.search(text: search) }
+                    if (entries?.isEmpty ?? rows.isEmpty) && isSearching { ReadingUnavailableView.search(text: search) }
                 }
-                .onAppear {
-                    DispatchQueue.main.async { proxy.scrollTo(currentIndex, anchor: .center) }
+                .onAppear { scrollToCurrent(using: proxy) }
+                .onChange(of: hierarchy != nil) { _ in
+                    if !isSearching { scrollToCurrent(using: proxy) }
                 }
                 .onChange(of: descending) { _ in
-                    if rows.contains(where: { $0.id == currentIndex }) { proxy.scrollTo(currentIndex, anchor: .center) }
+                    scrollToCurrent(using: proxy)
                 }
-                .onChange(of: search) { query in
-                    if query.isEmpty { proxy.scrollTo(currentIndex, anchor: .center) }
+                .onChange(of: isSearching) { searching in
+                    if !searching { scrollToCurrent(using: proxy) }
                 }
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button {
-                            if search.isEmpty { proxy.scrollTo(currentIndex, anchor: .center) }
-                            else { search = "" }
+                            if let hierarchy { collapsed.subtract(hierarchy.ancestors(for: currentIndex)) }
+                            search = ""
+                            scrollToCurrent(using: proxy)
                         } label: { Image(systemName: "scope") }
                         .accessibilityLabel("定位当前章节")
                         Button(descending ? "正序" : "倒序") { descending.toggle() }
@@ -1035,41 +1046,96 @@ struct ReaderTableOfContents: View {
         }
     }
 
+    private var isSearching: Bool { !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private func scrollToCurrent(using proxy: ScrollViewProxy) {
+        let id = hierarchy?.visibleID(for: currentIndex, collapsed: isSearching ? [] : collapsed) ?? currentIndex
+        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
+    }
+
+    private func toggle(_ id: Int) {
+        if !collapsed.insert(id).inserted { collapsed.remove(id) }
+    }
+
     @ViewBuilder private func chapterRow(_ row: ReaderChapterDirectory.Row) -> some View {
-        if let number = row.number {
-            let current = row.id == currentIndex
-            Button { onSelect(row.id) } label: {
-                HStack(spacing: 12) {
-                    Text("\(number)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(current ? ReadingTheme.accent : .secondary)
-                        .frame(minWidth: 28, alignment: .trailing)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(row.title).lineLimit(2)
-                        if current {
-                            Text("正在阅读")
-                                .font(.caption)
-                                .foregroundStyle(ReadingTheme.accent)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if let sourceID {
-                        ChapterAvailabilityIcon(bookURL: bookURL, chapterURL: row.chapterURL, sourceID: sourceID, configuration: configuration, cache: cache)
-                    }
-                }
-                .frame(minHeight: 40)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(current ? .isSelected : [])
-            .accessibilityIdentifier("reader.toc.\(row.id)")
-            .listRowBackground(current ? ReadingTheme.accent.opacity(0.08) : Color.clear)
+        if row.number != nil {
+            chapterButton(row, title: row.title)
+                .listRowBackground(rowBackground(for: row.id))
         } else {
             Label(row.title, systemImage: "books.vertical")
                 .font(.headline)
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 4)
         }
+    }
+
+    private func hierarchyRow(_ entry: ReaderChapterDirectory.Hierarchy.Row) -> some View {
+        let canToggle = entry.hasChildren && !isSearching
+        let isCollapsed = collapsed.contains(entry.id)
+        let disclosureLabel = "\(isCollapsed ? "展开" : "折叠")\(entry.title)"
+        let chevron = Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+            .font(.caption.weight(.semibold))
+            .frame(width: 44, height: 44)
+        let heading = Text(entry.title).font(.headline)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        return HStack(spacing: 4) {
+            if let chapter = entry.chapter {
+                chapterButton(chapter, title: entry.title)
+                if canToggle {
+                    Button { toggle(entry.id) } label: { chevron.contentShape(Rectangle()) }
+                        .accessibilityLabel(disclosureLabel)
+                }
+            } else if canToggle {
+                Button { toggle(entry.id) } label: {
+                    HStack {
+                        heading
+                        chevron
+                    }
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel(disclosureLabel)
+            } else {
+                heading
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, CGFloat(min(entry.depth, 8)) * 16)
+        .listRowBackground(rowBackground(for: entry.chapter?.id))
+    }
+
+    private func rowBackground(for chapter: Int?) -> Color {
+        chapter == currentIndex ? ReadingTheme.accent.opacity(0.08) : Color.clear
+    }
+
+    private func chapterButton(_ row: ReaderChapterDirectory.Row, title: String) -> some View {
+        let current = row.id == currentIndex
+        return Button { onSelect(row.id) } label: {
+            HStack(spacing: 12) {
+                if let number = row.number {
+                    Text("\(number)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(current ? ReadingTheme.accent : .secondary)
+                        .frame(minWidth: 28, alignment: .trailing)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).lineLimit(2)
+                    if current {
+                        Text("正在阅读")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.accent)
+                    }
+                }
+                Spacer(minLength: 0)
+                if let sourceID {
+                    ChapterAvailabilityIcon(bookURL: bookURL, chapterURL: row.chapterURL, sourceID: sourceID, configuration: configuration, cache: cache)
+                }
+            }
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(current ? .isSelected : [])
+        .accessibilityIdentifier("reader.toc.\(row.id)")
     }
 }
 

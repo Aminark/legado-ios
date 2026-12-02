@@ -6,6 +6,78 @@ import LegadoCore
 
 @MainActor
 struct EPUBReadingRegressionTests {
+    @Test func textDirectoryKeepsChapterIndicesWhileGroupingSearchingAndReversingEPUBNavigation() throws {
+        let chapters = ["序", "甲", "夹页", "乙", "插章", "丙", "后记"].enumerated().map {
+            BookChapter(url: "epub://book/\($0.offset)", title: $0.element, bookUrl: "book", index: $0.offset)
+        }
+        func entry(_ title: String, _ target: Int?, _ children: [EPUBNavigationEntry] = []) -> EPUBNavigationEntry {
+            .init(title: title, chapterURL: target.map { chapters[$0].url }, children: children)
+        }
+        let directory = ReaderChapterDirectory(chapters)
+        let hierarchy = try #require(ReaderChapterDirectory.Hierarchy(directory: directory, navigation: [
+            entry("上卷", nil, [entry("甲", 1, [entry("乙", 3)])]),
+            entry("下卷", nil, [entry("丙", 5), entry("另一条入口", 1)])
+        ]))
+        let all = hierarchy.rows(matching: "", descending: false, collapsed: [])
+        #expect(all.map(\.title) == ["序", "上卷", "甲", "夹页", "乙", "插章", "下卷", "丙", "另一条入口", "后记"])
+        #expect(all.map(\.depth) == [0, 0, 1, 2, 2, 0, 0, 1, 1, 0])
+        #expect(all.compactMap { $0.chapter?.id } == [0, 1, 2, 3, 4, 5, 1, 6])
+        #expect(Set(all.map(\.id)).count == all.count)
+        let volume = all[1], parent = all[2], leaf = all[4]
+        #expect(volume.chapter == nil && volume.hasChildren && parent.hasChildren && !leaf.hasChildren)
+        let collapsed: Set = [volume.id, parent.id]
+        #expect(hierarchy.visibleID(for: 3, collapsed: collapsed) == volume.id)
+        #expect(hierarchy.visibleID(for: 3, collapsed: [parent.id]) == parent.id)
+        #expect(hierarchy.ancestors(for: 3) == collapsed)
+        #expect(hierarchy.visibleID(for: 3, collapsed: []) == leaf.id)
+        #expect(hierarchy.rows(matching: "", descending: false, collapsed: [volume.id]).map(\.title)
+                == ["序", "上卷", "插章", "下卷", "丙", "另一条入口", "后记"])
+        #expect(hierarchy.rows(matching: "4", descending: true, collapsed: collapsed).map(\.title) == ["上卷", "甲", "乙"])
+        #expect(hierarchy.rows(matching: "夹页", descending: false, collapsed: collapsed).map(\.title) == ["上卷", "甲", "夹页"])
+        #expect(hierarchy.rows(matching: "", descending: true, collapsed: []).map(\.title)
+                == ["后记", "下卷", "另一条入口", "丙", "插章", "上卷", "甲", "乙", "夹页", "序"])
+        #expect(directory.readableIndices == Array(chapters.indices))
+    }
+
+    @Test func singleLevelOrUnmappedNavigationKeepsTheFlatSpineDirectory() {
+        let chapters = ["甲", "乙"].enumerated().map {
+            BookChapter(url: "epub://book/\($0.offset)", title: $0.element, bookUrl: "book", index: $0.offset)
+        }
+        let directory = ReaderChapterDirectory(chapters)
+        let flat = chapters.reversed().map { EPUBNavigationEntry(title: $0.title, chapterURL: $0.url, children: []) }
+        let unresolved = EPUBNavigationEntry(title: "缺失章节", chapterURL: "epub://book/missing", children: [])
+        #expect(ReaderChapterDirectory.Hierarchy(directory: directory, navigation: flat) == nil)
+        #expect(ReaderChapterDirectory.Hierarchy(directory: directory, navigation: [
+            .init(title: "无可读章节的分类", chapterURL: nil, children: [unresolved])
+        ]) == nil)
+        #expect(directory.rows(matching: "", descending: false).map(\.title) == ["甲", "乙"])
+    }
+
+    @Test func preparesTextDirectoryForAnAlreadyImportedEPUBAndReusesIt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = try fixture(at: root, navigation: """
+        <html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><span>卷一</span><ol>
+        <li><a href="first.xhtml">第一章</a></li><li><a href="last.xhtml">第二章</a></li></ol></li></ol></nav></body></html>
+        """)
+        let report = try LocalBookService().openFile(at: url)
+        let reader = ReaderViewModel(book: report.book, chapters: report.chapters, initialIndex: 1)
+        await reader.prepareEPUBHierarchy()
+        let first = try #require(reader.epubHierarchy)
+        #expect(first.rows(matching: "", descending: false, collapsed: []).map(\.depth) == [0, 1, 1])
+        try FileManager.default.removeItem(at: url)
+        await reader.prepareEPUBHierarchy()
+        #expect(reader.epubHierarchy?.visibleID(for: 1, collapsed: []) == first.visibleID(for: 1, collapsed: []))
+        #expect(reader.currentIndex == 1 && reader.content.isEmpty)
+        var replacement = report.book
+        replacement.origin = "https://new-source.test"
+        reader.applySourceSwitch(.init(book: replacement, chapters: report.chapters, exactChapterMatch: true),
+                                 source: .init(bookSourceUrl: replacement.origin, bookSourceName: "新源"))
+        await reader.prepareEPUBHierarchy()
+        #expect(reader.epubHierarchy == nil)
+    }
+
     @Test func epubLocatorSurvivesShelfReloadAndRename() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -32,16 +104,18 @@ struct EPUBReadingRegressionTests {
         #expect(reloaded.books.first?.readConfig?.epubLocation == nil)
         #expect(reloaded.books.first?.durChapterPos == 12)
     }
-    private func fixture(at root: URL) throws -> URL {
+    private func fixture(at root: URL, navigation: String? = nil) throws -> URL {
         let url = root.appendingPathComponent("示例.epub")
         let archive = try Archive(url: url, accessMode: .create)
-        let files = [
+        let navItem = navigation == nil ? "" : #"<item id="toc" href="toc.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#
+        var files = [
             ("mimetype", "application/epub+zip"),
             ("META-INF/container.xml", #"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#),
-            ("book.opf", #"<package><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>回归书籍</dc:title><dc:creator>测试作者</dc:creator></metadata><manifest><item id="first" href="first.xhtml" media-type="application/xhtml+xml"/><item id="last" href="last.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="first"/><itemref idref="last"/></spine></package>"#),
+            ("book.opf", #"<package><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>回归书籍</dc:title><dc:creator>测试作者</dc:creator></metadata><manifest>\#(navItem)<item id="first" href="first.xhtml" media-type="application/xhtml+xml"/><item id="last" href="last.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="first"/><itemref idref="last"/></spine></package>"#),
             ("first.xhtml", "<html><head><title>第一章</title></head><body><h1>第一章</h1><p>第一章测试正文</p></body></html>"),
             ("last.xhtml", "<html><head><title>第二章</title></head><body><h1>第二章</h1><p>第二章测试正文</p></body></html>")
         ]
+        if let navigation { files.append(("toc.xhtml", navigation)) }
         for (path, value) in files {
             let data = Data(value.utf8)
             try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(data.count), compressionMethod: .deflate) { position, size in

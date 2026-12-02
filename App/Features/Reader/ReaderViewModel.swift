@@ -10,8 +10,8 @@ struct ReaderParagraph: Identifiable, Equatable {
 
 /// Row IDs are offsets in the current source's chapter array. Volume headings
 /// have rows, but do not occupy a stop on the chapter slider.
-struct ReaderChapterDirectory {
-    struct Row: Identifiable {
+struct ReaderChapterDirectory: Sendable {
+    struct Row: Identifiable, Sendable {
         let id: Int
         let title: String
         let number: Int?
@@ -37,6 +37,138 @@ struct ReaderChapterDirectory {
             $0.title.localizedCaseInsensitiveContains(query) || (number != nil && $0.number == number)
         }
         return descending ? Array(matches.reversed()) : matches
+    }
+}
+
+extension ReaderChapterDirectory {
+    struct Hierarchy: Sendable {
+        struct Row: Identifiable, Sendable {
+            let id: Int
+            let title: String
+            let chapter: ReaderChapterDirectory.Row?
+            let depth: Int
+            var hasChildren: Bool { !children.isEmpty }
+            fileprivate let parent: Int?
+            fileprivate var children: [Int] = []
+        }
+
+        private var nodes: [Row] = []
+        private var roots: [Int] = []
+        private var firstNodeForChapter: [Int: Int] = [:]
+        private var expandedRows: [Row] = []
+
+        init?(directory: ReaderChapterDirectory, navigation: [EPUBNavigationEntry]) {
+            guard navigation.contains(where: { !$0.children.isEmpty }) else { return nil }
+            let chapters = Dictionary(directory.rows.map { ($0.chapterURL, $0) }, uniquingKeysWith: { first, _ in first })
+            func append(_ entry: EPUBNavigationEntry, parent: Int?) -> Int? {
+                let chapter = entry.chapterURL.flatMap { chapters[$0] }
+                let id = nodes.count
+                nodes.append(Row(id: id, title: entry.title.isEmpty ? chapter?.title ?? "未命名章节" : entry.title,
+                                 chapter: chapter, depth: parent.map { nodes[$0].depth + 1 } ?? 0, parent: parent))
+                if let chapter, firstNodeForChapter[chapter.id] == nil { firstNodeForChapter[chapter.id] = id }
+                let children = entry.children.compactMap { append($0, parent: id) }
+                if chapter == nil && children.isEmpty {
+                    nodes.removeLast()
+                    return nil
+                }
+                nodes[id].children = children
+                return id
+            }
+            roots = navigation.compactMap { append($0, parent: nil) }
+            guard nodes.contains(where: \.hasChildren) else { return nil }
+
+            // The spine can contain an introduction, an unlisted document, or text
+            // before the first navigation anchor. Insert each run between its spine
+            // neighbors, inside their shared group when both belong to one.
+            var missing: [ReaderChapterDirectory.Row] = []
+            var previous: Int?
+            var insertBefore: [Int: [Int]] = [:]
+            for row in directory.rows {
+                guard let next = firstNodeForChapter[row.id] else { missing.append(row); continue }
+                if !missing.isEmpty {
+                    var anchor = next
+                    let preceding = previous.map { ancestorIDs(of: $0).union([$0]) } ?? []
+                    while let parent = nodes[anchor].parent, !preceding.contains(parent) { anchor = parent }
+                    insertBefore[anchor, default: []] += appendMissing(missing, parent: nodes[anchor].parent)
+                    missing.removeAll(keepingCapacity: true)
+                }
+                previous = next
+            }
+            if !insertBefore.isEmpty {
+                func insertingMissing(in siblings: [Int]) -> [Int] {
+                    siblings.flatMap { (insertBefore[$0] ?? []) + [$0] }
+                }
+                roots = insertingMissing(in: roots)
+                for id in nodes.indices where !nodes[id].children.isEmpty {
+                    nodes[id].children = insertingMissing(in: nodes[id].children)
+                }
+            }
+            let trailing = appendMissing(missing, parent: nil)
+            roots.append(contentsOf: trailing)
+            expandedRows = insertBefore.isEmpty ? nodes : orderedRows(descending: false, collapsed: [], matches: nil)
+        }
+
+        private mutating func appendMissing(_ chapters: [ReaderChapterDirectory.Row], parent: Int?) -> [Int] {
+            chapters.map { chapter in
+                let id = nodes.count
+                nodes.append(Row(id: id, title: chapter.title, chapter: chapter,
+                                 depth: parent.map { nodes[$0].depth + 1 } ?? 0, parent: parent))
+                firstNodeForChapter[chapter.id] = id
+                return id
+            }
+        }
+
+        func rows(matching search: String, descending: Bool, collapsed: Set<Int>) -> [Row] {
+            let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            if query.isEmpty {
+                if !descending, collapsed.isEmpty { return expandedRows }
+                return orderedRows(descending: descending, collapsed: collapsed, matches: nil)
+            }
+            var matches: Set<Int> = []
+            let number = Int(query)
+            for node in nodes where node.title.localizedCaseInsensitiveContains(query)
+                || (number != nil && node.chapter?.number == number) {
+                var current: Int? = node.id
+                while let id = current, matches.insert(id).inserted { current = nodes[id].parent }
+            }
+            return orderedRows(descending: descending, collapsed: [], matches: matches)
+        }
+
+        private func orderedRows(descending: Bool, collapsed: Set<Int>, matches: Set<Int>?) -> [Row] {
+            var result: [Row] = []
+            func visit(_ siblings: [Int]) {
+                for offset in siblings.indices {
+                    let id = siblings[descending ? siblings.count - 1 - offset : offset]
+                    if let matches, !matches.contains(id) { continue }
+                    let node = nodes[id]
+                    result.append(node)
+                    if !collapsed.contains(id) { visit(node.children) }
+                }
+            }
+            visit(roots)
+            return result
+        }
+
+        func visibleID(for chapterIndex: Int, collapsed: Set<Int>) -> Int? {
+            guard var visible = firstNodeForChapter[chapterIndex] else { return nil }
+            var parent = nodes[visible].parent
+            while let id = parent {
+                if collapsed.contains(id) { visible = id }
+                parent = nodes[id].parent
+            }
+            return visible
+        }
+
+        func ancestors(for chapterIndex: Int) -> Set<Int> {
+            firstNodeForChapter[chapterIndex].map(ancestorIDs(of:)) ?? []
+        }
+
+        private func ancestorIDs(of node: Int) -> Set<Int> {
+            var result: Set<Int> = []
+            var parent = nodes[node].parent
+            while let id = parent { result.insert(id); parent = nodes[id].parent }
+            return result
+        }
     }
 }
 
@@ -152,9 +284,37 @@ final class ReaderViewModel: ObservableObject {
 
     @Published private(set) var book: Book
     private(set) var chapters: [BookChapter] {
-        didSet { directory = ReaderChapterDirectory(chapters) }
+        didSet {
+            directory = ReaderChapterDirectory(chapters)
+            hierarchyTask?.cancel()
+            hierarchyTask = nil
+            if epubHierarchy != nil { epubHierarchy = nil }
+        }
     }
     private(set) lazy var directory = ReaderChapterDirectory(chapters)
+    @Published private(set) var epubHierarchy: ReaderChapterDirectory.Hierarchy?
+    private var hierarchyTask: Task<ReaderChapterDirectory.Hierarchy?, Error>?
+
+    func prepareEPUBHierarchy() async {
+        guard book.origin == "local", URL(string: book.bookUrl)?.pathExtension.lowercased() == "epub",
+              epubHierarchy == nil, !Task.isCancelled else { return }
+        if hierarchyTask == nil {
+            hierarchyTask = Task.detached(priority: .utility) { [book, localService, directory] in
+                try Task.checkCancellation()
+                let entries = try localService.epubNavigation(book: book)
+                try Task.checkCancellation()
+                return ReaderChapterDirectory.Hierarchy(directory: directory, navigation: entries)
+            }
+        }
+        guard let task = hierarchyTask else { return }
+        do {
+            guard let hierarchy = try await task.value, hierarchyTask == task, epubHierarchy == nil else { return }
+            epubHierarchy = hierarchy
+        } catch {
+            if hierarchyTask == task { hierarchyTask = nil }
+        }
+    }
+
     var currentChapterNumber: Int {
         directory.rows.indices.contains(currentIndex) ? directory.rows[currentIndex].number ?? 0 : 0
     }

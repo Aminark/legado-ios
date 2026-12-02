@@ -24,6 +24,18 @@ public struct EPUBIllustration: Identifiable, Sendable {
     public let data: Data
 }
 
+public struct EPUBNavigationEntry: Sendable {
+    public let title: String
+    public let chapterURL: String?
+    public let children: [EPUBNavigationEntry]
+
+    public init(title: String, chapterURL: String?, children: [EPUBNavigationEntry]) {
+        self.title = title
+        self.chapterURL = chapterURL
+        self.children = children
+    }
+}
+
 /// Reads resources on demand without unpacking untrusted archive paths to disk.
 /// Navigation follows the spine; EPUB 2 NCX and EPUB 3 nav supply chapter labels/anchors.
 struct EPUBBook {
@@ -75,10 +87,10 @@ struct EPUBBook {
             return Item(id: id, path: ref.path, mediaType: node.attributes["media-type"] ?? "",
                         properties: Set((node.attributes["properties"] ?? "").split(whereSeparator: \.isWhitespace).map(String.init)))
         }
-        let items = manifest
+        let itemsByID = Dictionary(manifest.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let readable = spineNode.children.filter { $0.name == "itemref" && $0.attributes["linear"] != "no" }
         spine = try readable.map { node in
-            guard let item = items.first(where: { $0.id == node.attributes["idref"] }),
+            guard let id = node.attributes["idref"], let item = itemsByID[id],
                   ["application/xhtml+xml", "text/html"].contains(item.mediaType), entries[item.path] != nil else {
                 throw EPUBError.invalidPackage
             }
@@ -143,7 +155,7 @@ struct EPUBBook {
     }
 
     func chapters(book: Book) throws -> [BookChapter] {
-        let references = navigation()
+        let references = navigation().references
         var chapters: [BookChapter] = []
         for item in spine where !item.properties.contains("nav") {
             let document = try document(item.path)
@@ -225,32 +237,75 @@ struct EPUBBook {
         return try SwiftSoup.parse(text)
     }
 
-    private func navigation() -> [Reference] {
+    func navigationEntries() -> [EPUBNavigationEntry] {
+        navigation().entries
+    }
+
+    private func navigation() -> (entries: [EPUBNavigationEntry], references: [Reference]) {
+        var references: [Reference] = []
+        func chapterURL(_ href: String?, title: String, base: String) -> String? {
+            guard let href, let ref = Self.resolve(href, relativeTo: base) else { return nil }
+            references.append(Reference(path: ref.path, fragment: ref.fragment, title: title))
+            return Self.referenceURL(path: ref.path, fragment: ref.fragment)
+        }
+
+        func entry(title: String, url: String?, children: [EPUBNavigationEntry]) -> [EPUBNavigationEntry] {
+            guard url != nil || (!title.isEmpty && !children.isEmpty) else { return children }
+            return [EPUBNavigationEntry(title: title, chapterURL: url, children: children)]
+        }
+
         if let nav = manifest.first(where: { $0.properties.contains("nav") }), let doc = try? document(nav.path),
            let nodes = try? doc.select("nav").array() {
             let toc = nodes.first { node in
                 let type = (try? node.attr("epub:type")) ?? ""
                 return type.split(whereSeparator: \.isWhitespace).contains("toc") || (try? node.attr("role")) == "doc-toc"
             }
-            if let links = try? toc?.select("a[href]").array() {
-                let refs = links.compactMap { element -> Reference? in
-                    guard let href = try? element.attr("href"), let ref = Self.resolve(href, relativeTo: nav.path) else { return nil }
-                    return Reference(path: ref.path, fragment: ref.fragment, title: (try? element.text()) ?? "")
+            if let toc {
+                func link(_ label: Element, title: String) -> String? {
+                    guard label.tagName() == "a", label.hasAttr("href") else { return nil }
+                    return chapterURL(try? label.attr("href"), title: title, base: nav.path)
                 }
-                if !refs.isEmpty { return refs }
+                func links(in node: Element, depth: Int) -> [EPUBNavigationEntry] {
+                    let children = node.children().array()
+                    if depth >= 128 {
+                        // Keep usable links even in deeply nested nonstandard markup.
+                        return ((try? node.select("a[href]").array()) ?? []).flatMap { label in
+                            let title = (try? label.text()) ?? ""
+                            return entry(title: title, url: link(label, title: title), children: [])
+                        }
+                    }
+                    if node.tagName() == "li", let label = children.first, ["a", "span"].contains(label.tagName()),
+                       children.dropFirst().allSatisfy({ ["ol", "ul"].contains($0.tagName()) }) {
+                        let title = (try? label.text()) ?? ""
+                        let url = link(label, title: title)
+                        let nested = label.tagName() == "span" ? label.children().array() : []
+                        let descendants = (nested + children.dropFirst()).flatMap { links(in: $0, depth: depth + 1) }
+                        return entry(title: title, url: url, children: descendants)
+                    }
+                    if node.tagName() == "a", node.hasAttr("href") {
+                        let title = (try? node.text()) ?? ""
+                        return entry(title: title, url: link(node, title: title), children: [])
+                    }
+                    return children.flatMap { links(in: $0, depth: depth + 1) }
+                }
+                let entries = links(in: toc, depth: 0)
+                if !references.isEmpty { return (entries, references) }
             }
         }
         let tocID = package.children.first { $0.name == "spine" }?.attributes["toc"]
         if let ncx = manifest.first(where: { $0.id == tocID }) ?? manifest.first(where: { $0.mediaType == "application/x-dtbncx+xml" }),
            let data = try? read(ncx.path), let root = try? EPUBXMLNode.parse(data) {
-            return root.descendants("navPoint").compactMap { node in
-                guard let href = node.children.first(where: { $0.name == "content" })?.attributes["src"],
-                      let ref = Self.resolve(href, relativeTo: ncx.path) else { return nil }
-                return Reference(path: ref.path, fragment: ref.fragment,
-                                 title: node.children.first(where: { $0.name == "navLabel" })?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            func links(in node: EPUBXMLNode) -> [EPUBNavigationEntry] {
+                guard node.name == "navPoint" else { return node.children.flatMap(links) }
+                let title = node.children.first { $0.name == "navLabel" }?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let href = node.children.first { $0.name == "content" }?.attributes["src"]
+                let url = chapterURL(href, title: title, base: ncx.path)
+                return entry(title: title, url: url, children: node.children.flatMap(links))
             }
+            let entries = links(in: root)
+            return (entries, references)
         }
-        return []
+        return ([], [])
     }
 
     /// Walk DOM boundaries rather than slicing serialized HTML: anchors can be nested

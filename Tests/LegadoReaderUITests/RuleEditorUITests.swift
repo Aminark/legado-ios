@@ -356,6 +356,70 @@ final class RuleEditorUITests: XCTestCase {
         try exerciseLocalBookImport(fromFileManagement: true)
     }
 
+    func testTextReaderCanCollapseAndLocateNestedEPUBChapters() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoFiles",
+                               "-defaultEPUBReadingMode", "text", "-pageAnim", "0", "-bookshelfLayout", "grid3"]
+        app.launch()
+        let more = app.navigationBars["文件管理"].buttons["更多"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 15))
+        more.tap()
+        app.buttons["导入 TXT / EPUB"].firstMatch.tap()
+        openImportFixtureFolder(in: app)
+        let file = app.collectionViews["File View"].cells.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "EPUB-Book")
+        ).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 10))
+        file.tap()
+        app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "Import", "导入"])).firstMatch.tap()
+        let book = app.buttons.matching(NSPredicate(
+            format: "label BEGINSWITH %@ AND label CONTAINS %@", "EPUB-Book", "书架：EPUB 导入测试"
+        )).firstMatch
+        XCTAssertTrue(book.waitForExistence(timeout: 15))
+        book.tap()
+
+        let text = app.textViews["reader.text"]
+        XCTAssertTrue(text.waitForExistence(timeout: 15))
+        XCTAssertTrue((text.value as? String ?? "").contains("这是 EPUB 导入后的第一章正文"))
+        func openContents() {
+            text.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.4)).tap()
+            app.buttons["目录"].tap()
+            XCTAssertTrue(app.navigationBars["目录"].waitForExistence(timeout: 5))
+        }
+        let first = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "第一章 EPUB")).firstMatch
+        let second = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "第二章 EPUB")).firstMatch
+        openContents()
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(first.isHittable && first.isSelected)
+        app.buttons["折叠正文篇"].tap()
+        XCTAssertFalse(second.exists)
+        app.buttons["折叠上卷"].tap()
+        app.buttons["关闭"].tap()
+        openContents()
+        let expandVolume = app.buttons["展开上卷"]
+        XCTAssertTrue(expandVolume.waitForExistence(timeout: 10))
+        XCTAssertTrue(expandVolume.isHittable)
+        expandVolume.tap()
+        XCTAssertFalse(second.exists)
+        app.buttons["展开正文篇"].tap()
+        second.tap()
+        let secondChapter = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value CONTAINS %@", "目录锚点跳转成功"), object: text
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [secondChapter], timeout: 10), .completed)
+
+        openContents()
+        XCTAssertTrue(second.waitForExistence(timeout: 10))
+        XCTAssertTrue(second.isHittable && second.isSelected)
+        app.buttons["折叠正文篇"].tap()
+        app.buttons["折叠上卷"].tap()
+        XCTAssertFalse(second.exists)
+        app.buttons["定位当前章节"].tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        XCTAssertTrue(second.isHittable && second.isSelected)
+    }
+
     private func exerciseLocalBookImport(fromFileManagement: Bool) throws {
         continueAfterFailure = false
         let app = XCUIApplication()

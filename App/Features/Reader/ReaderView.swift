@@ -47,6 +47,7 @@ struct ReaderView: View {
     @State private var readerBrightness = 0.5
     @State private var brightnessBeforeReading = 0.5
     @State private var tocDescending = false
+    @State private var collapsedEPUBEntries: Set<Int> = []
     @State private var editedContent = ""
     @State private var contentEditError: String?
     @State private var readerSettingSaveError: String?
@@ -473,6 +474,9 @@ struct ReaderView: View {
             await model.prepareContinuousReading(rules: model.usesReplaceRules ? replaceRules.rules : [])
         }
         .task { await loadHTTPEngines() }
+        .task(id: model.book.bookUrl) {
+            if isLocalEPUB { await model.prepareEPUBHierarchy() }
+        }
         .task {
             for await state in await OfflineSpeechSynthesizer.shared.installationUpdates() {
                 offlineInstallation = state
@@ -3009,9 +3013,9 @@ struct ReaderView: View {
 
     private var tableOfContents: some View {
         ReaderTableOfContents(
-            directory: model.directory, currentIndex: model.currentIndex, bookTitle: book.name,
+            directory: model.directory, hierarchy: model.epubHierarchy, currentIndex: model.currentIndex, bookTitle: book.name,
             bookURL: model.book.bookUrl, sourceID: model.onlineSourceID, configuration: model.chapterConfiguration,
-            cache: model.chapterCache, descending: $tocDescending
+            cache: model.chapterCache, descending: $tocDescending, collapsed: $collapsedEPUBEntries
         ) { index in
             if index != model.currentIndex { navigate(to: index) }
             showsTableOfContents = false
