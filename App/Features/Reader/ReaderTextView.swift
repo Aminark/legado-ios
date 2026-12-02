@@ -140,9 +140,52 @@ struct ReaderTextView: UIViewRepresentable {
         isEInkMode ? nil : ReaderPageTurnStyle(rawValue: pageAnimation)
     }
 
+    private var textInsets: UIEdgeInsets {
+        .init(top: CGFloat(paddingTop + headerInset), left: CGFloat(paddingLeft),
+              bottom: CGFloat(paddingBottom + footerInset), right: CGFloat(paddingRight))
+    }
+
+    /// Speech can turn the chapter while the reader is offscreen. Paginate
+    /// its new document using the most recent reading surface dimensions.
+    func speechPageRanges(viewport: CGSize) -> [NSRange] {
+        guard !text.isEmpty else { return [] }
+        if pageAnimation == 3 { return [NSRange(location: 0, length: text.utf16.count)] }
+        guard viewport.width > 0, viewport.height > 0 else { return [] }
+        let view = Self.makeLayoutView()
+        view.frame.size = viewport
+        view.textContainerInset = textInsets
+        let rendered = NSMutableAttributedString(string: "")
+        let body = appendCurrentChapter(to: rendered, typography: ReaderTypography(configuration: self), width: viewport.width)
+        view.textStorage.setAttributedString(rendered)
+        view.layoutIfNeeded()
+        let height = max(viewport.height - textInsets.top - textInsets.bottom, 1)
+        return sourcePageRanges(ReaderTextPage.layout(in: view, height: height), inline: body.inline, bodyStart: body.start)
+    }
+
+    private func appendCurrentChapter(to rendered: NSMutableAttributedString, typography: ReaderTypography,
+                                      width: CGFloat) -> (start: Int, inline: ChapterInlineMedia) {
+        if (titleMode != 2 || isVolume), !title.isEmpty {
+            rendered.append(NSAttributedString(string: title + "\n", attributes: typography.headingAttributes))
+        }
+        let start = rendered.length
+        let inline = media.document(text, chapter: chapterIndex)
+        rendered.append(media.render(text, inline: inline, attributes: typography.bodyAttributes,
+                                     width: width - CGFloat(paddingLeft + paddingRight + 8), chapter: chapterIndex))
+        return (start, inline)
+    }
+
+    private func sourcePageRanges(_ pages: [ReaderTextPage], inline: ChapterInlineMedia, bodyStart: Int) -> [NSRange] {
+        let length = text.utf16.count
+        return pages.map { page in
+            let start = min(inline.sourceOffset(page.characterRange.location - bodyStart), length)
+            let end = min(inline.sourceOffset(NSMaxRange(page.characterRange) - bodyStart), length)
+            return NSRange(location: start, length: end - start)
+        }
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
-    func makeUIView(context: Context) -> UITextView {
+    private static func makeLayoutView() -> ReaderLayoutTextView {
         // Pagination uses NSLayoutManager. Start in TextKit 1 rather than
         // switching a TextKit 2 view after its content size has been computed.
         let view: ReaderLayoutTextView
@@ -151,6 +194,15 @@ struct ReaderTextView: UIViewRepresentable {
         } else {
             view = ReaderLayoutTextView(frame: .zero)
         }
+        view.isEditable = false
+        view.isSelectable = false
+        view.textContainer.lineFragmentPadding = 4
+        view.contentInsetAdjustmentBehavior = .never
+        return view
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = Self.makeLayoutView()
         view.onLayout = { [weak coordinator = context.coordinator] view in
             guard let coordinator, !coordinator.parent.holdsDisplayedPage, !coordinator.isApplyingContent else { return }
             coordinator.restoreLayoutAnchor(in: view)
@@ -162,14 +214,10 @@ struct ReaderTextView: UIViewRepresentable {
         view.backgroundColor = backgroundColor
         view.isOpaque = backgroundColor != .clear
         view.delegate = context.coordinator
-        view.isEditable = false
-        view.isSelectable = false
         view.alwaysBounceVertical = effectivePageAnimation == 3
         view.isScrollEnabled = true
         view.panGestureRecognizer.isEnabled = effectivePageAnimation == 3
-        view.textContainer.lineFragmentPadding = 4
         view.showsVerticalScrollIndicator = false
-        view.contentInsetAdjustmentBehavior = .never
         view.isPagingEnabled = false
         view.decelerationRate = effectivePageAnimation == 3 ? .normal : .fast
         context.coordinator.installDisplayLink(for: view)
@@ -234,7 +282,6 @@ struct ReaderTextView: UIViewRepresentable {
         }
         let adjacentContentKey = adjacentHasher.finalize()
         let displaysTitle = titleMode != 2 || isVolume
-        let titlePrefix = displaysTitle && !title.isEmpty ? title + "\n" : ""
         let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(fontRevision)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(foregroundColor.hash)"
         if chapterChanged || context.coordinator.styleKey != styleKey || context.coordinator.mediaRevision != media.revision
             || (viewportSizeChanged && !context.coordinator.inline.items.isEmpty) {
@@ -270,15 +317,9 @@ struct ReaderTextView: UIViewRepresentable {
                 rendered.append(NSAttributedString(string: "\n\n", attributes: bodyAttributes))
             }
             context.coordinator.currentSectionStart = rendered.length
-            if !titlePrefix.isEmpty {
-                rendered.append(NSAttributedString(string: titlePrefix, attributes: typography.headingAttributes))
-            }
-            context.coordinator.renderedPrefixLength = rendered.length
-            let inline = media.document(text, chapter: chapterIndex)
-            context.coordinator.inline = inline
-            rendered.append(media.render(text, inline: inline, attributes: bodyAttributes,
-                                        width: view.bounds.width - CGFloat(paddingLeft + paddingRight + 8),
-                                        chapter: chapterIndex))
+            let body = appendCurrentChapter(to: rendered, typography: typography, width: view.bounds.width)
+            context.coordinator.renderedPrefixLength = body.start
+            context.coordinator.inline = body.inline
             context.coordinator.currentBodyEnd = rendered.length
             if showsContinuation {
                 rendered.append(NSAttributedString(string: "\n\n", attributes: bodyAttributes))
@@ -294,10 +335,7 @@ struct ReaderTextView: UIViewRepresentable {
             context.coordinator.isApplyingContent = true
             // Changing the margins rewraps the old text immediately. Apply them
             // after capturing the visible character, together with the new text.
-            view.textContainerInset = .init(
-                top: CGFloat(paddingTop + headerInset), left: CGFloat(paddingLeft),
-                bottom: CGFloat(paddingBottom + footerInset), right: CGFloat(paddingRight)
-            )
+            view.textContainerInset = textInsets
             view.textStorage.setAttributedString(rendered)
             context.coordinator.isApplyingContent = false
             context.coordinator.scroll(to: position, in: view)
@@ -844,24 +882,13 @@ struct ReaderTextView: UIViewRepresentable {
         func reportPageRanges(in view: UITextView) {
             guard view.bounds.width > 0, view.bounds.height > 0 else { return }
             if parent.pageAnimation == 3 {
-                let ranges = parent.text.isEmpty
-                    ? []
-                    : [NSRange(location: 0, length: parent.text.utf16.count)]
+                let ranges = parent.speechPageRanges(viewport: view.bounds.size)
                 guard ranges != parent.pageRanges else { return }
                 DispatchQueue.main.async { [weak self] in self?.parent.pageRanges = ranges }
                 return
             }
             guard !view.text.isEmpty else { return }
-            var ranges: [NSRange] = []
-            for page in pages(in: view) {
-                let characterRange = page.characterRange
-                let start = min(inline.sourceOffset(characterRange.location - renderedPrefixLength), parent.text.utf16.count)
-                let end = min(
-                    inline.sourceOffset(NSMaxRange(characterRange) - renderedPrefixLength),
-                    parent.text.utf16.count
-                )
-                ranges.append(NSRange(location: start, length: max(end - start, 0)))
-            }
+            let ranges = parent.sourcePageRanges(pages(in: view), inline: inline, bodyStart: renderedPrefixLength)
             if ranges.isEmpty {
                 guard pageRangeRetryCount < 10 else { return }
                 pageRangeRetryCount += 1

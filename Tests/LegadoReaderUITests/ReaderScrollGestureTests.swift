@@ -4,6 +4,73 @@ import Vision
 
 @MainActor
 final class ReaderScrollGestureTests: XCTestCase {
+    func testSystemSpeechContinuesAcrossChaptersWhileReaderIsInBackground() async throws {
+        try await exerciseBackgroundSpeech(engine: "", byPage: false)
+    }
+
+    func testOfflineSpeechContinuesAcrossChaptersWhileReaderIsInBackground() async throws {
+        guard ProcessInfo.processInfo.environment["LEGADO_TEST_MELO_TTS"] == "1" else {
+            throw XCTSkip("Install the MeloTTS model in the test app and set LEGADO_TEST_MELO_TTS=1")
+        }
+        try await exerciseBackgroundSpeech(engine: "builtin:melo", byPage: true)
+    }
+
+    func testSpeechChapterTimerStopsAfterTwoChapters() throws {
+        let app = launchShortChapterReader(chapterTimer: 2)
+        let reader = app.textViews["reader.text"]
+        app.buttons["朗读"].tap()
+        let readingSecondChapter = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (reader.value as? String ?? "").contains("第22章") && app.buttons["停止"].exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [readingSecondChapter], timeout: 20), .completed)
+        XCTAssertTrue(app.buttons["朗读"].waitForExistence(timeout: 15))
+        XCTAssertTrue((reader.value as? String ?? "").contains("第22章"))
+    }
+
+    private func launchShortChapterReader(engine: String = "", byPage: Bool = false, chapterTimer: Int = 0) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-uiDemo", "-uiDemoReader", "-uiDemoReaderMenu", "-uiScrollRegression", "-uiShortChapters",
+            "-pageAnim", "0", "-readAloudByPage", byPage ? "YES" : "NO", "-ttsFollowSys", "NO", "-ttsSpeechRate", "5",
+            "-ttsChapterTimer", String(chapterTimer), "-ttsTimer", "0", "-appTtsEngine", engine
+        ]
+        app.launch()
+        let body = app.textViews["reader.text"]
+        XCTAssertTrue(body.waitForExistence(timeout: 15))
+        XCTAssertTrue((body.value as? String ?? "").contains("第21章"))
+        return app
+    }
+
+    private func exerciseBackgroundSpeech(engine: String, byPage: Bool) async throws {
+        let app = launchShortChapterReader(engine: engine, byPage: byPage)
+        let body = app.textViews["reader.text"]
+        if !engine.isEmpty {
+            app.buttons["设置"].tap()
+            let picker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "全局朗读引擎")).firstMatch
+            for _ in 0..<10 where !picker.isHittable { app.swipeUp() }
+            XCTAssertTrue(picker.isHittable)
+            XCTAssertTrue("\(picker.label) \(picker.value ?? "")".contains("MeloTTS"))
+            app.buttons["完成"].tap()
+            body.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.4)).tap()
+        }
+        app.buttons["朗读"].tap()
+        XCTAssertTrue(app.buttons["停止"].waitForExistence(timeout: 5))
+        XCUIDevice.shared.press(.home)
+        // Offline speech also has to initialize the model and synthesize each new chapter.
+        try await Task.sleep(nanoseconds: engine.isEmpty ? 15_000_000_000 : 40_000_000_000)
+        app.activate()
+        let text = try XCTUnwrap(body.value as? String)
+        let chapter = try XCTUnwrap((21...80).first { text.contains("第\($0)章") })
+        XCTContext.runActivity(named: "Reader returned at chapter \(chapter)") { _ in
+            XCTAssertGreaterThanOrEqual(chapter, 23, "Playback must advance more than once before the reader returns")
+        }
+        let stop = app.buttons["停止"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 3))
+        stop.tap()
+        XCTAssertTrue(app.buttons["朗读"].waitForExistence(timeout: 3))
+    }
+
     func testLocalLibraryBackupCanExportAndRestoreFromFiles() {
         continueAfterFailure = false
         let app = XCUIApplication()

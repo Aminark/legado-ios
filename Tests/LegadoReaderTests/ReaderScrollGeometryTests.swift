@@ -42,11 +42,16 @@ final class ReaderPagingGeometryTests: XCTestCase {
 
     func testTurningPagesKeepsMarginsAndReadingRangesInSync() async throws {
         let text = String(repeating: "完整的文字行不能被页脚遮挡，翻页后也不能只剩半行。English words 与表情🙂。\n", count: 35)
+            + "正文插图<img src='https://media.invalid/illustration.png'>结尾。"
         var ranges: [NSRange] = []
         var currentPage = 1
         var totalPages = 1
+        let paginated = expectation(description: "The reader published its page ranges")
         let reader = pagedReader(text: text, title: "第一章 分页边界",
-                                 ranges: Binding(get: { ranges }, set: { ranges = $0 }),
+                                 ranges: Binding(get: { ranges }, set: { updated in
+                                     if ranges.isEmpty, !updated.isEmpty { paginated.fulfill() }
+                                     ranges = updated
+                                 }),
                                  currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
                                  totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }))
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 850))
@@ -55,15 +60,17 @@ final class ReaderPagingGeometryTests: XCTestCase {
         window.makeKeyAndVisible()
         host.view.layoutIfNeeded()
         defer { window.isHidden = true }
-        try await Task.sleep(nanoseconds: 100_000_000)
+        await fulfillment(of: [paginated], timeout: 5)
         let view = try XCTUnwrap(findTextView(host.view))
         let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
         defer { coordinator.invalidate() }
         let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
         XCTAssertGreaterThan(pages.count, 2)
         XCTAssertEqual(totalPages, pages.count)
+        XCTAssertEqual(reader.speechPageRanges(viewport: view.bounds.size), ranges)
         XCTAssertEqual(ranges.first?.location, 0)
         XCTAssertEqual(ranges.last.map(NSMaxRange), text.utf16.count)
+        guard ranges.count == pages.count else { return XCTFail("Missing page ranges") }
         for index in pages.indices {
             coordinator.updateInteractionMode(on: view, isScrollMode: false)
             coordinator.updateLoadingFooter(in: view, visible: false)
@@ -85,6 +92,11 @@ final class ReaderPagingGeometryTests: XCTestCase {
         try await Task.sleep(nanoseconds: 10_000_000)
         XCTAssertEqual(currentPage, pages.count - 1)
         XCTAssertEqual(view.contentOffset.y, pages[pages.count - 2].offset, accuracy: 0.5)
+    }
+
+    func testScrollSpeechRangeUsesWholeChapterWithoutAViewport() {
+        let reader = pagedReader(text: "新章节🙂", title: "标题", animation: 3)
+        XCTAssertEqual(reader.speechPageRanges(viewport: .zero), [NSRange(location: 0, length: reader.text.utf16.count)])
     }
 
     func testShortChapterStartsAtHeadingAfterImmediateOrDeferredReplacement() async throws {
