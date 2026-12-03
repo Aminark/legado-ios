@@ -93,7 +93,8 @@ final class ReaderPageTurnView: UIView {
         endProgress = end
         startTime = CACurrentMediaTime()
         let baseDuration = style == .curl ? 0.46 : 0.30
-        duration = max(0.11, baseDuration * Double(remaining) / max(1, Double(abs(velocity) / bounds.width) * 0.26))
+        let relativeVelocity = abs(velocity) / max(bounds.width, 1)
+        duration = max(0.11, baseDuration * Double(remaining) / max(1, Double(relativeVelocity) * 0.26))
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
         self.link = link
         link.add(to: .main, forMode: .common)
@@ -114,6 +115,11 @@ final class ReaderPageTurnView: UIView {
         link?.invalidate()
         link = nil
         completion = nil
+    }
+
+    override func willMove(toSuperview newSuperview: UIView?) {
+        super.willMove(toSuperview: newSuperview)
+        if newSuperview == nil { cancelAnimation() }
     }
 }
 

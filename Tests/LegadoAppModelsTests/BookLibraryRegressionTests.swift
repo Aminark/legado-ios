@@ -55,6 +55,37 @@ struct BookLibraryRegressionTests {
         #expect(await repository.load() == [switched])
     }
 
+    @Test func togglingUpdatesDoesNotShelvePreviewOrOverwriteCurrentMetadata() async {
+        let (book, _) = fixture()
+        let repository = InMemoryBookRepository()
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        await model.toggleCanUpdate(for: book)
+        #expect(await repository.load().isEmpty)
+
+        var stored = book
+        stored.name = "最新标题"
+        await model.addOrUpdate(stored)
+        await model.toggleCanUpdate(for: book)
+        stored.canUpdate.toggle()
+        #expect(await repository.load() == [stored])
+    }
+
+    @Test func preparedUpdateCountsNewChaptersAgainstStoredDirectoryWhenBookTotalIsStale() async {
+        let (snapshot, chapters) = fixture()
+        var book = snapshot
+        book.totalChapterNum = 0
+        let directory = InMemoryBookChapterRepository(values: [book.bookUrl: Array(chapters.prefix(2))])
+        let repository = InMemoryBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: directory)
+        await model.load()
+        #expect(await model.commitPreparedUpdate(requestedBook: book,
+            report: .init(book: book, chapters: chapters, addedChapterCount: 1)))
+        #expect(model.books.first?.totalChapterNum == 3)
+        #expect(model.books.first?.lastCheckCount == 1)
+        #expect(await repository.load() == model.books)
+    }
+
     @Test func readerSettingPersistenceFailureKeepsSavedConfiguration() async {
         let (book, _) = fixture()
         let model = BookLibraryModel(repository: FailingBookRepository(books: [book]), chapterRepository: InMemoryBookChapterRepository())

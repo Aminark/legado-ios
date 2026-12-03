@@ -8,6 +8,7 @@ struct BookDetailView: View {
     @StateObject private var model: BookDetailViewModel
     @State private var showsSourceSwitch = false
     @State private var showsPixivLogin = false
+    @State private var showsSourceLogin = false
     @State private var showsRemoveConfirmation = false
     @State private var showsTableOfContents = false
     @State private var warmedReader: ReaderViewModel?
@@ -53,31 +54,21 @@ struct BookDetailView: View {
                     Button("换源", systemImage: "arrow.triangle.2.circlepath") { showsSourceSwitch = true }
                         .disabled(sourceLibrary.sources.filter(\.enabled).count < 2)
                     Button("允许更新", systemImage: model.book.canUpdate ? "checkmark" : "circle") {
-                        model.toggleCanUpdate()
-                        Task { await saveCurrentBook() }
-                    }
-                    Button("刷新", systemImage: "arrow.clockwise") {
                         Task {
-                            let requestedBook = model.book
-                            let oldURL = model.book.bookUrl
-                            let wasInLibrary = library.contains(model.book)
-                            await model.refresh(sources: sourceLibrary.sources, persistDirectory: false, commitPreparedUpdate: { report in
-                                guard wasInLibrary else { return true }
-                                return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
-                            })
-                            if wasInLibrary, oldURL == model.book.bookUrl, model.state == .ready {
-                                await saveLoadedDirectory()
+                            await library.toggleCanUpdate(for: model.book)
+                            if let stored = library.books.first(where: { $0.bookUrl == model.book.bookUrl }) {
+                                model.restoreUserSettings(from: stored)
                             }
                         }
                     }
+                    .disabled(!library.contains(model.book))
+                    Button("刷新", systemImage: "arrow.clockwise") {
+                        Task { await model.load(in: library, sources: sourceLibrary.sources, forceRefresh: true) }
+                    }
                     if PixivDiscoveryWebsite(source: model.source) != nil {
-                        Button("登录 Pixiv", systemImage: "person.badge.key") { showsPixivLogin = true }
+                        Button("登录 Pixiv", systemImage: "key.fill") { showsPixivLogin = true }
                     } else if model.source.offersLogin {
-                        NavigationLink {
-                            SourceLoginView(source: model.source)
-                        } label: {
-                            Label("登录", systemImage: "person.badge.key")
-                        }
+                        Button("登录", systemImage: "key.fill") { showsSourceLogin = true }
                     }
                     ReadingShareLink(item: model.book.bookUrl) {
                         Label("分享", systemImage: "square.and.arrow.up")
@@ -96,28 +87,12 @@ struct BookDetailView: View {
                 }
             }
         }
-        .task {
-            model.restoreSourceAfterReading(from: library.books, sources: sourceLibrary.sources)
-            let oldURL = model.book.bookUrl
-            let shouldPersistUpdate = library.contains(model.book)
-            if let stored = library.books.first(where: { $0.bookUrl == oldURL }) {
-                model.restoreLibraryBook(from: stored, sources: sourceLibrary.sources)
-            }
-            let requestedBook = model.book
-            let startsLoad = model.state == .idle
-            await model.load(sources: sourceLibrary.sources, persistDirectory: false, runPreUpdateScript: shouldPersistUpdate, commitPreparedUpdate: { report in
-                guard shouldPersistUpdate else { return true }
-                return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
-            })
-            if library.contains(model.book) {
-                if let stored = library.books.first(where: { $0.bookUrl == model.book.bookUrl }) {
-                    model.restoreUserSettings(from: stored)
-                    model.restoreReadingProgress(from: stored)
-                }
-                if startsLoad, !model.usedStoredDirectory, oldURL == model.book.bookUrl, model.state == .ready {
-                    await saveLoadedDirectory()
-                }
-            }
+        .task { await model.load(in: library, sources: sourceLibrary.sources) }
+        .onAppear {
+            if model.state != .idle { refreshAfterReading() }
+        }
+        .onChange(of: openedReader != nil) { isOpen in
+            if !isOpen { refreshAfterReading() }
         }
         .task(id: model.chapters.isEmpty ? nil : model.book) {
             warmedReader = nil
@@ -130,7 +105,10 @@ struct BookDetailView: View {
         .readingNavigationDestination(isPresented: Binding(
             get: { openedReader != nil }, set: { if !$0 { openedReader = nil } }
         )) {
-            if let openedReader { ReaderView(prepared: openedReader) }
+            if let openedReader { ReaderView(prepared: openedReader, onFinish: readerDidFinish) }
+        }
+        .readingNavigationDestination(isPresented: $showsSourceLogin) {
+            SourceLoginView(source: model.source)
         }
         .sheet(isPresented: $showsSourceSwitch) {
             ReadingNavigationStack {
@@ -144,8 +122,8 @@ struct BookDetailView: View {
                 }
             }
         }
-        .fullScreenCover(isPresented: $showsTableOfContents) {
-            BookTableOfContentsView(book: model.book, chapters: model.chapters, source: model.source)
+        .fullScreenCover(isPresented: $showsTableOfContents, onDismiss: refreshAfterReading) {
+            BookTableOfContentsView(book: model.book, chapters: model.chapters, source: model.source, readerDidFinish: readerDidFinish)
         }
         .sheet(isPresented: $showsPixivLogin) {
             if let site = PixivDiscoveryWebsite(source: model.source) {
@@ -223,7 +201,8 @@ struct BookDetailView: View {
         Group {
             if ProcessInfo.processInfo.arguments.contains("-uiDemo") {
                 NavigationLink {
-                    ReaderView(demoBook: model.book, chapters: model.chapters, initialIndex: model.book.durChapterIndex, content: DemoContent.readerText)
+                    ReaderView(demoBook: model.book, chapters: model.chapters, initialIndex: model.book.durChapterIndex,
+                               content: DemoContent.readerText, onFinish: readerDidFinish)
                 } label: { readingLabel }
             } else {
                 Button(action: openReader) { readingLabel }
@@ -273,10 +252,14 @@ struct BookDetailView: View {
         }
     }
 
-    private func saveLoadedDirectory() async {
-        let report = BookSourceSwitchReport(book: model.book, chapters: model.chapters, exactChapterMatch: true)
-        if !(await library.commitSourceSwitch(oldBookURL: model.book.bookUrl, report: report)) {
-            model.reportDirectorySaveFailure(library.errorMessage)
+    private func refreshAfterReading() {
+        Task { await model.load(in: library, sources: sourceLibrary.sources) }
+    }
+
+    private var readerDidFinish: @MainActor (ReaderViewModel) -> Void {
+        let original = model.book
+        return { [model, library] reader in
+            model.readerDidFinish(reader, openedFrom: original, in: library)
         }
     }
 
@@ -317,7 +300,8 @@ struct BookDetailView: View {
                                 book: model.book,
                                 chapters: model.chapters,
                                 initialIndex: chapter.index,
-                                source: model.source
+                                source: model.source,
+                                onFinish: readerDidFinish
                             )
                         } label: {
                             HStack(spacing: 12) {
@@ -353,6 +337,7 @@ private struct BookTableOfContentsView: View {
     let book: Book
     let chapters: [BookChapter]
     let source: BookSource
+    let readerDidFinish: @MainActor (ReaderViewModel) -> Void
     @State private var searchText = ""
     @State private var descending = false
     @State private var selectedChapter: BookChapter?
@@ -390,7 +375,7 @@ private struct BookTableOfContentsView: View {
                 get: { selectedChapter != nil }, set: { if !$0 { selectedChapter = nil } }
             )) {
                 if let chapter = selectedChapter {
-                    ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source)
+                    ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source, onFinish: readerDidFinish)
                 }
             }
             .searchable(text: $searchText, prompt: "搜索目录")

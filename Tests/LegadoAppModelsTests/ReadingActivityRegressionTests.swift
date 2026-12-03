@@ -85,6 +85,23 @@ struct ReadingActivityRegressionTests {
         await model.checkpoint(book, now: start.addingTimeInterval(30))
         #expect(await repository.loadReadRecords().first?.readTime == 30_000)
     }
+
+    @Test func endingAndResumingReadingSavesOnlyActiveTimeIncludingTheLastPage() async {
+        let repository = InMemoryReadingActivityRepository()
+        let model = ReadingActivityModel(repository: repository, deviceID: "test")
+        let book = Book(bookUrl: "https://book.test", name: "测试书")
+        let start = Date(timeIntervalSince1970: 1_000)
+
+        model.beginReading(book, now: start)
+        await model.checkpoint(book, now: start.addingTimeInterval(10))
+        await model.endReading(book, now: start.addingTimeInterval(15))
+        await model.endReading(book, now: start.addingTimeInterval(20))
+        #expect(await repository.loadReadRecords().first?.readTime == 15_000)
+
+        model.beginReading(book, now: start.addingTimeInterval(60))
+        await model.endReading(book, now: start.addingTimeInterval(67))
+        #expect(await repository.loadReadRecords().first?.readTime == 22_000)
+    }
 }
 
 private actor PausedActivityRepository: ReadingActivityRepository {

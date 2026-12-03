@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import UIKit
 
 /// Stores WebDAV passwords in the iOS Keychain rather than UserDefaults,
 /// with a scoped fallback file in Application Support when running in an
@@ -391,14 +392,14 @@ final class ReaderProgressSync: ObservableObject {
     private let client = WebDAVClient()
     private var job: Task<Void, Never>?
     private var revision = UUID()
+    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
     private func context(_ book: BookProgress) -> (WebDAVCredentials, String)? {
         let defaults = UserDefaults.standard
         guard defaults.bool(forKey: "webdavReadingProgress") else { return nil }
         var credentials = WebDAVBackupCoordinator.shared.credentials
         guard credentials.isConfigured else { return nil }
-        let directory = defaults.string(forKey: "webdavReadingDirectory") ?? "legado"
-        credentials.remoteDirectory = directory + "/bookProgress"
+        credentials.remoteDirectory = WebDAVClient.progressDirectory(readingDirectory: defaults.string(forKey: "webdavReadingDirectory"))
         let parts = [credentials.serverURL, credentials.remoteDirectory, credentials.username, book.name, book.author]
         let key = "readingSync." + ((try? JSONEncoder().encode(parts)) ?? Data()).base64EncodedString()
         return (credentials, key)
@@ -412,20 +413,47 @@ final class ReaderProgressSync: ObservableObject {
     }
 
     func reset() {
+        cancelSync()
+        conflict = nil
+        status = ""
+    }
+
+    private func cancelSync() {
         revision = UUID()
         job?.cancel()
-        conflict = nil
+        job = nil
+        endBackgroundTask()
         busy = false
-        status = ""
+    }
+
+    private func startSync(_ operation: @escaping @MainActor (UUID) async -> Void) {
+        let token = UUID()
+        revision = token
+        busy = true
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Sync reading progress") { [weak self] in
+            guard let self, revision == token else { return }
+            cancelSync()
+        }
+        job = Task {
+            guard !Task.isCancelled else { return }
+            await operation(token)
+            guard revision == token else { return }
+            job = nil
+            endBackgroundTask()
+            busy = false
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     func check(_ local: BookProgress) {
         reset()
         guard let (credentials, key) = context(local) else { status = "请先在 WebDAV 云备份中配置跨设备续读"; return }
-        let token = revision
-        busy = true
-        job = Task {
-            defer { if revision == token { busy = false } }
+        startSync { [self] token in
             do {
                 let file = try await client.readProgress(for: local, credentials: credentials)
                 guard revision == token, !Task.isCancelled else { return }
@@ -456,10 +484,7 @@ final class ReaderProgressSync: ObservableObject {
 
     func keepLocal(_ local: BookProgress) {
         guard !busy, let choice = conflict, let (credentials, key) = context(local), key == choice.key, credentials == choice.credentials else { return }
-        let token = revision
-        busy = true
-        job = Task {
-            defer { if revision == token { busy = false } }
+        startSync { [self] token in
             do {
                 try await client.writeProgress(local, replacing: choice.remote, credentials: credentials)
                 guard revision == token, !Task.isCancelled else { return }

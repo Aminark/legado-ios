@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 #if SWIFT_PACKAGE
@@ -58,6 +59,7 @@ enum BookshelfSort: Int, CaseIterable, Identifiable {
 
 @MainActor
 final class BookLibraryModel: ObservableObject {
+    let bookURLChanges = PassthroughSubject<(from: String, to: String), Never>()
     @Published private(set) var books: [Book] = []
     @Published private(set) var groups: [BookGroup] = []
     @Published private(set) var errorMessage: String?
@@ -193,6 +195,18 @@ final class BookLibraryModel: ObservableObject {
         books.contains { $0.bookUrl == book.bookUrl }
     }
 
+    func pendingReadingProgress(for book: Book) -> BookProgress? {
+        pendingProgress[book.bookUrl]
+    }
+
+    func toggleCanUpdate(for book: Book) async {
+        await waitForSourceSwitch()
+        guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else { return }
+        var updated = books
+        updated[index].canUpdate.toggle()
+        await persist(updated, progressBook: updated[index])
+    }
+
     /// A reader holds a snapshot. Save only the setting it changed, retaining
     /// current shelf metadata/progress and leaving unshelved previews unshelved.
     @discardableResult
@@ -288,7 +302,10 @@ final class BookLibraryModel: ObservableObject {
                 try await Self.writeBooksAndChapters(snapshot, chapters: report.chapters, bookURL: report.book.bookUrl,
                                                      repository: repository, chapterRepository: chapterRepository)
             }
-            if succeeded, oldBookURL != report.book.bookUrl { await cleanupRemovedBooks([oldBookURL]) }
+            if succeeded, oldBookURL != report.book.bookUrl {
+                bookURLChanges.send((oldBookURL, report.book.bookUrl))
+                await cleanupRemovedBooks([oldBookURL])
+            }
             return succeeded
         }
         sourceSwitchSaveTask = save
@@ -450,7 +467,7 @@ final class BookLibraryModel: ObservableObject {
             catch { errorMessage = error.localizedDescription; return false }
             guard !Task.isCancelled else { return false }
             var updated = books
-            updated[index] = merger.merge(book: prepared, oldChapters: [], newChapters: report.chapters,
+            updated[index] = merger.merge(book: prepared, oldChapters: oldChapters, newChapters: report.chapters,
                                            now: report.book.lastCheckTime).book
             let replacement = updated[index]
             let snapshot = updated
@@ -463,6 +480,7 @@ final class BookLibraryModel: ObservableObject {
                                                      repository: repository, chapterRepository: chapterRepository)
             }
             if succeeded, requestedBook.bookUrl != replacement.bookUrl {
+                bookURLChanges.send((requestedBook.bookUrl, replacement.bookUrl))
                 await cleanupRemovedBooks([requestedBook.bookUrl])
             }
             return succeeded

@@ -275,6 +275,10 @@ public enum WebDAVPropfindParser {
 private final class WebDAVSessionTransport: NSObject, HTTPTransport, URLSessionTaskDelegate {
     private let session = URLSession(configuration: .ephemeral)
 
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
     func data(for request: URLRequest) async throws -> HTTPResponse {
         let (data, response) = try await session.data(for: request, delegate: self)
         guard let http = response as? HTTPURLResponse, let url = http.url else {
@@ -466,6 +470,11 @@ public struct WebDAVClient: Sendable {
         public let progress: BookProgress
         let etag: String?
         let modified: String?
+    }
+
+    public static func progressDirectory(readingDirectory: String?) -> String {
+        let directory = readingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (directory.isEmpty ? "legado" : directory) + "/bookProgress"
     }
 
     public static func progressFilename(name: String, author: String) -> String {

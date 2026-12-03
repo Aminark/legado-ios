@@ -15,6 +15,7 @@ struct ReaderView: View {
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
     @EnvironmentObject private var activity: ReadingActivityModel
     @StateObject private var model: ReaderViewModel
+    private var onFinish: (@MainActor (ReaderViewModel) -> Void)?
     private var book: Book { model.book }
     @State private var sourceSwitchBook: Book?
     @StateObject private var speech = ReaderSpeechController()
@@ -59,6 +60,7 @@ struct ReaderView: View {
     @State private var readerJumpPosition: Int?
     @AppStorage("webdavReadingProgress") private var syncReadingProgress = false
     @StateObject private var cloud = ReaderProgressSync()
+    @State private var cloudLifecycle = ReaderProgressSyncLifecycle()
     @State private var checkedCloudBook: String?
     @State private var returnPoint: (chapter: BookChapter, position: Int)?
     @State private var contentSearchQuery = ""
@@ -86,7 +88,7 @@ struct ReaderView: View {
     @State private var speechTimerRemaining = 0
     @State private var speechChaptersRemaining = 0
     @State private var isSavingBookmark = false
-    @State private var confirmsPageBookmarkRemoval = false
+    @State private var bookmarksToRemove: [Bookmark]?
     @State private var expandsTitleStyle = false
     @State private var expandsPageMargins = false
     @State private var expandsHeaderFooter = false
@@ -162,14 +164,17 @@ struct ReaderView: View {
     @AppStorage("clickActionBottomRight") private var clickActionBR = 1
 
 
-    init(prepared model: ReaderViewModel) {
+    init(prepared model: ReaderViewModel, onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         _pageAnimation = State(initialValue: model.book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
         _readerPosition = State(initialValue: min(model.requestedPosition, max(0, model.content.utf16.count - 1)))
         _model = StateObject(wrappedValue: model)
     }
 
-    init(book: Book, chapters: [BookChapter], initialIndex: Int, source: BookSource) {
+    init(book: Book, chapters: [BookChapter], initialIndex: Int, source: BookSource,
+         onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         _pageAnimation = State(initialValue: book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
         _model = StateObject(wrappedValue: ReaderViewModel(
@@ -195,7 +200,9 @@ struct ReaderView: View {
         ))
     }
 
-    init(demoBook book: Book, chapters: [BookChapter], initialIndex: Int, content: String) {
+    init(demoBook book: Book, chapters: [BookChapter], initialIndex: Int, content: String,
+         onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         var readerChapters = chapters
         var readerInitialIndex = initialIndex
         var readerContent = content
@@ -347,6 +354,25 @@ struct ReaderView: View {
                 readerSourceSwitchSheet(for: currentBook)
             }
             .readerStageBoundary()
+            .alert("移除本页的 \(bookmarksToRemove?.count ?? 0) 个书签？", isPresented: Binding(
+                get: { bookmarksToRemove != nil },
+                set: { if !$0 { bookmarksToRemove = nil } }
+            ), presenting: bookmarksToRemove) { bookmarks in
+                Button("移除这些书签", role: .destructive) { removeBookmarks(bookmarks) }
+                Button("取消", role: .cancel) {}
+            }
+            .alert("朗读失败", isPresented: Binding(
+                get: {
+                    speech.errorMessage != nil && activeSheet == nil && !showsTableOfContents &&
+                        chapterCommentsTarget == nil && illustrationChapter == nil && sourceSwitchBook == nil &&
+                        bookmarksToRemove == nil
+                },
+                set: { if !$0 { speech.clearError() } }
+            ), presenting: speech.errorMessage) { _ in
+                Button("好", role: .cancel) {}
+            } message: { error in
+                Text(error)
+            }
     }
 
     @ViewBuilder
@@ -371,7 +397,11 @@ struct ReaderView: View {
                 if library.contains(book) {
                     guard await library.commitSourceSwitch(oldBookURL: book.bookUrl, report: report) else { return false }
                 }
-                await activity.endReading(book)
+                if enableReadRecord {
+                    await activity.endReading(book)
+                } else {
+                    activity.cancelReading(book)
+                }
                 returnPoint = nil
                 checkedCloudBook = nil
                 cloud.reset()
@@ -380,7 +410,7 @@ struct ReaderView: View {
                 readerJumpPosition = nil
                 readerPageRanges = []
                 readerRenderRevision &+= 1
-                activity.beginReading(report.book)
+                if enableReadRecord { activity.beginReading(report.book) }
                 return true
             }
         }
@@ -398,13 +428,13 @@ struct ReaderView: View {
     private func beginReaderSessionIfNeeded() {
         guard !readerSessionActive else { return }
         readerSessionActive = true
-        activity.beginReading(book)
+        if enableReadRecord { activity.beginReading(book) }
         speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
         speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
         speech.onRemoteStop = stopSpeechIfNeeded
         UIDevice.current.isBatteryMonitoringEnabled = true
         brightnessBeforeReading = Double(UIScreen.main.brightness)
-        if storedReaderBrightness > 0.05 {
+        if storedReaderBrightness >= 0.05 {
             followsSystemBrightness = false
             readerBrightness = storedReaderBrightness
             UIScreen.main.brightness = CGFloat(storedReaderBrightness)
@@ -440,8 +470,15 @@ struct ReaderView: View {
         isAutoReading = false
         UIApplication.shared.isIdleTimerDisabled = false
         saveProgress(immediate: true)
+        if let onFinish {
+            let save = progressSaveTask
+            Task { [model] in
+                await save?.value
+                onFinish(model)
+            }
+        }
         ReaderScreenOrientation.restoreApplicationDefault()
-        if sessionEPUBMode != .original { activity.cancelReading(book) }
+        if sessionEPUBMode != .original { finishReadingActivity() }
         UIDevice.current.isBatteryMonitoringEnabled = false
         if !followsSystemBrightness {
             UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
@@ -449,6 +486,14 @@ struct ReaderView: View {
         speech.onNextChapter = nil
         speech.onPreviousChapter = nil
         speech.onRemoteStop = nil
+    }
+
+    private func finishReadingActivity() {
+        if enableReadRecord {
+            Task { [activity, book] in await activity.endReading(book) }
+        } else {
+            activity.cancelReading(book)
+        }
     }
 
     private var readerLoadingTasks: some View {
@@ -562,20 +607,22 @@ struct ReaderView: View {
                 }
             }
             .onChange(of: scenePhase) { phase in
+                if cloudLifecycle.shouldCheck(on: phase, hasConflict: cloud.conflict != nil, isBusy: cloud.busy),
+                   usesCloudProgress, let local = currentCloudPosition {
+                    cloud.check(local)
+                }
                 if phase == .active {
                     if !followsSystemBrightness {
                         UIScreen.main.brightness = CGFloat(readerBrightness)
                     }
-                    activity.beginReading(book)
-                    if usesCloudProgress, let local = currentCloudPosition { cloud.check(local) }
+                    if enableReadRecord { activity.beginReading(book) }
                 } else {
-                    checkCloudOnExit()
                     isAutoReading = false
                     if !followsSystemBrightness {
                         UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
                     }
                     saveProgress(immediate: true)
-                    activity.cancelReading(book)
+                    finishReadingActivity()
                 }
             }
             .onChange(of: screenOrientation) { value in
@@ -642,7 +689,7 @@ struct ReaderView: View {
     @ViewBuilder private var readerContent: some View {
         if pageAnimation != 3, model.content.isEmpty && model.hasLoadedCurrentChapter {
             VStack(spacing: 18) {
-                Image(systemName: "text.page.slash").font(.largeTitle)
+                Image(systemName: "doc.text").font(.largeTitle)
                 Text(model.currentChapterError == nil ? "正文为空" : "本章加载失败").font(.title3.weight(.semibold))
                 Text(model.currentChapterError ?? "本章暂无正文。")
                     .font(.subheadline).multilineTextAlignment(.center)
@@ -746,8 +793,11 @@ struct ReaderView: View {
         if pageAnimation != 3, model.commentsTarget(at: model.currentIndex) != nil {
             // A changing footer height would repaginate the text precisely when the last page appears.
             HStack(spacing: 0) {
-                if footerVisible { readerTipBar(isHeader: false) }
-                Spacer(minLength: 0)
+                if footerVisible {
+                    readerTipBar(isHeader: false)
+                } else {
+                    Spacer(minLength: 0)
+                }
                 if !readerPageRanges.isEmpty, currentPage == totalPages {
                     Button {
                         openChapterComments(at: model.currentIndex)
@@ -1036,32 +1086,39 @@ struct ReaderView: View {
             readerTipRow(
                 isHeader ? [tipHeaderLeft, tipHeaderMiddle, tipHeaderRight] : [tipFooterLeft, tipFooterMiddle, tipFooterRight],
                 date: context.date,
-                showDivider: isHeader ? showHeaderLine : showFooterLine,
                 isHeader: isHeader
             )
             .padding(.top, isHeader ? headerPaddingTop : footerPaddingTop)
             .padding(.bottom, isHeader ? headerPaddingBottom : footerPaddingBottom)
+            .overlay(alignment: isHeader ? .bottom : .top) {
+                if isHeader ? showHeaderLine : showFooterLine {
+                    Divider().overlay(foregroundColor.opacity(0.35))
+                }
+            }
         }
         .allowsHitTesting(false)
     }
 
-    private func readerTipRow(_ values: [Int], date: Date, showDivider: Bool, isHeader: Bool) -> some View {
-        HStack(spacing: 8) {
-            Text(readerTipText(values[0], date: date))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text(readerTipText(values[1], date: date))
-                .frame(maxWidth: .infinity, alignment: .center)
-            Text(readerTipText(values[2], date: date))
-                .frame(maxWidth: .infinity, alignment: .trailing)
+    private func readerTipRow(_ values: [Int], date: Date, isHeader: Bool) -> some View {
+        let left = Text(readerTipText(values[0], date: date))
+        let middle = readerTipText(values[1], date: date)
+        let right = Text(readerTipText(values[2], date: date))
+        return HStack(spacing: 8) {
+            if middle.isEmpty {
+                left
+                Spacer(minLength: 8)
+                right.layoutPriority(1)
+            } else {
+                left.frame(maxWidth: .infinity, alignment: .leading)
+                Text(middle).frame(maxWidth: .infinity, alignment: .center)
+                right.frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
         .font(.system(size: 12))
         .foregroundStyle(foregroundColor)
         .lineLimit(1)
         .padding(.leading, isHeader ? headerPaddingLeft : footerPaddingLeft)
         .padding(.trailing, isHeader ? headerPaddingRight : footerPaddingRight)
-        .overlay(alignment: .bottom) {
-            if showDivider { Divider().overlay(foregroundColor.opacity(0.35)) }
-        }
     }
 
     private func readerTipText(_ value: Int, date: Date) -> String {
@@ -1178,21 +1235,12 @@ struct ReaderView: View {
                     switch bookmarks.count {
                     case 0: addBookmark()
                     case 1: removeBookmarks(bookmarks)
-                    default: confirmsPageBookmarkRemoval = true
+                    default: bookmarksToRemove = bookmarks
                     }
                 }
                 .accessibilityValue(bookmarkSaved ? "已添加" : "添加当前位置")
                 .accessibilityHint(bookmarkSaved ? "移除当前位置的书签" : "保存当前位置")
                 .disabled(isSavingBookmark || !model.hasLoadedCurrentChapter)
-                .confirmationDialog(
-                    "移除本页的 \(bookmarks.count) 个书签？",
-                    isPresented: $confirmsPageBookmarkRemoval,
-                    titleVisibility: .visible,
-                    presenting: bookmarks
-                ) { matches in
-                    Button("移除这些书签", role: .destructive) { removeBookmarks(matches) }
-                    Button("取消", role: .cancel) {}
-                }
 
                 readerMoreMenu
             }
@@ -1258,7 +1306,7 @@ struct ReaderView: View {
                 activeSheet = .bookmarks
             }
             if isAutoReading {
-                Button("自动阅读调速", systemImage: "gauge.with.needle") {
+                Button("自动阅读调速", systemImage: "speedometer") {
                     showsReaderMenu = false
                     activeSheet = .autoRead
                 }
@@ -1325,12 +1373,16 @@ struct ReaderView: View {
                         .accessibilityIdentifier("reader.changeSource")
                         .accessibilityValue(book.originName)
                 }
+                if speech.isPaused {
+                    readerChromeAction("play.fill", "继续朗读", isActive: true, action: toggleSpeech)
+                }
                 readerChromeAction(
-                    speech.isSpeaking ? "stop.fill" : "headphones",
-                    speech.isSpeaking ? "停止" : "朗读",
-                    isActive: speech.isSpeaking
-                ) { toggleSpeech() }
-                    .disabled(model.hasImageContent)
+                    speech.hasActivePlayback ? "stop.fill" : "headphones",
+                    speech.hasActivePlayback ? "停止" : "朗读",
+                    isActive: speech.hasActivePlayback,
+                    action: speech.hasActivePlayback ? stopSpeechIfNeeded : toggleSpeech
+                )
+                .disabled(model.hasImageContent)
                 readerChromeAction("textformat.size", "外观") {
                     showsReaderMenu = false
                     activeSheet = .appearance
@@ -1360,7 +1412,8 @@ struct ReaderView: View {
     }
 
     private var readerToolbarColumns: [GridItem] {
-        let count = dynamicTypeSize.isAccessibilitySize ? (model.canEditContent ? 3 : 2) : (model.canEditContent ? 5 : 4)
+        let actions = (model.canEditContent ? 5 : 4) + (speech.isPaused ? 1 : 0)
+        let count = dynamicTypeSize.isAccessibilitySize ? (actions + 1) / 2 : actions
         return Array(repeating: GridItem(.flexible(), spacing: 0), count: count)
     }
 
@@ -1463,8 +1516,8 @@ struct ReaderView: View {
 
     private func pageDidChange() {
         saveProgress()
-        guard enableReadRecord else { return }
-        Task { await activity.checkpoint(book) }
+        guard enableReadRecord, readerSessionActive, scenePhase == .active else { return }
+        Task { [activity, book] in await activity.checkpoint(book) }
     }
 
 
@@ -2671,7 +2724,7 @@ struct ReaderView: View {
     private static let pageAnimationChoices: [(value: Int, title: String, icon: String)] = [
         (0, "覆盖", "rectangle.on.rectangle"),
         (1, "滑动", "rectangle.portrait.and.arrow.right"),
-        (2, "仿真", "book.pages"),
+        (2, "仿真", "book.closed"),
         (3, "滚动", "arrow.up.and.down"),
         (4, "无动画", "rectangle")
     ]
@@ -3113,6 +3166,7 @@ struct ReaderView: View {
     }
 
     private func changeBookRule(_ id: Int64, disabled: Bool) {
+        stopSpeechForContentChange()
         let updated = model.setRule(id, disabled: disabled, position: readerPosition)
         saveReaderSetting(updated) { config in
             var ids = config.disabledReplaceRuleIDs ?? []
@@ -3302,8 +3356,12 @@ struct ReaderView: View {
 
     private func toggleSpeech() {
         isAutoReading = false
+        if speech.isPaused {
+            speech.togglePlaybackPause()
+            return
+        }
         configureSpeech()
-        if speech.isSpeaking || speech.isPaused || pendingPageSpeechPosition != nil {
+        if speech.isSpeaking || pendingPageSpeechPosition != nil {
             stopSpeechIfNeeded()
             return
         }
@@ -3426,10 +3484,18 @@ struct ReaderView: View {
             return
         }
         speechPageIndex += 1
-        let nextPosition = speechPageRanges[speechPageIndex].location
+        let nextPage = speechPageIndex
+        let nextPosition = speechPageRanges[nextPage].location
+        let chapterGeneration = model.chapterLoadGeneration
+        let speechGeneration = speechStartGeneration
         readerPosition = nextPosition
-        readerJumpPosition = nextPosition
-        speakPage(at: speechPageIndex)
+        readerJumpPosition = nil
+        DispatchQueue.main.async {
+            guard chapterGeneration == model.chapterLoadGeneration, speechGeneration == speechStartGeneration,
+                  readAloudByPage, speech.hasActivePlayback, speechPageIndex == nextPage else { return }
+            readerJumpPosition = nextPosition
+        }
+        speakPage(at: nextPage)
     }
 
     private func prefetchNextChapterSpeech(engine: HttpTTS) {

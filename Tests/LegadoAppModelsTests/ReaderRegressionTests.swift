@@ -1,10 +1,33 @@
 import Foundation
+import SwiftUI
 import Testing
 import LegadoCore
 @testable import LegadoAppModels
 
 @MainActor
 struct ReaderRegressionTests {
+    @Test func cloudProgressChecksOnlyOnBackgroundAndReturnWithoutPendingWorkOrConflict() {
+        var lifecycle = ReaderProgressSyncLifecycle()
+        func check(_ phase: ScenePhase, conflict: Bool = false, busy: Bool = false) -> Bool {
+            lifecycle.shouldCheck(on: phase, hasConflict: conflict, isBusy: busy)
+        }
+        #expect(!check(.inactive))
+        #expect(!check(.active))
+        #expect(!check(.inactive, conflict: true))
+        #expect(!check(.active, conflict: true))
+
+        #expect(check(.background))
+        #expect(!check(.background, busy: true))
+        #expect(!check(.inactive, busy: true))
+        #expect(!check(.active, busy: true))
+        #expect(!check(.background, conflict: true))
+        #expect(!check(.active, conflict: true))
+
+        #expect(check(.background))
+        #expect(!check(.inactive))
+        #expect(check(.active))
+    }
+
     @Test func reopenedShelfBookReadsDirectoryAndVisitedChaptersWithNetworkOffline() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -661,6 +684,20 @@ struct ReaderRegressionTests {
         #expect(model.resolvedBook == imported.book)
         #expect(!model.isLoading)
         #expect(model.errorMessage == nil)
+    }
+
+    @Test func speechParagraphsSkipWhitespaceAndKeepSourceOffsets() {
+        let book = Book(bookUrl: "demo://book", name: "书")
+        let chapter = BookChapter(url: "demo://1", title: "第一章", bookUrl: book.bookUrl, index: 0)
+        let prefix = "　第一段🙂\r\n　　\n\t \n"
+        let model = ReaderViewModel(demoBook: book, chapters: [chapter], initialIndex: 0, content: prefix + "第二段")
+        #expect(model.paragraphs == [
+            ReaderParagraph(id: 0, text: "　第一段🙂"),
+            ReaderParagraph(id: prefix.utf16.count, text: "第二段")
+        ])
+
+        let blank = ReaderViewModel(demoBook: book, chapters: [chapter], initialIndex: 0, content: "\t\n　　")
+        #expect(blank.paragraphs.isEmpty)
     }
 
     @Test func selectingSameChapterRestartsLoadAtRequestedPosition() async {

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 #if SWIFT_PACKAGE
 import LegadoCore
@@ -33,6 +34,9 @@ final class BookDetailViewModel: ObservableObject {
     private var cacheTask: Task<Void, Never>?
     private var loadGeneration = 0
     private var restoredShelfBook = false
+    private weak var observedLibrary: BookLibraryModel?
+    private var shelfURLSubscription: AnyCancellable?
+    private var switchedShelfURL: String?
     private(set) var usedStoredDirectory = false
 
     init(
@@ -101,6 +105,69 @@ final class BookDetailViewModel: ObservableObject {
 
     private static func cleanIntro(_ intro: String?) -> String? {
         MetadataTextSanitizer().clean(intro)
+    }
+
+    func load(in library: BookLibraryModel, sources: [BookSource], forceRefresh: Bool = false) async {
+        observeShelf(library)
+        if !forceRefresh { restoreSourceAfterReading(from: library.books, sources: sources) }
+        if state == .idle, let stored = library.books.first(where: { $0.bookUrl == book.bookUrl }) {
+            restoreLibraryBook(from: stored, sources: sources)
+        }
+
+        let requestedBook = book
+        let loadsDirectory = forceRefresh || state == .idle
+        if loadsDirectory {
+            let commit: PreparedUpdateCommit = { report in
+                guard library.contains(requestedBook) else { return true }
+                return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
+            }
+            if forceRefresh {
+                await refresh(sources: sources, persistDirectory: false, commitPreparedUpdate: commit)
+            } else {
+                await load(sources: sources, persistDirectory: false, runPreUpdateScript: library.contains(requestedBook),
+                           commitPreparedUpdate: commit)
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+        guard let stored = library.books.first(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else {
+            restoreReadingProgress(library.pendingReadingProgress(for: book))
+            return
+        }
+        restoreUserSettings(from: stored)
+        restoreReadingProgress(from: stored)
+        if loadsDirectory, state == .ready, !usedStoredDirectory,
+           requestedBook.bookUrl == book.bookUrl, requestedBook.origin == book.origin {
+            let report = BookSourceSwitchReport(book: book, chapters: chapters, exactChapterMatch: true)
+            if !(await library.commitSourceSwitch(oldBookURL: book.bookUrl, report: report)) {
+                reportDirectorySaveFailure(library.errorMessage)
+            }
+        }
+    }
+
+    private func observeShelf(_ library: BookLibraryModel) {
+        guard observedLibrary !== library else { return }
+        observedLibrary = library
+        switchedShelfURL = nil
+        shelfURLSubscription = library.bookURLChanges.sink { [weak self] change in
+            guard let self, (switchedShelfURL ?? book.bookUrl) == change.from else { return }
+            switchedShelfURL = change.to == book.bookUrl ? nil : change.to
+        }
+    }
+
+    func readerDidFinish(_ reader: ReaderViewModel, openedFrom original: Book, in library: BookLibraryModel) {
+        let sameEdition = reader.book.bookUrl == book.bookUrl && reader.book.origin == book.origin
+        guard sameEdition || (original.bookUrl == book.bookUrl && original.origin == book.origin) else { return }
+        if !sameEdition {
+            applySourceSwitch(.init(book: reader.book, chapters: reader.chapters, exactChapterMatch: true),
+                              source: reader.imageSource)
+        }
+        if let stored = library.books.first(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) {
+            restoreUserSettings(from: stored)
+            restoreReadingProgress(from: stored)
+        } else {
+            restoreReadingProgress(library.pendingReadingProgress(for: book))
+        }
     }
 
     func load(sources: [BookSource] = [], persistDirectory: Bool = true, runPreUpdateScript: Bool? = nil, forceRefresh: Bool = false,
@@ -189,6 +256,7 @@ final class BookDetailViewModel: ObservableObject {
 
     func applySourceSwitch(_ report: BookSourceSwitchReport, source: BookSource) {
         loadGeneration &+= 1
+        switchedShelfURL = nil
         suggestedSource = nil
         cancelCaching()
         searchBook = nil
@@ -198,8 +266,6 @@ final class BookDetailViewModel: ObservableObject {
         self.source = source
         state = .ready
     }
-
-    func toggleCanUpdate() { book.canUpdate.toggle() }
 
     func reportDirectorySaveFailure(_ message: String?) {
         diagnostics.append(.init(severity: .error, code: "toc.persistence",
@@ -221,10 +287,10 @@ final class BookDetailViewModel: ObservableObject {
 
     func restoreSourceAfterReading(from books: [Book], sources: [BookSource]) {
         guard state == .ready,
-              let stored = books.first(where: { $0.bookUrl == book.bookUrl })
-                ?? books.first(where: { $0.name == book.name && $0.author == book.author }),
+              let stored = books.first(where: { $0.bookUrl == (switchedShelfURL ?? book.bookUrl) }),
               stored.bookUrl != book.bookUrl || stored.origin != book.origin,
               let source = sources.first(where: { $0.id == stored.origin }) else { return }
+        switchedShelfURL = nil
         book = stored
         self.source = source
         searchBook = nil
@@ -246,7 +312,12 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     func restoreReadingProgress(from stored: Book) {
-        guard stored.bookUrl == book.bookUrl, stored.durChapterTime > book.durChapterTime else { return }
+        guard stored.bookUrl == book.bookUrl else { return }
+        restoreReadingProgress(BookProgress(book: stored))
+    }
+
+    private func restoreReadingProgress(_ progress: BookProgress?) {
+        guard let stored = progress, stored.durChapterTime > book.durChapterTime else { return }
         let chapterIndex = stored.durChapterTitle.flatMap { title in
             let position = min(max(stored.durChapterIndex, 0), max(chapters.count - 1, 0))
             return chapters.indices.filter { !chapters[$0].isVolume && chapters[$0].title == title }

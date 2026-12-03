@@ -105,8 +105,8 @@ struct HttpTTSManagementView: View {
         List {
             Section {
                 EdgeSpeechVoicePicker(selection: $edgeSpeechVoice)
-                Button(edgePreview.isSpeaking ? "停止 Edge 试听" : "试听 Edge 语音",
-                       systemImage: edgePreview.isSpeaking ? "stop.fill" : "play.fill") {
+                Button(edgePreview.hasActivePlayback ? "停止 Edge 试听" : "试听 Edge 语音",
+                       systemImage: edgePreview.hasActivePlayback ? "stop.fill" : "play.fill") {
                     edgePreview.toggleSynthesized(.edge(edgeSpeechVoice), text: "你好，你正在试听微软 Edge 的中文朗读语音。")
                 }
                 if appTTSEngine == EdgeSpeechSynthesizer.engineTag {
@@ -236,7 +236,7 @@ struct OfflineSpeechModelControls: View {
                 ProgressView("正在检查离线语音…")
             case .installed:
                 if includesPreview {
-                    Button(preview.isSpeaking ? "停止试听" : "试听离线中文语音", systemImage: preview.isSpeaking ? "stop.fill" : "play.fill") {
+                    Button(preview.hasActivePlayback ? "停止试听" : "试听离线中文语音", systemImage: preview.hasActivePlayback ? "stop.fill" : "play.fill") {
                         preview.toggleSynthesized(.offline, text: "你好，语音已经下载完成。现在可以离线朗读这本书。")
                     }
                     if appTTSEngine == OfflineSpeechSynthesizer.engineTag {
@@ -310,14 +310,14 @@ private struct HttpTTSEditorView: View {
                 fieldLabel("登录信息 JSON")
                 TextEditor(text: $loginInfo).frame(minHeight: 80)
                 if engine.loginUi?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-                    Button("打开登录表单", systemImage: "person.badge.key") { showsLoginForm = true }
+                    Button("打开登录表单", systemImage: "key.fill") { showsLoginForm = true }
                 }
                 fieldLabel("登录检查 JS")
                 TextEditor(text: optional(\.loginCheckJs)).frame(minHeight: 100)
             }
             Section("测试") {
                 TextField("测试文本", text: $testText)
-                Button(speech.isSpeaking ? "停止测试" : "播放测试", systemImage: speech.isSpeaking ? "stop.fill" : "play.fill") {
+                Button(speech.hasActivePlayback ? "停止测试" : "播放测试", systemImage: speech.hasActivePlayback ? "stop.fill" : "play.fill") {
                     speech.configure(followsSystemRate: false, speechRate: 5, readByPage: true, streamsHTTPAudio: true)
                     speech.toggleHTTP(engine: engine, text: testText)
                 }

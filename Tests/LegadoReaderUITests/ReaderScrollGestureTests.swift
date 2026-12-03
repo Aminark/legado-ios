@@ -8,6 +8,38 @@ final class ReaderScrollGestureTests: XCTestCase {
         try await exerciseBackgroundSpeech(engine: "", byPage: false)
     }
 
+    func testPausedSpeechCanResumeAndStopFromReaderToolbar() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-uiDemo", "-uiDemoReader", "-uiDemoReaderMenu", "-uiScrollRegression",
+            "-pageAnim", "0", "-clickActionMiddleRight", "13", "-readAloudByPage", "NO",
+            "-ttsFollowSys", "NO", "-ttsSpeechRate", "3", "-ttsTimer", "0", "-appTtsEngine", ""
+        ]
+        app.launch()
+        let reader = app.textViews["reader.text"]
+        let start = app.buttons["朗读"]
+        let stop = app.buttons["停止"]
+        let resume = app.buttons["继续朗读"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 15))
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        start.tap()
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+
+        let center = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.tap()
+        reader.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5)).tap()
+        center.tap()
+        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        XCTAssertTrue(stop.isHittable)
+        resume.tap()
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: resume)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(stop.isHittable)
+        stop.tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+    }
+
     func testOfflineSpeechContinuesAcrossChaptersWhileReaderIsInBackground() async throws {
         guard ProcessInfo.processInfo.environment["LEGADO_TEST_MELO_TTS"] == "1" else {
             throw XCTSkip("Install the MeloTTS model in the test app and set LEGADO_TEST_MELO_TTS=1")

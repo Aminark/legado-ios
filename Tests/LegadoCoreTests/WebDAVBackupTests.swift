@@ -112,6 +112,13 @@ private actor MockWebDAVServer: HTTPTransport {
 }
 
 struct WebDAVBackupTests {
+    @Test func progressDirectoryFallsBackWhenTheSavedReadingDirectoryIsEmpty() {
+        for directory in [nil, "", " \n\t"] as [String?] {
+            #expect(WebDAVClient.progressDirectory(readingDirectory: directory) == "legado/bookProgress")
+        }
+        #expect(WebDAVClient.progressDirectory(readingDirectory: "  books/android\n") == "books/android/bookProgress")
+    }
+
     @Test func androidProgressRoundTripsWithoutOverwritingAnotherDevice() async throws {
         let server = MockWebDAVServer(username: "u", password: "p")
         let client = WebDAVClient(transport: server)

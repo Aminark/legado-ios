@@ -124,13 +124,14 @@ struct ReaderScrollView: UIViewRepresentable {
             let anchor = reset ? nil : captureAnchor()
             let newStyleKey = config.scrollTypographyKey + "|\(config.media.revision)|\(view.bounds.width)"
             let styleChanged = styleKey != newStyleKey
+            let changedChapters = Set(parent.chapters.filter { chapterLayouts[$0.id]?.chapter != $0 }.map(\.id))
             let contentChanged = styleChanged || viewportHeight != view.bounds.height || parent.chapters.count != chapterLayouts.count
-                || parent.chapters.contains { chapterLayouts[$0.id]?.chapter != $0 }
+                || !changedChapters.isEmpty
             if contentChanged {
                 let oldIDs = blocks.map(\.id)
                 var layouts: [Int: ReaderScrollChapterLayout] = [:]
                 for chapter in parent.chapters {
-                    if !styleChanged, let cached = chapterLayouts[chapter.id], cached.chapter == chapter {
+                    if !styleChanged, !changedChapters.contains(chapter.id), let cached = chapterLayouts[chapter.id] {
                         layouts[chapter.id] = cached
                     } else {
                         layouts[chapter.id] = ReaderScrollChapterLayout(
@@ -180,19 +181,16 @@ struct ReaderScrollView: UIViewRepresentable {
                     else { interruptedDecelerations += 1 }
                 }
                 #endif
-                if styleChanged || backgroundChanged {
-                    for cell in view.visibleCells {
-                        guard let cell = cell as? ReaderScrollCell,
-                              let index = view.indexPath(for: cell)?.item, blocks.indices.contains(index) else { continue }
-                        configure(cell, with: blocks[index])
-                    }
-                }
                 reachedEnd = false
-            } else if backgroundChanged {
+            }
+            if styleChanged || backgroundChanged || !changedChapters.isEmpty {
                 for cell in view.visibleCells {
                     guard let cell = cell as? ReaderScrollCell,
                           let index = view.indexPath(for: cell)?.item, blocks.indices.contains(index) else { continue }
-                    configure(cell, with: blocks[index])
+                    let block = blocks[index]
+                    if styleChanged || backgroundChanged || changedChapters.contains(block.id.chapter) {
+                        configure(cell, with: block)
+                    }
                 }
             }
             if !restored, let chapter = chapterLayouts[parent.activeIndex] {

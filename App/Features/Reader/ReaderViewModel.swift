@@ -219,6 +219,24 @@ enum ReaderPositionResolver {
     }
 }
 
+struct ReaderProgressSyncLifecycle {
+    private var wasBackgrounded = false
+
+    mutating func shouldCheck(on phase: ScenePhase, hasConflict: Bool, isBusy: Bool) -> Bool {
+        switch phase {
+        case .background:
+            guard !wasBackgrounded else { return false }
+            wasBackgrounded = true
+            return !hasConflict
+        case .active:
+            defer { wasBackgrounded = false }
+            return wasBackgrounded && !hasConflict && !isBusy
+        default:
+            return false
+        }
+    }
+}
+
 @MainActor
 final class ReaderViewModel: ObservableObject {
     @Published private(set) var isLoading = false
@@ -1220,10 +1238,11 @@ final class ReaderViewModel: ObservableObject {
         var output: [ReaderParagraph] = []
         for line in content.components(separatedBy: .newlines) {
             let text = media.items.isEmpty ? line : media.textForReading(body, range: NSRange(location: position, length: line.utf16.count))
-            if !text.isEmpty { output.append(.init(id: position, text: text)) }
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                output.append(.init(id: position, text: text))
+            }
             position += line.utf16.count + 1
         }
-        if output.isEmpty, media.items.isEmpty, !content.isEmpty { output.append(.init(id: 0, text: content)) }
         return output
     }
 

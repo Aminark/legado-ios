@@ -132,13 +132,15 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     @Published private(set) var isPaused = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var currentSegmentIndex = 0
+    var hasActivePlayback: Bool { isSpeaking || isPaused }
     private var synthesizer: AVSpeechSynthesizer?
     private var audioSessionActive = false
-    private let httpService = HttpTTSService()
+    private let httpService: HttpTTSService
     private var audioPlayer: AVAudioPlayer?
     private var streamPlayer: AVPlayer?
     private var streamLoader: IncrementalAudioResourceLoader?
-    private var streamCompletionToken: NSObjectProtocol?
+    private var streamNotificationTokens: [NSObjectProtocol] = []
+    private var streamStatusObservation: NSKeyValueObservation?
     private var httpTask: Task<Void, Never>?
     private var httpPrefetchTasks: [Task<Void, Never>] = []
     private var httpSegments: [String] = []
@@ -177,15 +179,21 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     var onPreviousChapter: (() -> Void)?
     var onRemoteStop: (() -> Void)?
 
+    init(httpService: HttpTTSService = .init()) {
+        self.httpService = httpService
+        super.init()
+    }
+
     deinit {
         notificationTokens.forEach(NotificationCenter.default.removeObserver)
+        streamNotificationTokens.forEach(NotificationCenter.default.removeObserver)
         remoteCommandTargets.forEach { command, target in command.removeTarget(target) }
         let task = continuationBackgroundTask
         if task != .invalid { Task { @MainActor in UIApplication.shared.endBackgroundTask(task) } }
     }
 
     func toggle(text: String, continuesAcrossChapters: Bool = false) {
-        if isSpeaking || isPaused {
+        if hasActivePlayback {
             stop()
             return
         }
@@ -193,7 +201,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     func toggleHTTP(engine: HttpTTS, text: String, continuesAcrossChapters: Bool = false) {
-        if isSpeaking || isPaused {
+        if hasActivePlayback {
             stop()
             return
         }
@@ -201,11 +209,15 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     func toggleSynthesized(_ engine: SynthesisEngine, text: String) {
-        if isSpeaking || isPaused {
+        if hasActivePlayback {
             stop()
             return
         }
         speakSynthesized(engine, text: text)
+    }
+
+    func clearError() {
+        errorMessage = nil
     }
 
     func stop() {
@@ -261,18 +273,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             currentUtterance = nil
             synthesizer?.stopSpeaking(at: .immediate)
         }
-        audioPlayer?.stop()
-        audioPlayer = nil
-        streamPlayer?.pause()
-        streamLoader?.cancel()
-        streamPlayer = nil
-        streamLoader = nil
-        if let streamCompletionToken {
-            NotificationCenter.default.removeObserver(streamCompletionToken)
-            self.streamCompletionToken = nil
-        }
-        httpTask?.cancel()
-        httpTask = nil
+        stopCurrentHTTPPlayback()
         httpPrefetchTasks.forEach { $0.cancel() }
         httpPrefetchTasks.removeAll()
         httpSegments = []
@@ -426,7 +427,12 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             start?()
             return
         } else if let audioPlayer {
-            isSpeaking = audioPlayer.play()
+            guard audioPlayer.play() else {
+                errorMessage = "无法恢复朗读播放"
+                stop()
+                return
+            }
+            isSpeaking = true
         } else if let streamPlayer {
             streamPlayer.play()
             isSpeaking = true
@@ -624,14 +630,14 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private func stopCurrentHTTPPlayback() {
         audioPlayer?.stop()
         audioPlayer = nil
+        streamNotificationTokens.forEach(NotificationCenter.default.removeObserver)
+        streamNotificationTokens.removeAll()
+        streamStatusObservation?.invalidate()
+        streamStatusObservation = nil
         streamPlayer?.pause()
         streamLoader?.cancel()
         streamPlayer = nil
         streamLoader = nil
-        if let streamCompletionToken {
-            NotificationCenter.default.removeObserver(streamCompletionToken)
-            self.streamCompletionToken = nil
-        }
         httpTask?.cancel()
         httpTask = nil
     }
@@ -784,7 +790,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         let player = AVPlayer(playerItem: item)
         streamLoader = loader
         streamPlayer = player
-        streamCompletionToken = NotificationCenter.default.addObserver(
+        let center = NotificationCenter.default
+        streamNotificationTokens.append(center.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
@@ -793,10 +800,27 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 guard let self, let player, self.streamPlayer === player else { return }
                 self.incrementalPlayerDidFinish()
             }
+        })
+        streamNotificationTokens.append(center.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self, weak item] _ in
+            Task { @MainActor in self?.incrementalPlayerDidFail(item) }
+        })
+        streamStatusObservation = item.observe(\.status, options: [.initial, .new]) { @Sendable [weak self] item, _ in
+            guard item.status == .failed else { return }
+            Task { @MainActor in self?.incrementalPlayerDidFail(item) }
         }
         player.play()
         isSpeaking = true
         endContinuationBackgroundTask()
+    }
+
+    private func incrementalPlayerDidFail(_ item: AVPlayerItem?) {
+        guard let item, streamPlayer?.currentItem === item else { return }
+        errorMessage = item.error?.localizedDescription ?? "HTTP TTS 音频播放失败"
+        stop()
     }
 
     private func incrementalPlayerDidFinish() {

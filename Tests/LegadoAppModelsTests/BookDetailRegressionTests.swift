@@ -61,6 +61,35 @@ struct BookDetailRegressionTests {
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func addingPreviewDuringRefreshCommitsPreparedAddressToShelf() async {
+        var source = BookSource(bookSourceUrl: "https://detail-added.test", bookSourceName: "源")
+        var info = BookInfoRule()
+        info.tocUrl = "@CSS:a.toc@href"
+        source.ruleBookInfo = info
+        var toc = TocRule()
+        toc.chapterList = "@CSS:li"
+        toc.chapterName = "@CSS:a@text"
+        toc.chapterUrl = "@CSS:a@href"
+        toc.preUpdateJs = "book.bookUrl = source.bookSourceUrl + '/rotated'"
+        source.ruleToc = toc
+        let search = SearchBook(bookURL: source.id + "/book", origin: source.id, originName: "源", type: 0, name: "书")
+        let transport = SuspendedDetailTransport()
+        let directory = InMemoryBookChapterRepository()
+        let model = BookDetailViewModel(searchBook: search, source: source, service: .init(transport: transport),
+                                        chapterRepository: directory)
+        let library = BookLibraryModel(repository: InMemoryBookRepository(), chapterRepository: directory)
+        await library.load()
+        let refresh = Task { await model.load(in: library, sources: [source], forceRefresh: true) }
+        await transport.waitUntilRequested()
+        await library.addOrUpdate(model.book)
+        await transport.finish()
+        await refresh.value
+        #expect(model.state == .ready)
+        #expect(model.book.bookUrl == source.id + "/rotated")
+        #expect(library.books.map(\.bookUrl) == [model.book.bookUrl])
+        #expect(await directory.load(bookURL: model.book.bookUrl) == model.chapters)
+    }
+
     @Test(.timeLimit(.minutes(1))) func lateOldDetailCannotOverwriteManualSourceSwitch() async throws {
         var source = BookSource(bookSourceUrl: "https://old-detail.test", bookSourceName: "旧源")
         var info = BookInfoRule()
@@ -199,21 +228,82 @@ struct BookDetailRegressionTests {
         #expect(model.chapters.allSatisfy { $0.bookUrl == replacement.bookUrl })
     }
 
-    @Test func returningFromReaderAdoptsSwitchedShelfSourceBeforeSavingDetail() {
+    @Test(arguments: [true, false])
+    func returningFromReaderRefreshesProgressSettingsAndSwitchedDirectory(initiallyShelved: Bool) async {
         let old = Book(bookUrl: "old-book", name: "书", author: "作者", origin: "old-source")
-        let oldSource = BookSource(bookSourceUrl: "old-source", bookSourceName: "旧源")
+        let oldSource = BookSource(bookSourceUrl: old.origin, bookSourceName: "旧源")
         let newSource = BookSource(bookSourceUrl: "new-source", bookSourceName: "新源")
         let chapters = [BookChapter(url: "old-chapter", title: "旧章节", bookUrl: old.bookUrl, index: 0)]
-        let model = BookDetailViewModel(demoBook: old, source: oldSource, chapters: chapters)
-        var replacement = old
+        let directory = InMemoryBookChapterRepository(values: [old.bookUrl: chapters])
+        var otherEdition = old
+        otherEdition.bookUrl = "different-edition"
+        let shelf = initiallyShelved ? [otherEdition, old] : [otherEdition]
+        let library = BookLibraryModel(repository: InMemoryBookRepository(books: shelf), chapterRepository: directory)
+        let search = SearchBook(bookURL: old.bookUrl, origin: old.origin, originName: "旧源", type: 0, name: old.name)
+        let model = BookDetailViewModel(searchBook: search, source: oldSource, chapterRepository: directory)
+        let sources = [oldSource, newSource]
+        await library.load()
+        if !initiallyShelved {
+            model.applySourceSwitch(.init(book: old, chapters: chapters, exactChapterMatch: true), source: oldSource)
+        }
+        await model.load(in: library, sources: sources)
+        #expect(model.book.bookUrl == old.bookUrl)
+        if !initiallyShelved {
+            #expect(!library.contains(model.book))
+            #expect(await library.addOrUpdate(model.book, chapters: chapters))
+        }
+        await library.updateProgress(for: old, chapter: chapters[0], position: 42)
+        let reader = ReaderViewModel(book: old, chapters: chapters, initialIndex: 0, source: oldSource)
+        model.readerDidFinish(reader, openedFrom: old, in: library)
+        #expect(model.book.durChapterPos == 42)
+        await library.toggleCanUpdate(for: old)
+        await model.load(in: library, sources: sources)
+        #expect(model.book.durChapterPos == 42)
+        #expect(model.book.canUpdate == false)
+
+        var replacement = model.book
         replacement.bookUrl = "new-book"
+        replacement.name = "新源书名"
         replacement.origin = newSource.id
-        replacement.durChapterPos = 42
-        model.restoreSourceAfterReading(from: [replacement], sources: [oldSource, newSource])
+        replacement.originName = newSource.bookSourceName
+        replacement.durChapterTitle = "新章节"
+        let newChapters = [BookChapter(url: "new-chapter", title: "新章节", bookUrl: replacement.bookUrl, index: 0)]
+        #expect(await library.commitSourceSwitch(oldBookURL: old.bookUrl,
+            report: .init(book: replacement, chapters: newChapters, exactChapterMatch: true)))
+        await model.load(in: library, sources: sources)
         #expect(model.book == replacement)
+        #expect(library.contains(model.book))
         #expect(model.source == newSource)
-        #expect(model.state == .idle)
-        #expect(model.chapters.isEmpty)
+        #expect(model.state == .ready)
+        #expect(model.chapters == newChapters)
+    }
+
+    @Test func unshelvedPreviewReturnsToItsFinalReaderSourceAndPosition() async throws {
+        let defaultsName = "PreviewReading.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let shelf = InMemoryBookRepository()
+        let library = BookLibraryModel(repository: shelf, progressDefaults: defaults)
+        let old = Book(bookUrl: "preview", name: "书", origin: "preview-source")
+        let source = BookSource(bookSourceUrl: old.origin, bookSourceName: "源")
+        let oldChapters = [BookChapter(url: "old", title: "原章节", bookUrl: old.bookUrl, index: 0)]
+        let detail = BookDetailViewModel(demoBook: old, source: source, chapters: oldChapters)
+        let reader = ReaderViewModel(book: old, chapters: oldChapters, initialIndex: 0, source: source)
+        await library.updateProgress(for: old, chapter: oldChapters[0], position: 12)
+        detail.readerDidFinish(reader, openedFrom: old, in: library)
+        #expect(detail.book.durChapterPos == 12)
+
+        let replacement = Book(bookUrl: "other-preview", name: "新书名", origin: "new-source")
+        let newSource = BookSource(bookSourceUrl: replacement.origin, bookSourceName: "新源")
+        let chapters = (0..<2).map { BookChapter(url: "new\($0)", title: "章节\($0)", bookUrl: replacement.bookUrl, index: $0) }
+        reader.applySourceSwitch(.init(book: replacement, chapters: chapters, exactChapterMatch: true), source: newSource)
+        await detail.load(in: library, sources: [source, newSource])
+        await library.updateProgress(for: replacement, chapter: chapters[1], position: 28)
+        detail.readerDidFinish(reader, openedFrom: old, in: library)
+        #expect(detail.book.bookUrl == replacement.bookUrl && detail.source == newSource)
+        #expect(detail.chapters == chapters && detail.book.durChapterIndex == 1 && detail.book.durChapterPos == 28)
+        #expect(library.books.isEmpty)
+        #expect(await shelf.load().isEmpty)
     }
 
     @Test func refreshingSearchDetailPreservesShelfSettingsAndProgress() async {
@@ -301,23 +391,28 @@ private struct DetailTransport: HTTPTransport {
 }
 
 private actor SuspendedDetailTransport: HTTPTransport {
-    private var response: CheckedContinuation<HTTPResponse, Never>?
+    private var suspended: CheckedContinuation<Void, Never>?
     private var requestWaiter: CheckedContinuation<Void, Never>?
+    private var released = false
+
     func data(for request: URLRequest) async throws -> HTTPResponse {
-        await withCheckedContinuation { continuation in
-            response = continuation
-            requestWaiter?.resume()
-            requestWaiter = nil
+        if !released {
+            await withCheckedContinuation { continuation in
+                suspended = continuation
+                requestWaiter?.resume()
+                requestWaiter = nil
+            }
         }
+        return try await DetailTransport().data(for: request)
     }
     func waitUntilRequested() async {
-        if response != nil { return }
+        if suspended != nil { return }
         await withCheckedContinuation { requestWaiter = $0 }
     }
     func finish() {
-        response?.resume(returning: .init(data: Data("<h1>过期详情</h1>".utf8), statusCode: 200,
-            headers: [:], finalURL: URL(string: "https://old-detail.test/book")!))
-        response = nil
+        released = true
+        suspended?.resume()
+        suspended = nil
     }
 }
 
