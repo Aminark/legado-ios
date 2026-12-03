@@ -199,6 +199,34 @@ struct ChapterContentCacheTests {
         #expect(!refreshed.loadedFromCache)
     }
 
+    @Test func changedWebLoginCookiesInvalidateDownloadedChaptersAfterReopening() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = try #require(URL(string: "https://\(UUID().uuidString.lowercased()).test"))
+        let source = BookSource(bookSourceUrl: url.absoluteString, bookSourceName: "登录源")
+        defer { PersistentRuntimeCache.shared.remove("webLoginGeneration_\(source.id)") }
+        let book = Book(bookUrl: "book", name: "书", origin: source.id)
+        let chapter = BookChapter(url: "c", title: "章", bookUrl: book.bookUrl, index: 0)
+        let loader = StubChapterLoader(content: "正文")
+        let coordinator = ChapterContentCoordinator(loader: loader, cache: .init(directory: directory))
+        _ = await coordinator.load(book: book, chapter: chapter, source: source)
+        let signature = source.chapterConfiguration
+        let policy = SourceNetworkPolicy()
+
+        await policy.setCookieHeader("session=signed-in", sourceID: source.id, url: url)
+        let authenticatedSignature = source.chapterConfiguration
+        #expect(authenticatedSignature != signature)
+        let generation = try #require(BookSourceRuntimeStore.shared.webLoginGeneration(for: source.id))
+        #expect(BookSourceRuntimeStore().webLoginGeneration(for: source.id) == generation)
+        let reopened = ChapterContentCoordinator(loader: loader, cache: .init(directory: directory))
+        #expect(await reopened.cachedContent(book: book, chapter: chapter, source: source) == nil)
+        #expect(!(await reopened.load(book: book, chapter: chapter, source: source)).loadedFromCache)
+        await policy.setCookieHeader("session=signed-in", sourceID: source.id, url: url)
+        #expect(source.chapterConfiguration == authenticatedSignature)
+        #expect(await reopened.load(book: book, chapter: chapter, source: source).loadedFromCache)
+        #expect(await loader.calls() == 2)
+    }
+
     @Test func coordinatorUsesDiskCacheBeforeNetwork() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }

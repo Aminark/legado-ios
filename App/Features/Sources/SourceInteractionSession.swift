@@ -5,18 +5,6 @@ extension Notification.Name {
     static let sourceLoginUpdated = Notification.Name("Legado.sourceLoginUpdated")
 }
 
-enum SourceBrowserCookies {
-    static func store(_ cookies: [HTTPCookie], for origin: URL) {
-        guard let host = origin.host?.lowercased() else { return }
-        for cookie in cookies {
-            let domain = cookie.domain.lowercased()
-            let matches = domain == host || (domain.hasPrefix(".") &&
-                (String(domain.dropFirst()) == host || host.hasSuffix(domain)))
-            if matches { HTTPCookieStorage.shared.setCookie(cookie) }
-        }
-    }
-}
-
 /// A synchronous script can wait on its own worker. The view completes this
 /// ticket on dismissal, including cancellation when its owning reader closes.
 private final class BrowserTicket: @unchecked Sendable {
@@ -158,6 +146,7 @@ private struct ScriptBrowser: UIViewControllerRepresentable {
         private let close: ([String: String]) -> Void
         private let browser: WKWebView
         private var response: HTTPURLResponse?
+        private var installedCookies: [HTTPCookie] = []
 
         init(page: SourceInteractionSession.Page, close: @escaping ([String: String]) -> Void) {
             self.page = page
@@ -182,7 +171,8 @@ private struct ScriptBrowser: UIViewControllerRepresentable {
             browser.uiDelegate = self
             Task {
                 if page.source.enabledCookieJar != false {
-                    for cookie in HTTPCookieStorage.shared.cookies(for: page.url) ?? [] {
+                    installedCookies = HTTPCookieStorage.shared.cookies(for: page.url) ?? []
+                    for cookie in installedCookies {
                         await browser.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
                     }
                 }
@@ -212,15 +202,14 @@ private struct ScriptBrowser: UIViewControllerRepresentable {
             navigationItem.rightBarButtonItem?.isEnabled = false
             Task {
                 let body = (try? await browser.evaluateJavaScript("document.documentElement.outerHTML")) as? String
-                if page.source.enabledCookieJar != false, let origin = URL(string: page.source.bookSourceUrl) {
+                if page.source.enabledCookieJar != false {
                     let jar = browser.configuration.websiteDataStore.httpCookieStore
                     let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
                         jar.getAllCookies { continuation.resume(returning: $0) }
                     }
-                    SourceBrowserCookies.store(cookies, for: origin)
-                    let scoped = HTTPCookieStorage.shared.cookies(for: origin) ?? []
-                    await SourceNetworkPolicy.shared.setCookieHeader(HTTPCookie.requestHeaderFields(with: scoped)["Cookie"] ?? "",
-                                                                     sourceID: page.source.id, url: origin)
+                    let urls = [URL(string: page.source.bookSourceUrl), browser.url].compactMap { $0 }
+                    let snapshot = SourceBrowserCookies(cookies, for: urls, replacing: installedCookies)
+                    await SourceNetworkPolicy.shared.syncWebLoginCookies(snapshot, sourceID: page.source.id)
                 }
                 let headers = response?.allHeaderFields as? [String: String] ?? [:]
                 let encoded = (try? JSONEncoder().encode(headers)) ?? Data()

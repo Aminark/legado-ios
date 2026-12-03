@@ -48,6 +48,7 @@ public struct URLTemplateContext: Sendable {
 public struct PreparedRequest: Sendable {
     var redirectOrigin: URL?
     var maximumResponseBytes: Int?
+    var webViewCookies: [HTTPCookie] = []
     public var suppressesUserAgent: Bool
     public var ruleURL: String
     /// Expanded URL rule including options, for replaying a detail page that
@@ -178,6 +179,16 @@ public struct LegadoURLBuilder: Sendable {
         let address = String(value[..<range.lowerBound])
         let options = String(value[range.lowerBound...])
         return (URL(string: address, relativeTo: baseURL)?.absoluteURL.absoluteString ?? address) + options
+    }
+
+    func loginRequest(for source: BookSource) async throws -> URLRequest? {
+        guard let loginURL = source.loginUrl else { return nil }
+        return try await RuleExecutionWorker.run {
+            let headers = (try? BookSourceHeaderResolver().resolve(source))
+                ?? BookSourceRuntimeStore.shared.loginHeaders(sourceID: source.id)
+            let prepared = try prepare(loginURL, baseURL: URL(string: source.bookSourceUrl), defaultHeaders: headers)
+            return prepared.urlRequest(handleCookies: source.enabledCookieJar ?? true)
+        }
     }
 
     /// Cover addresses can carry per-image headers. Source credentials belong

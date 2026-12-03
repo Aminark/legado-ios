@@ -3,6 +3,11 @@ import Testing
 @testable import LegadoCore
 
 struct SourceNetworkPolicyTests {
+    @Test func boundedDelegateImplementsTaskAuthenticationSelector() {
+        let delegate = BoundedDataTaskDelegate(maxBytes: 1_024, settingsStore: .shared, interceptHostsRedirects: true)
+        #expect(delegate.responds(to: #selector(URLSessionTaskDelegate.urlSession(_:task:didReceive:completionHandler:))))
+    }
+
     @Test func persistentCookieDomainGroupsSubdomains() {
         #expect(LegadoCookieStore.persistenceDomain(for: "www.example.com") == "example.com")
         #expect(LegadoCookieStore.persistenceDomain(for: "www.content.example.com") == "example.com")
@@ -146,6 +151,59 @@ struct SourceNetworkPolicyTests {
 
         #expect(await policy.cookieHeader(sourceID: source.id, url: url).contains("session=renewed"))
         #expect(await transport.requests().count == 2)
+        #expect(await transport.requests().last?.value(forHTTPHeaderField: "Cookie") == "session=renewed")
+    }
+
+    @Test func capturesRedirectCookieBeforeFollowingAndKeepsItForLaterRequests() async throws {
+        let server = try HostsLoopbackServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        let base = "http://127.0.0.1:\(port)"
+        let builder = LegadoURLBuilder()
+        let login = try builder.prepare(base + "/login")
+        let chapter = try builder.prepare(base + "/chapter")
+        let policy = SourceNetworkPolicy()
+        var source = BookSource(bookSourceUrl: base, bookSourceName: "登录源")
+        source.enabledCookieJar = true
+        let suite = "legado.redirect-cookie.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = URLSessionHTTPTransport(settingsStore: ApplicationSettingsStore(defaults: defaults))
+
+        let redirected = try await policy.execute(login, source: source, transport: transport, timeout: 5)
+        #expect(redirected.finalURL == chapter.url)
+        #expect(redirected.decodedText.contains("session=renewed"))
+        #expect(await policy.cookieHeader(sourceID: source.id, url: chapter.url) == "session=renewed")
+        #expect(await policy.cookieHeader(sourceID: source.id, url: login.url).isEmpty)
+        let subsequent = try await policy.execute(chapter, source: source, transport: transport, timeout: 5)
+        #expect(subsequent.decodedText.contains("session=renewed"))
+    }
+
+    @Test(arguments: [301, 302, 303, 307, 308])
+    func redirectMergesOnlyDestinationCookiesAndPreservesMethodSemantics(status: Int) async throws {
+        let policy = SourceNetworkPolicy()
+        let prepared = try LegadoURLBuilder().prepare(
+            #"https://login.redirect.test/session,{"method":"POST","body":"login=1","headers":{"Cookie":"private=1","Authorization":"secret"}}"#
+        )
+        let target = try #require(URL(string: "https://books.redirect.test/home"))
+        let source = BookSource(bookSourceUrl: prepared.url.absoluteString, bookSourceName: "登录源")
+        await policy.setCookieHeader("target=1", sourceID: source.id, url: target)
+        let transport = RecordingPolicyTransport(results: [
+            .success(.init(data: Data(), statusCode: status, headers: [
+                "Location": target.absoluteString, "Set-Cookie": "session=new; Domain=redirect.test; Path=/; Secure"
+            ], finalURL: prepared.url)),
+            .success(.init(data: Data(), statusCode: 200, headers: [:], finalURL: target))
+        ])
+
+        _ = try await policy.execute(prepared, source: source, transport: transport, timeout: 1)
+        let hop = try #require(await transport.requests().last)
+        let pairs = Set((hop.value(forHTTPHeaderField: "Cookie") ?? "").components(separatedBy: "; "))
+        #expect(hop.url == target)
+        #expect(pairs == ["target=1", "session=new"])
+        #expect(hop.value(forHTTPHeaderField: "Authorization") == nil)
+        let keepsBody = status == 307 || status == 308
+        #expect(hop.httpMethod == (keepsBody ? "POST" : "GET"))
+        #expect(hop.httpBody == (keepsBody ? prepared.body : nil))
     }
 
     @Test func decodesExplicitLegacyCharsetAndHeaderCharset() throws {
@@ -220,6 +278,29 @@ struct SourceNetworkPolicyTests {
         var received = Data()
         for try await chunk in streamed.chunks { received.append(chunk) }
         #expect(received == Data("ab".utf8))
+    }
+
+    @Test func webViewResponseKeepsOriginalHeadersAndStoresFinalBrowserCookies() async throws {
+        let url = try #require(URL(string: "https://\(UUID().uuidString).invalid/page"))
+        let cookies = ["session=afterJS", "device=two"].flatMap { value in
+            HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": value + "; Path=/"], for: url)
+        }
+        defer { cookies.forEach(HTTPCookieStorage.shared.deleteCookie) }
+        let header = "session=beforeJS; Path=/"
+        var page = HTTPResponse(data: Data(), statusCode: 200, headers: ["Set-Cookie": header], finalURL: url)
+        page.webViewCookies = SourceBrowserCookies(cookies, for: [url])
+        let executor = await RecordingWebViewExecutor(response: page)
+        let source = BookSource(bookSourceUrl: url.absoluteString, bookSourceName: "Browser")
+        let prepared = try LegadoURLBuilder().prepare(url.absoluteString + #",{"webView":true}"#)
+        let policy = SourceNetworkPolicy()
+        let revision = BookSourceRuntimeStore.shared.loginRevision(for: source.id)
+
+        let response = try await policy.execute(prepared, source: source, transport: RecordingPolicyTransport(results: []),
+                                                timeout: 2, webViewExecutor: executor)
+        #expect(response.headers["Set-Cookie"] == header)
+        let stored = await policy.cookieHeader(sourceID: source.id, url: url)
+        #expect(Set(stored.components(separatedBy: "; ")) == ["session=afterJS", "device=two"])
+        #expect(BookSourceRuntimeStore.shared.loginRevision(for: source.id) == revision)
     }
 
     @Test func routesWebViewRequestsThroughExecutorAndStillAppliesBodyJS() async throws {

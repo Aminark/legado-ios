@@ -42,7 +42,110 @@ struct InteractiveSourceTests {
         #expect(Set(cookies.map(\.name)) == ["sid", "device"])
     }
 
+    @Test(arguments: [
+        "{'X-Source':'dynamic'}",
+        "@js:\"{'X-Source':'dynamic'}\"",
+        "<js>\"{'X-Source':'dynamic'}\"</js>"
+    ])
+    func webLoginRequestResolvesSourceAndLoginHeaders(_ header: String) async throws {
+        var source = BookSource(bookSourceUrl: "https://\(UUID()).invalid", bookSourceName: "Login")
+        source.header = header
+        source.loginUrl = "/signin"
+        BookSourceRuntimeStore.shared.put(sourceID: source.id, key: "loginHeader", value: #"{"Authorization":"session"}"#)
+        defer { BookSourceRuntimeStore.shared.put(sourceID: source.id, key: "loginHeader", value: "") }
 
+        let request = try #require(try await LegadoURLBuilder().loginRequest(for: source))
+        #expect(request.url?.path == "/signin")
+        #expect(request.value(forHTTPHeaderField: "X-Source") == "dynamic")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "session")
+    }
+
+    @Test func browserCookiesKeepTheirScopeAcrossLoginRedirects() async throws {
+        let domain = UUID().uuidString.lowercased() + ".invalid"
+        let origin = try #require(URL(string: "https://www.\(domain)"))
+        let login = try #require(URL(string: "https://passport.\(domain)/login/check"))
+        let ad = try #require(URL(string: "https://ad.\(domain)"))
+        let cookies = [
+            ("source=1; Path=/", origin), ("sid=abc; Secure; Path=/login", login),
+            ("device=xyz; Path=/; Domain=\(domain)", login), ("tracking=3; Path=/", ad),
+            ("admin=4; Path=/admin", login), ("expired=5; Max-Age=0; Path=/", login)
+        ].flatMap { header, url in HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: url) }
+        defer { cookies.forEach(HTTPCookieStorage.shared.deleteCookie) }
+        let policy = SourceNetworkPolicy()
+        let runtime = BookSourceRuntimeStore.shared
+        let sourceID = origin.absoluteString
+        let initial = runtime.loginRevision(for: sourceID)
+
+        let snapshot = SourceBrowserCookies(cookies, for: [origin, login])
+        await policy.syncWebLoginCookies(snapshot, sourceID: sourceID)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 1)
+        await policy.syncWebLoginCookies(SourceBrowserCookies(cookies.reversed(), for: [origin, login]), sourceID: sourceID)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 1)
+        let loginHeader = await policy.cookieHeader(sourceID: sourceID, url: login)
+        #expect(Set(loginHeader.components(separatedBy: "; ")) == ["sid=abc", "device=xyz"])
+        #expect(LegadoCookieStore.shared.cookie(for: login.absoluteString, key: "sid") == "abc")
+        #expect(LegadoCookieStore.shared.cookie(for: login.absoluteString, key: "device") == "xyz")
+        #expect(await policy.cookieHeader(sourceID: sourceID, url: origin).contains("source=1"))
+        #expect(await policy.cookieHeader(sourceID: sourceID, url: ad) == "device=xyz")
+        #expect(LegadoCookieStore.shared.cookie(for: ad.absoluteString, key: "tracking").isEmpty)
+        for address in ["http://passport.\(domain)/login", "https://passport.\(domain)/login2",
+                        "https://sub.passport.\(domain)/login", "https://passport.\(domain)/admin"] {
+            let url = try #require(URL(string: address))
+            #expect(await policy.cookieHeader(sourceID: sourceID, url: url) == "device=xyz")
+        }
+        let replacement = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": "sid=renewed; Secure; Path=/login"], for: login)
+        await policy.syncWebLoginCookies(SourceBrowserCookies(replacement, for: [login]), sourceID: sourceID)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 2)
+        let unchangedBrowser = SourceBrowserCookies(cookies, for: [login], replacing: cookies)
+        await policy.syncWebLoginCookies(unchangedBrowser, sourceID: sourceID)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 2)
+        #expect(LegadoCookieStore.shared.cookie(for: login.absoluteString, key: "sid") == "renewed")
+        let logout = SourceBrowserCookies([], for: [login], replacing: replacement)
+        await policy.syncWebLoginCookies(logout, sourceID: sourceID)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 3)
+        #expect(await policy.cookieHeader(sourceID: sourceID, url: login) == "device=xyz")
+        #expect(LegadoCookieStore.shared.cookie(for: login.absoluteString, key: "sid").isEmpty)
+        await policy.syncWebLoginCookies(logout, sourceID: sourceID)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 3)
+    }
+
+    @Test func webLoginRetiresSupersededAndDeletedLegacyCookiePairs() async throws {
+        let domain = UUID().uuidString.lowercased() + ".invalid"
+        let login = try #require(URL(string: "https://passport.\(domain)/login"))
+        let sibling = try #require(URL(string: "https://www.\(domain)/other"))
+        let store = LegadoCookieStore.shared
+        defer {
+            store.removeCookies(for: login.absoluteString)
+            store.removeCookies(for: sibling.absoluteString)
+            PersistentRuntimeCache.shared.remove("webLoginGeneration_\(login.absoluteString)")
+        }
+        store.setCookie("sid=old; Path=/login", for: login.absoluteString)
+        store.setCookie("loggedOut=previous; Path=/login", for: login.absoluteString)
+        store.setCookie("unrelated=keep; Path=/other", for: sibling.absoluteString)
+        let installed = HTTPCookieStorage.shared.cookies(for: login) ?? []
+        let updated = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": "sid=new; Secure; Path=/login"], for: login)
+
+        await SourceNetworkPolicy().syncWebLoginCookies(SourceBrowserCookies(updated, for: [login], replacing: installed),
+                                                       sourceID: login.absoluteString)
+        #expect(store.cookie(for: login.absoluteString, key: "sid") == "new")
+        #expect(store.cookie(for: sibling.absoluteString, key: "sid").isEmpty)
+        #expect(store.cookie(for: login.absoluteString, key: "loggedOut").isEmpty)
+        #expect(PersistentRuntimeCache.shared.cookie(for: domain) == "unrelated=keep")
+    }
+
+    @Test func settingWebCookieHeaderOnlyInvalidatesChangedLoginValues() async throws {
+        let url = try #require(URL(string: "https://\(UUID()).invalid"))
+        let policy = SourceNetworkPolicy()
+        let sourceID = url.absoluteString
+        let runtime = BookSourceRuntimeStore.shared
+        let initial = runtime.loginRevision(for: sourceID)
+        await policy.setCookieHeader("token=a=b; device=one", sourceID: sourceID, url: url)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 1)
+        await policy.setCookieHeader("device=one; token=a=b", sourceID: sourceID, url: url)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 1)
+        await policy.setCookieHeader("token=c", sourceID: sourceID, url: url)
+        #expect(runtime.loginRevision(for: sourceID) == initial + 2)
+    }
 }
 
 extension InteractiveSourceTests {

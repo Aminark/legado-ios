@@ -38,10 +38,7 @@ public enum WebViewChallengePolicy {
         challengeStatusCodes.contains(statusCode)
     }
 
-    public static func looksLikeChallengeDocument(statusCode: Int, title: String, html: String) -> Bool {
-        if isChallengeStatus(statusCode) {
-            return true
-        }
+    public static func looksLikeChallengeDocument(statusCode _: Int, title: String, html: String) -> Bool {
         let loweredTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if challengeTitleMarkers.contains(where: { loweredTitle.contains($0) }) {
             return true
@@ -55,6 +52,27 @@ public enum WebViewChallengePolicy {
             return html.count < 8_192
         }
         return false
+    }
+
+    /// Tracks DOM changes within a single main-frame navigation.
+    enum ChallengeState {
+        case unobserved, waiting, cleared
+
+        mutating func observe(statusCode: Int, title: String, html: String, hasBody: Bool) {
+            if WebViewChallengePolicy.looksLikeChallengeDocument(statusCode: statusCode, title: title, html: html) {
+                self = .waiting
+            } else if self == .waiting, hasBody {
+                self = .cleared
+            }
+        }
+
+        func effectiveStatus(_ statusCode: Int) -> Int {
+            self == .cleared && WebViewChallengePolicy.isChallengeStatus(statusCode) ? 200 : statusCode
+        }
+
+        func shouldReturnDocument(_ statusCode: Int) -> Bool {
+            self == .waiting || !(200...299).contains(effectiveStatus(statusCode))
+        }
     }
 
     public static func resolveUserAgent(

@@ -47,10 +47,14 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
     private let source: BookSource
     private let timeout: TimeInterval
     private let webView: WKWebView
+    private var installedCookies: [HTTPCookie] = []
     private var continuation: CheckedContinuation<HTTPResponse, Error>?
     private var mainFrameStatus = 200
     private var mainFrameHeaders: [String: String] = [:]
     private var navigationEpoch = 0
+    private var challenge = WebViewChallengePolicy.ChallengeState.unobserved
+    private var pendingResource: String?
+    private var readyForResources = false
     private var completed = false
     private var collectingResponse = false
     private var timeoutTask: Task<Void, Never>?
@@ -146,17 +150,23 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
             return
         }
         let cookies = header.split(separator: ";").compactMap { part -> HTTPCookie? in
-            let pair = part.split(separator: "=", maxSplits: 1).map(String.init)
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             guard pair.count == 2 else { return nil }
-            return HTTPCookie(properties: [
-                .name: pair[0].trimmingCharacters(in: .whitespaces),
+            let name = pair[0].trimmingCharacters(in: .whitespaces)
+            if let stored = prepared.webViewCookies.first(where: {
+                $0.name == name && $0.value == pair[1]
+            }) { return stored }
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
                 .value: pair[1],
                 .domain: host,
-                .path: "/",
-                .secure: prepared.url.scheme == "https" ? "TRUE" : "FALSE"
-            ])
+                .path: "/"
+            ]
+            if prepared.url.scheme == "https" { properties[.secure] = "TRUE" }
+            return HTTPCookie(properties: properties)
         }
         guard !cookies.isEmpty else { completion(); return }
+        installedCookies = cookies
         let group = DispatchGroup()
         for cookie in cookies {
             group.enter()
@@ -169,6 +179,12 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation?) {
         navigationEpoch &+= 1
+        challenge = .unobserved
+        mainFrameStatus = 200
+        mainFrameHeaders = [:]
+        collectingResponse = false
+        pendingResource = nil
+        readyForResources = false
         settleTask?.cancel()
         domGraceTask?.cancel()
     }
@@ -228,7 +244,10 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
             }
             return
         }
-        if message.name == Self.domReadyMessageName {
+        if message.name == Self.domReadyMessageName, message.frameInfo.isMainFrame,
+           message.frameInfo.request.url == webView.url {
+            // Capture markers now: the page can replace its DOM before didFinish.
+            observeChallenge(message.body)
             armDOMSubresourceGraceTimer(epoch: navigationEpoch)
         }
     }
@@ -257,14 +276,20 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
                 }
                 guard !Task.isCancelled, !completed, navigationEpoch == epoch else { return }
 
-                // Check whether the current main-frame page is an anti-bot challenge
-                // interstitial; if so, stay alive and wait for its JS redirect / DOM swap.
-                if await waitIfChallengePage(epoch: epoch) {
+                try await waitIfChallengePage(epoch: epoch)
+                guard !Task.isCancelled, !completed, navigationEpoch == epoch else { return }
+                if challenge.shouldReturnDocument(mainFrameStatus) {
+                    let document = await evaluateScriptSafely(WebViewChallengePolicy.wrappedEvaluationScript(""))
+                    await deliver(document.value ?? "", epoch: epoch)
                     return
                 }
-                guard !Task.isCancelled, !completed, navigationEpoch == epoch else { return }
 
                 if sourcePattern != nil {
+                    readyForResources = true
+                    if let pendingResource {
+                        await deliver(pendingResource, epoch: epoch)
+                        return
+                    }
                     if let script = prepared.webJavaScript, !script.isEmpty {
                         _ = await evaluateScriptSafely(WebViewChallengePolicy.wrappedEvaluationScript(script))
                     }
@@ -277,7 +302,7 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
                     guard !completed, navigationEpoch == epoch else { return }
                     let outcome = await evaluateScriptSafely(wrapped)
                     if let body = outcome.value {
-                        await deliver(body)
+                        await deliver(body, epoch: epoch)
                         return
                     }
                     if let scriptError = outcome.error, prepared.webJavaScript?.isEmpty == false {
@@ -294,35 +319,23 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
         }
     }
 
-    /// Returns `true` when the page is still a challenge interstitial and we have
-    /// yielded control to wait for a navigation or in-place challenge resolution.
-    private func waitIfChallengePage(epoch: Int) async -> Bool {
-        let title = (await evaluateScriptSafely("document.title || ''")).value ?? ""
-        let html = (await evaluateScriptSafely("document.documentElement ? document.documentElement.outerHTML : ''")).value ?? ""
-        guard WebViewChallengePolicy.looksLikeChallengeDocument(
-            statusCode: mainFrameStatus,
-            title: title,
-            html: html
-        ) else {
-            return false
+    private func waitIfChallengePage(epoch: Int) async throws {
+        for attempt in 0...18 {
+            if attempt > 0 { try await Task.sleep(nanoseconds: 500_000_000) }
+            let document = try? await webView.evaluateJavaScript(Self.challengeDocumentScript)
+            try Task.checkCancellation()
+            guard !completed, navigationEpoch == epoch else { throw CancellationError() }
+            if let document { observeChallenge(document) }
+            if challenge != .waiting { return }
         }
-        // Poll gently in case the challenge updates the DOM without triggering a
-        // full provisional navigation; a full navigation will cancel this task.
-        for _ in 0..<18 {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled, !completed, navigationEpoch == epoch else { return true }
-            let nextTitle = (await evaluateScriptSafely("document.title || ''")).value ?? ""
-            let nextHTML = (await evaluateScriptSafely("document.documentElement ? document.documentElement.outerHTML : ''")).value ?? ""
-            let cleared = !WebViewChallengePolicy.looksLikeChallengeDocument(
-                statusCode: 200,
-                title: nextTitle,
-                html: nextHTML
-            )
-            if cleared && !WebViewChallengePolicy.isChallengeStatus(mainFrameStatus) {
-                return false
-            }
-        }
-        return true
+        // An unresolved interstitial is still a response. Return its actual
+        // document and status once polling expires, even for a resource rule.
+    }
+
+    private func observeChallenge(_ value: Any) {
+        guard let snapshot = value as? [String: Any], let title = snapshot["title"] as? String,
+              let html = snapshot["html"] as? String, let hasBody = snapshot["hasBody"] as? Bool else { return }
+        challenge.observe(statusCode: mainFrameStatus, title: title, html: html, hasBody: hasBody)
     }
 
     private func evaluateScriptSafely(_ script: String) async -> (value: String?, error: Error?) {
@@ -358,29 +371,31 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
         guard !completed, !collectingResponse, let pattern = sourcePattern else { return }
         let range = NSRange(address.startIndex..., in: address)
         guard pattern.firstMatch(in: address, range: range)?.range == range else { return }
+        if !readyForResources, WebViewChallengePolicy.isChallengeStatus(mainFrameStatus) || challenge.shouldReturnDocument(mainFrameStatus) {
+            if pendingResource == nil { pendingResource = address }
+            return
+        }
         collectingResponse = true
-        Task { [weak self] in await self?.deliver(address) }
+        let epoch = navigationEpoch
+        Task { [weak self] in await self?.deliver(address, epoch: epoch) }
     }
 
-    private func deliver(_ body: String) async {
-        guard !completed else { return }
-        let cookies = await allWebViewCookies()
-        guard !completed else { return }
+    private func deliver(_ body: String, epoch: Int) async {
+        guard !Task.isCancelled, !completed, epoch == navigationEpoch else { return }
         let targetURL = webView.url ?? prepared.url
-        let cookieHeader = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"] ?? ""
-        var headers = mainFrameHeaders
-        if source.enabledCookieJar == true, !cookieHeader.isEmpty {
-            await SourceNetworkPolicy.shared.setCookieHeader(cookieHeader, sourceID: source.id, url: targetURL)
-            LegadoCookieStore.shared.setCookie(cookieHeader, for: targetURL.absoluteString)
-            headers["Set-Cookie"] = cookieHeader
-        }
-        finish(.success(HTTPResponse(
+        var response = HTTPResponse(
             data: Data(body.utf8),
-            statusCode: mainFrameStatus,
-            headers: headers,
+            statusCode: challenge.effectiveStatus(mainFrameStatus),
+            headers: mainFrameHeaders,
             finalURL: targetURL,
             requestedCharset: "utf-8"
-        )))
+        )
+        if source.enabledCookieJar == true {
+            let cookies = await allWebViewCookies()
+            response.webViewCookies = SourceBrowserCookies(cookies, for: [targetURL], replacing: installedCookies)
+        }
+        guard !Task.isCancelled, !completed, epoch == navigationEpoch else { return }
+        finish(.success(response))
     }
 
     private func allWebViewCookies() async -> [HTTPCookie] {
@@ -408,10 +423,18 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
         continuation = nil
     }
 
+    private static let challengeDocumentScript = """
+    ({
+        title: document.title || '',
+        html: document.documentElement ? document.documentElement.outerHTML.slice(0, 16384) : '',
+        hasBody: !!(document.body && document.body.innerHTML.trim())
+    })
+    """
+
     private static let domReadyObserverScript = #"""
     (() => {
         const notify = () => {
-            try { window.webkit.messageHandlers.legadoDOMReady.postMessage(document.readyState); } catch (_) {}
+            try { window.webkit.messageHandlers.legadoDOMReady.postMessage(\#(challengeDocumentScript)); } catch (_) {}
         };
         if (document.readyState === 'interactive' || document.readyState === 'complete') {
             notify();

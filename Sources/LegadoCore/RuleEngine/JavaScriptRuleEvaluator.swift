@@ -2199,6 +2199,21 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
         return loginRevisions[sourceID, default: 0]
     }
 
+    public func bumpLoginRevision(for sourceID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        persistent.put(webLoginGenerationKey(for: sourceID), value: UUID().uuidString)
+        loginRevisions[sourceID, default: 0] &+= 1
+    }
+
+    func webLoginGeneration(for sourceID: String) -> String? {
+        persistent.get(webLoginGenerationKey(for: sourceID))
+    }
+
+    private func webLoginGenerationKey(for sourceID: String) -> String {
+        "webLoginGeneration_\(sourceID)"
+    }
+
     public func get(sourceID: String, key: String) -> String {
         lock.lock()
         defer { lock.unlock() }

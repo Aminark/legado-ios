@@ -102,7 +102,7 @@ struct HostsHTTPTransportTests {
     }
 }
 
-private final class HostsLoopbackServer: @unchecked Sendable {
+final class HostsLoopbackServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "legado.hosts.loopback.test")
     private let listener: NWListener
     private var continuation: CheckedContinuation<UInt16, Error>?
@@ -151,7 +151,9 @@ private final class HostsLoopbackServer: @unchecked Sendable {
             if buffer.range(of: Data("\r\n\r\n".utf8)) != nil {
                 let text = String(decoding: buffer, as: UTF8.self)
                 var response: Data
-                if text.hasPrefix("GET /redirect "), let port = connection.currentPath?.localEndpoint,
+                if text.hasPrefix("GET /login ") {
+                    response = Data("HTTP/1.1 302 Found\r\nLocation: /chapter\r\nSet-Cookie: session=renewed; Path=/chapter\r\nContent-Length: 0\r\n\r\n".utf8)
+                } else if text.hasPrefix("GET /redirect "), let port = connection.currentPath?.localEndpoint,
                    case .hostPort(_, let localPort) = port {
                     response = Data("HTTP/1.1 302 Found\r\nLocation: http://books.invalid:\(localPort.rawValue)/chapter\r\nContent-Length: 0\r\n\r\n".utf8)
                 } else {

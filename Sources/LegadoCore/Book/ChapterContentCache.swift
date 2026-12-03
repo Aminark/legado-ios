@@ -70,9 +70,15 @@ private final class ChapterConfigurationMemo: @unchecked Sendable {
                                  library: source.jsLib, loginForm: source.loginUi, usesCookies: source.enabledCookieJar)
         let key = source.id as NSString
         if let cached = values.object(forKey: key), cached.revision == revision, cached.rules == rules { return cached.digest }
-        struct Inputs: Encodable { let rules: ChapterRules; let form, headers: String }
+        struct Inputs: Encodable {
+            let rules: ChapterRules
+            let form, headers: String
+            // Omitted until the first web login to preserve existing offline cache signatures.
+            let webLoginGeneration: String?
+        }
         let inputs = Inputs(rules: rules, form: runtime.get(sourceID: source.id, key: "loginInfo"),
-                            headers: runtime.get(sourceID: source.id, key: "loginHeader"))
+                            headers: runtime.get(sourceID: source.id, key: "loginHeader"),
+                            webLoginGeneration: runtime.webLoginGeneration(for: source.id))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         // Only string, integer and boolean values are encoded.

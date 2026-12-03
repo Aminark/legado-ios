@@ -12,6 +12,8 @@ public struct HTTPResponse: Sendable {
     public var requestedCharset: String?
     public var requestVariables: [String: String]
     public var rssArticle: RssArticle?
+    // A browser's final cookie state can differ from the original response headers after JS runs.
+    var webViewCookies: SourceBrowserCookies?
 
     public init(data: Data, statusCode: Int, headers: [String: String], finalURL: URL, requestedCharset: String? = nil, requestVariables: [String: String] = [:], rssArticle: RssArticle? = nil) {
         self.data = data
@@ -139,12 +141,47 @@ public protocol HTTPTransport: Sendable {
 enum LegadoHTTPRequestProperty {
     static let maximumResponseBytes = "LegadoMaximumResponseBytes"
     static let defaultMaximumResponseBytes = 64 * 1_024 * 1_024
+    static let sourceHandlesRedirects = "LegadoSourceHandlesRedirects"
+
+    static func sourceHandlesRedirects(for request: URLRequest?) -> Bool {
+        guard let request else { return false }
+        return URLProtocol.property(forKey: sourceHandlesRedirects, in: request) as? Bool == true
+    }
 
     static func maximumResponseBytes(for request: URLRequest) -> Int {
         if let limit = URLProtocol.property(forKey: maximumResponseBytes, in: request) as? Int, limit > 0 {
             return limit
         }
         return defaultMaximumResponseBytes
+    }
+}
+
+private extension HTTPResponse {
+    var redirectTarget: URL? {
+        guard [301, 302, 303, 307, 308].contains(statusCode),
+              let location = headers.first(where: { $0.key.caseInsensitiveCompare("Location") == .orderedSame })?.value else { return nil }
+        return URL(string: location, relativeTo: finalURL)?.absoluteURL
+    }
+
+    func redirectedRequest(from request: URLRequest, to target: URL, redirectsRemaining: Int) throws -> URLRequest {
+        guard redirectsRemaining > 0 else { throw URLError(.httpTooManyRedirects) }
+        guard ReviewPageAddress.permitsRedirect(for: request, to: target) else { throw HTTPClientError.statusResponse(self) }
+        var next = request
+        next.url = target
+        if statusCode == 303 || ([301, 302].contains(statusCode) && next.httpMethod == "POST") {
+            next.httpMethod = "GET"
+            next.httpBody = nil
+            next.setValue(nil, forHTTPHeaderField: "Content-Length")
+            next.setValue(nil, forHTTPHeaderField: "Content-Type")
+        }
+        if target.host?.lowercased() != request.url?.host?.lowercased()
+            || target.scheme?.lowercased() != request.url?.scheme?.lowercased()
+            || target.port != request.url?.port {
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+            next.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        next.setValue(nil, forHTTPHeaderField: "Host")
+        return next
     }
 }
 
@@ -330,26 +367,10 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
                 let session = try configuredSession(settings: settings)
                 response = try await rawData(for: request, session: session)
             }
-            if [301, 302, 303, 307, 308].contains(response.statusCode),
-               let location = response.headers.first(where: { $0.key.lowercased() == "location" })?.value,
-               let target = URL(string: location, relativeTo: response.finalURL)?.absoluteURL {
-                guard redirectsRemaining > 0 else { throw URLError(.httpTooManyRedirects) }
-                guard ReviewPageAddress.permitsRedirect(for: request, to: target) else { throw HTTPClientError.statusResponse(response) }
-                var next = request
-                next.url = target
-                if response.statusCode == 303 || ([301, 302].contains(response.statusCode) && next.httpMethod == "POST") {
-                    next.httpMethod = "GET"; next.httpBody = nil
-                    next.setValue(nil, forHTTPHeaderField: "Content-Length")
-                    next.setValue(nil, forHTTPHeaderField: "Content-Type")
-                }
-                if target.host?.lowercased() != request.url?.host?.lowercased()
-                    || target.scheme?.lowercased() != request.url?.scheme?.lowercased()
-                    || target.port != request.url?.port {
-                    next.setValue(nil, forHTTPHeaderField: "Authorization")
-                    next.setValue(nil, forHTTPHeaderField: "Cookie")
-                }
-                next.setValue(nil, forHTTPHeaderField: "Host")
+            if let target = response.redirectTarget {
                 DiagnosticLog.shared.network(request, status: response.statusCode, startedAt: started)
+                if LegadoHTTPRequestProperty.sourceHandlesRedirects(for: request) { return response }
+                let next = try response.redirectedRequest(from: request, to: target, redirectsRemaining: redirectsRemaining)
                 return try await load(next, redirectsRemaining: redirectsRemaining - 1)
             }
             guard (200...299).contains(response.statusCode) else { throw HTTPClientError.statusResponse(response) }
@@ -445,7 +466,9 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
         let started = Date()
         do {
             let response = try await rawData(for: request, session: session, interceptHostsRedirects: false)
-            guard (200...299).contains(response.statusCode) else { throw HTTPClientError.statusResponse(response) }
+            guard (200...299).contains(response.statusCode)
+                    || (LegadoHTTPRequestProperty.sourceHandlesRedirects(for: request) && response.redirectTarget != nil)
+            else { throw HTTPClientError.statusResponse(response) }
             DiagnosticLog.shared.network(request, status: response.statusCode, startedAt: started)
             return response
         } catch {
@@ -492,7 +515,7 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
     }
 }
 
-private final class BoundedDataTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class BoundedDataTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let maxBytes: Int
     private let settingsStore: ApplicationSettingsStore
     private let interceptHostsRedirects: Bool
@@ -568,14 +591,12 @@ private final class BoundedDataTaskDelegate: NSObject, URLSessionDataDelegate, @
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        let resolved = LegadoUnsafeTrustDelegate.resolution(
+        didReceive challenge: URLAuthenticationChallenge
+    ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        LegadoUnsafeTrustDelegate.resolution(
             for: challenge,
             ignoreCertificateErrors: settingsStore.settings.ignoreCertificateErrors
         )
-        completionHandler(resolved.0, resolved.1)
     }
 
     func urlSession(
@@ -585,7 +606,8 @@ private final class BoundedDataTaskDelegate: NSObject, URLSessionDataDelegate, @
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        guard ReviewPageAddress.permitsRedirect(for: task.originalRequest, to: request.url) else {
+        guard !LegadoHTTPRequestProperty.sourceHandlesRedirects(for: task.originalRequest),
+              ReviewPageAddress.permitsRedirect(for: task.originalRequest, to: request.url) else {
             completionHandler(nil)
             return
         }
@@ -721,8 +743,8 @@ public final class LegadoCookieStore: @unchecked Sendable {
             }
         }
         lock.lock()
+        defer { lock.unlock() }
         cookies.forEach(storage.setCookie)
-        lock.unlock()
         let old = persistent.cookie(for: persistenceKey(url)) ?? ""
         persistent.putCookie(
             key: persistenceKey(url),
@@ -733,9 +755,32 @@ public final class LegadoCookieStore: @unchecked Sendable {
     public func removeCookies(for value: String) {
         guard let url = normalizedURL(value) else { return }
         lock.lock()
+        defer { lock.unlock() }
         storage.cookies(for: url)?.forEach(storage.deleteCookie)
-        lock.unlock()
         persistent.deleteCookie(key: persistenceKey(url))
+    }
+
+    /// A native cookie now owns its scope and expiration. Drop only its name from the old domain-wide fallback.
+    fileprivate func retireLegacyCookies(_ cookies: [HTTPCookie]) {
+        guard !cookies.isEmpty else { return }
+        let groups = Dictionary(grouping: cookies) { Self.persistenceDomain(for: $0.domain) }
+        lock.lock()
+        defer { lock.unlock() }
+        for (key, group) in groups {
+            guard let header = persistent.cookie(for: key) else { continue }
+            let names = Set(group.map(\.name))
+            let pairs = header.split(separator: ";")
+            let kept = pairs.filter { pair in
+                guard let equals = pair.firstIndex(of: "=") else { return true }
+                return !names.contains(pair[..<equals].trimmingCharacters(in: .whitespaces))
+            }
+            guard kept.count != pairs.count else { continue }
+            if kept.isEmpty {
+                persistent.deleteCookie(key: key)
+            } else {
+                persistent.putCookie(key: key, value: kept.map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: "; "))
+            }
+        }
     }
 
     private func normalizedURL(_ value: String) -> URL? {
@@ -893,20 +938,49 @@ public struct SourceRateWindow: Sendable, Equatable {
     }
 }
 
+struct SourceBrowserCookies: Sendable {
+    let current: [HTTPCookie]
+    let removed: [HTTPCookie]
+    private let previous: [HTTPCookie]
+
+    init(_ browserCookies: [HTTPCookie], for urls: [URL], replacing previous: [HTTPCookie] = []) {
+        func inScope(_ cookie: HTTPCookie) -> Bool { urls.contains { Self.matches(cookie, url: $0) } }
+        let scoped = browserCookies.filter(inScope)
+        current = scoped
+        self.previous = previous.filter(inScope)
+        removed = self.previous.filter { old in
+            !scoped.contains { Self.sameKey($0, old) }
+        }
+    }
+
+    func keptValue(of cookie: HTTPCookie) -> Bool {
+        previous.contains { Self.sameKey($0, cookie) && $0.value == cookie.value }
+    }
+
+    static func sameKey(_ lhs: HTTPCookie, _ rhs: HTTPCookie) -> Bool {
+        lhs.name == rhs.name && lhs.domain == rhs.domain && lhs.path == rhs.path
+    }
+
+    static func matches(_ cookie: HTTPCookie, url: URL) -> Bool {
+        guard let host = url.host?.lowercased(),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              !cookie.isSecure || scheme == "https",
+              cookie.expiresDate.map({ $0 > Date() }) ?? true else { return false }
+        let domain = cookie.domain.lowercased()
+        guard host == domain || (domain.hasPrefix(".") && (host == domain.dropFirst() || host.hasSuffix(domain))) else {
+            return false
+        }
+        let path = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedPath ?? ""
+        let requestPath = path.isEmpty ? "/" : path
+        return requestPath == cookie.path || requestPath.hasPrefix(cookie.path.hasSuffix("/") ? cookie.path : cookie.path + "/")
+    }
+}
+
 public actor SourceNetworkPolicy {
     public static let shared = SourceNetworkPolicy()
 
-    private struct StoredCookie: Sendable {
-        var name: String
-        var value: String
-        var domain: String
-        var path: String
-        var expiresAt: Date?
-        var secure: Bool
-    }
-
     private var windows: [String: SourceRateWindow] = [:]
-    private var cookies: [String: [StoredCookie]] = [:]
+    private var cookies: [String: [HTTPCookie]] = [:]
     private let javaScript: JavaScriptRuleEvaluator
 
     public init(javaScript: JavaScriptRuleEvaluator = .init()) { self.javaScript = javaScript }
@@ -960,28 +1034,13 @@ public actor SourceNetworkPolicy {
                 snapshotStage: snapshotStage
             )
         }
-        var request = prepared.urlRequest(timeout: timeout, handleCookies: false)
-        if source.enabledCookieJar == true {
-            let stored = cookieHeader(sourceID: source.id, url: prepared.url)
-            let explicit = request.value(forHTTPHeaderField: "Cookie") ?? ""
-            let merged = mergeCookieHeaders(stored, explicit)
-            if !merged.isEmpty { request.setValue(merged, forHTTPHeaderField: "Cookie") }
-        }
-
+        let request = prepared.urlRequest(timeout: timeout, handleCookies: false)
         let attempts = prepared.retry + 1
         var lastError: Error = HTTPClientError.nonHTTPResponse
         for attempt in 0..<attempts {
             try Task.checkCancellation()
             do {
-                var response: HTTPResponse
-                if let proxy = prepared.proxy {
-                    guard let proxyTransport = transport as? any ProxyHTTPTransport else {
-                        throw RuleEngineError.unsupportedRule(rule: prepared.ruleURL, feature: "当前传输层不支持代理")
-                    }
-                    response = try await proxyTransport.data(for: request, proxy: proxy)
-                } else {
-                    response = try await transport.data(for: request)
-                }
+                var (response, _) = try await load(request, prepared: prepared, source: source, transport: transport)
                 response.requestedCharset = prepared.charset
                 guard (200...299).contains(response.statusCode) else {
                     throw HTTPClientError.statusResponse(response)
@@ -1006,6 +1065,47 @@ public actor SourceNetworkPolicy {
         throw lastError
     }
 
+    private func addingSourceCookies(to request: URLRequest, source: BookSource) -> URLRequest {
+        guard source.enabledCookieJar == true, let url = request.url else { return request }
+        var request = request
+        let merged = mergeCookieHeaders(cookieHeader(sourceID: source.id, url: url), request.value(forHTTPHeaderField: "Cookie") ?? "")
+        if !merged.isEmpty { request.setValue(merged, forHTTPHeaderField: "Cookie") }
+        return request
+    }
+
+    private func load(
+        _ original: URLRequest,
+        prepared: PreparedRequest,
+        source: BookSource,
+        transport: any HTTPTransport
+    ) async throws -> (HTTPResponse, URLRequest) {
+        var current = original
+        if source.enabledCookieJar == true {
+            let mutable = (original as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+            URLProtocol.setProperty(true, forKey: LegadoHTTPRequestProperty.sourceHandlesRedirects, in: mutable)
+            current = mutable as URLRequest
+        }
+        var remaining = 10
+        while true {
+            try Task.checkCancellation()
+            let request = addingSourceCookies(to: current, source: source)
+            let response: HTTPResponse
+            if let proxy = prepared.proxy {
+                guard let proxyTransport = transport as? any ProxyHTTPTransport else {
+                    throw RuleEngineError.unsupportedRule(rule: prepared.ruleURL, feature: "当前传输层不支持代理")
+                }
+                response = try await proxyTransport.data(for: request, proxy: proxy)
+            } else {
+                response = try await transport.data(for: request)
+            }
+            guard source.enabledCookieJar == true, let target = response.redirectTarget else { return (response, current) }
+            captureCookies(response: response, sourceID: source.id)
+            // Carry explicit headers forward. Jar cookies must be selected again for the next URL.
+            current = try response.redirectedRequest(from: current, to: target, redirectsRemaining: remaining)
+            remaining -= 1
+        }
+    }
+
     public func executeStream(
         _ prepared: PreparedRequest,
         source: BookSource,
@@ -1022,13 +1122,7 @@ public actor SourceNetworkPolicy {
             throw RuleEngineError.unsupportedRule(rule: prepared.ruleURL, feature: "流式代理请求")
         }
         try await acquire(source: source)
-        var request = prepared.urlRequest(timeout: timeout, handleCookies: false)
-        if source.enabledCookieJar == true {
-            let stored = cookieHeader(sourceID: source.id, url: prepared.url)
-            let explicit = request.value(forHTTPHeaderField: "Cookie") ?? ""
-            let merged = mergeCookieHeaders(stored, explicit)
-            if !merged.isEmpty { request.setValue(merged, forHTTPHeaderField: "Cookie") }
-        }
+        let request = addingSourceCookies(to: prepared.urlRequest(timeout: timeout, handleCookies: false), source: source)
         let response = try await transport.stream(for: request)
         if source.enabledCookieJar == true {
             captureCookies(
@@ -1054,36 +1148,20 @@ public actor SourceNetworkPolicy {
         snapshotStage: DifferentialStage
     ) async throws -> HTTPResponse {
         let started = Date()
-        var webPrepared = prepared
-        var request = prepared.urlRequest(timeout: timeout, handleCookies: false)
-        if source.enabledCookieJar == true {
-            let stored = cookieHeader(sourceID: source.id, url: prepared.url)
-            let explicit = request.value(forHTTPHeaderField: "Cookie") ?? ""
-            let merged = mergeCookieHeaders(stored, explicit)
-            if !merged.isEmpty {
-                request.setValue(merged, forHTTPHeaderField: "Cookie")
-                webPrepared.headers["Cookie"] = merged
-            }
-        }
+        let request = prepared.urlRequest(timeout: timeout, handleCookies: false)
         let attempts = prepared.retry + 1
         var lastError: Error = HTTPClientError.nonHTTPResponse
         for attempt in 0..<attempts {
             do {
                 try Task.checkCancellation()
+                var webPrepared = prepared
+                webPrepared.headers = addingSourceCookies(to: request, source: source).allHTTPHeaderFields ?? [:]
                 if prepared.method == .post, prepared.webViewHTML == nil {
-                    let page: HTTPResponse
-                    if let proxy = prepared.proxy {
-                        guard let proxyTransport = transport as? any ProxyHTTPTransport else {
-                            throw RuleEngineError.unsupportedRule(rule: prepared.ruleURL, feature: "当前传输层不支持代理")
-                        }
-                        page = try await proxyTransport.data(for: request, proxy: proxy)
-                    } else { page = try await transport.data(for: request) }
+                    let (page, finalRequest) = try await load(request, prepared: prepared, source: source, transport: transport)
                     guard (200...299).contains(page.statusCode) else { throw HTTPClientError.statusResponse(page) }
                     if source.enabledCookieJar == true {
                         captureCookies(response: page, sourceID: source.id)
-                        let cookies = cookieHeader(sourceID: source.id, url: page.finalURL)
-                        let explicit = request.value(forHTTPHeaderField: "Cookie") ?? ""
-                        webPrepared.headers["Cookie"] = mergeCookieHeaders(cookies, explicit)
+                        webPrepared.headers = addingSourceCookies(to: finalRequest, source: source).allHTTPHeaderFields ?? [:]
                     }
                     var decoded = page
                     decoded.requestedCharset = prepared.charset ?? page.requestedCharset
@@ -1091,6 +1169,9 @@ public actor SourceNetworkPolicy {
                     webPrepared.url = page.finalURL
                 }
                 try Task.checkCancellation()
+                if source.enabledCookieJar == true {
+                    webPrepared.webViewCookies = matchingCookies(sourceID: source.id, url: webPrepared.url)
+                }
                 var response = try await executor.execute(webPrepared, source: source, timeout: timeout)
                 try Task.checkCancellation()
                 // WKWebView serializes JavaScript results as UTF-8 even when
@@ -1168,24 +1249,58 @@ public actor SourceNetworkPolicy {
     }
 
     public func cookieHeader(sourceID: String, url: URL) -> String {
-        let now = Date()
-        let host = url.host?.lowercased() ?? ""
-        let path = url.path.isEmpty ? "/" : url.path
-        let values = (cookies[sourceID] ?? []).filter { cookie in
-            (cookie.expiresAt == nil || cookie.expiresAt! > now)
-                && domainMatches(host: host, domain: cookie.domain)
-                && path.hasPrefix(cookie.path)
-                && (!cookie.secure || url.scheme?.lowercased() == "https")
-        }
-        return values.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        matchingCookies(sourceID: sourceID, url: url).map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    private func matchingCookies(sourceID: String, url: URL) -> [HTTPCookie] {
+        (cookies[sourceID] ?? []).filter { SourceBrowserCookies.matches($0, url: url) }
     }
 
     public func setCookieHeader(_ header: String, sourceID: String, url: URL) {
+        guard let host = url.host else { return }
+        var changed = false
         for part in header.split(separator: ";") {
-            let pair = part.split(separator: "=", maxSplits: 1).map(String.init)
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2 else { continue }
-            upsert(.init(name: pair[0].trimmingCharacters(in: .whitespaces), value: pair[1], domain: url.host ?? "", path: "/", expiresAt: nil, secure: url.scheme == "https"), sourceID: sourceID)
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: pair[0].trimmingCharacters(in: .whitespaces),
+                .value: pair[1].trimmingCharacters(in: .whitespaces), .domain: host, .path: "/"
+            ]
+            if url.scheme?.lowercased() == "https" { properties[.secure] = "TRUE" }
+            if let cookie = HTTPCookie(properties: properties), upsert(cookie, sourceID: sourceID) { changed = true }
         }
+        if changed { BookSourceRuntimeStore.shared.bumpLoginRevision(for: sourceID) }
+    }
+
+    func syncWebLoginCookies(_ snapshot: SourceBrowserCookies, sourceID: String) {
+        if storeWebViewCookies(snapshot, sourceID: sourceID) {
+            BookSourceRuntimeStore.shared.bumpLoginRevision(for: sourceID)
+        }
+    }
+
+    @discardableResult
+    private func storeWebViewCookies(_ snapshot: SourceBrowserCookies, sourceID: String) -> Bool {
+        var changedCookies: [HTTPCookie] = []
+        for old in snapshot.removed {
+            // A concurrent request may have refreshed this cookie since the browser opened.
+            if let index = cookies[sourceID]?.firstIndex(where: { SourceBrowserCookies.sameKey($0, old) && $0.value == old.value }) {
+                cookies[sourceID]?.remove(at: index)
+                changedCookies.append(old)
+            }
+            if let stored = HTTPCookieStorage.shared.cookies?.first(where: { SourceBrowserCookies.sameKey($0, old) && $0.value == old.value }) {
+                HTTPCookieStorage.shared.deleteCookie(stored)
+                changedCookies.append(old)
+            }
+        }
+        for cookie in snapshot.current {
+            if snapshot.keptValue(of: cookie),
+               let latest = cookies[sourceID]?.first(where: { SourceBrowserCookies.sameKey($0, cookie) }),
+               latest.value != cookie.value { continue }
+            HTTPCookieStorage.shared.setCookie(cookie)
+            if upsert(cookie, sourceID: sourceID) { changedCookies.append(cookie) }
+        }
+        LegadoCookieStore.shared.retireLegacyCookies(changedCookies)
+        return !changedCookies.isEmpty
     }
 
     public func removeCookies(sourceID: String) { cookies[sourceID] = nil }
@@ -1203,10 +1318,15 @@ public actor SourceNetworkPolicy {
     }
 
     private func captureCookies(response: HTTPResponse, sourceID: String) {
+        if let browserCookies = response.webViewCookies {
+            // Routine browser responses may rotate cookies during a chapter's own load.
+            storeWebViewCookies(browserCookies, sourceID: sourceID)
+            return
+        }
         guard let header = response.headers.first(where: { $0.key.caseInsensitiveCompare("Set-Cookie") == .orderedSame })?.value else { return }
         LegadoCookieStore.shared.setCookie(header, for: response.finalURL.absoluteString)
         for cookie in HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: response.finalURL) {
-            upsert(.init(name: cookie.name, value: cookie.value, domain: cookie.domain, path: cookie.path, expiresAt: cookie.expiresDate, secure: cookie.isSecure), sourceID: sourceID)
+            upsert(cookie, sourceID: sourceID)
         }
     }
 
@@ -1233,16 +1353,15 @@ public actor SourceNetworkPolicy {
         return HTTPResponse(data: data, statusCode: 200, headers: headers, finalURL: prepared.url)
     }
 
-    private func upsert(_ cookie: StoredCookie, sourceID: String) {
-        var values = cookies[sourceID] ?? []
-        values.removeAll { $0.name == cookie.name && $0.domain == cookie.domain && $0.path == cookie.path }
-        values.append(cookie)
-        cookies[sourceID] = values
-    }
-
-    private func domainMatches(host: String, domain: String) -> Bool {
-        let normalized = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return host == normalized || host.hasSuffix(".\(normalized)")
+    @discardableResult
+    private func upsert(_ cookie: HTTPCookie, sourceID: String) -> Bool {
+        if let index = cookies[sourceID]?.firstIndex(where: { SourceBrowserCookies.sameKey($0, cookie) }),
+           let old = cookies[sourceID]?[index] {
+            cookies[sourceID]?[index] = cookie
+            return old.value != cookie.value || old.isSecure != cookie.isSecure || (old.expiresDate.map { $0 <= Date() } ?? false)
+        }
+        cookies[sourceID, default: []].append(cookie)
+        return true
     }
 
     private func mergeCookieHeaders(_ headers: String...) -> String {

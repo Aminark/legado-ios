@@ -75,6 +75,33 @@ struct RuleAndWebViewCompatibilityTests {
         #expect(preservesTemplateAndComment.strings == ["a_b"])
     }
 
+    @Test(arguments: [202, 403, 429, 503])
+    func ordinaryWebViewResponsesKeepTheirStatusWithoutPolling(status: Int) {
+        var challenge = WebViewChallengePolicy.ChallengeState.unobserved
+        challenge.observe(statusCode: status, title: "HTTP response", html: "<body>Service unavailable</body>", hasBody: true)
+        #expect(challenge == .unobserved)
+        #expect(challenge.effectiveStatus(status) == status)
+        #expect(challenge.shouldReturnDocument(status) == (status >= 400))
+    }
+
+    @Test(arguments: [202, 403, 429, 503])
+    func webViewChallengeReturnsCurrentResponseUnlessANonemptyDocumentReplacesIt(status: Int) {
+        var challenge = WebViewChallengePolicy.ChallengeState.unobserved
+        challenge.observe(statusCode: status, title: "Just a moment...", html: "<body>Verifying</body>", hasBody: true)
+        #expect(challenge == .waiting)
+        #expect(challenge.effectiveStatus(status) == status)
+        #expect(challenge.shouldReturnDocument(status))
+
+        challenge.observe(statusCode: status, title: "", html: "<html><body></body></html>", hasBody: false)
+        #expect(challenge == .waiting)
+        #expect(challenge.effectiveStatus(status) == status)
+
+        challenge.observe(statusCode: status, title: "第一章", html: "<body><article>正文</article></body>", hasBody: true)
+        #expect(challenge == .cleared)
+        #expect(challenge.effectiveStatus(status) == 200)
+        #expect(!challenge.shouldReturnDocument(status))
+    }
+
     @Test func webViewChallengePolicyDetectsInterstitialsAndNormalizesScripts() {
         #expect(WebViewChallengePolicy.isChallengeStatus(202))
         #expect(WebViewChallengePolicy.isChallengeStatus(403))
