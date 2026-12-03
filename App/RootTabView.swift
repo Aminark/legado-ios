@@ -175,7 +175,7 @@ private struct BookshelfView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var sources: SourceLibraryModel
-    private enum ShelfTool { case search, downloads }
+    private enum ShelfTool { case search, downloads, files }
     @State private var shelfTool: ShelfTool?
     @State private var showsLocalImporter = false
     @State private var pendingLocalFiles: [LocalBookImportFile] = []
@@ -296,6 +296,7 @@ private struct BookshelfView: View {
             switch shelfTool {
             case .search: LibraryPassageView()
             case .downloads: OfflineBooksView()
+            case .files: FileManagementView()
             case nil: EmptyView()
             }
         }
@@ -414,11 +415,7 @@ private struct BookshelfView: View {
                         layoutButton("\(count) 列宫格", value: "grid\(count)")
                     }
                 }
-                NavigationLink {
-                    FileManagementView()
-                } label: {
-                    Label("文件管理", systemImage: "folder")
-                }
+                Button("文件管理", systemImage: "folder") { shelfTool = .files }
             } label: {
                 ReadingToolbarIcon(systemName: "ellipsis")
             }
@@ -1016,6 +1013,7 @@ struct SearchView: View {
     @State private var keyword: String
     @StateObject private var model = SearchViewModel()
     @State private var showsScope = false
+    @State private var showsSourceManagement = false
     @State private var selectedGroups = Set<String>()
     @State private var selectedSourceID: String?
     @State private var didStartInitialSearch = false
@@ -1090,11 +1088,7 @@ struct SearchView: View {
                 Menu {
                     Toggle("精准搜索", isOn: $precisionSearch)
                     Button("分组或书源", systemImage: "scope") { showsScope = true }
-                    NavigationLink {
-                        SourceManagementView()
-                    } label: {
-                        Label("书源管理", systemImage: "network")
-                    }
+                    Button("书源管理", systemImage: "network") { showsSourceManagement = true }
                     if model.state == .searching {
                         Button("停止搜索", systemImage: "stop.fill", role: .destructive) {
                             model.cancel()
@@ -1108,6 +1102,9 @@ struct SearchView: View {
                 .accessibilityLabel("搜索选项")
                 .accessibilityIdentifier("search.options")
             }
+        }
+        .readingNavigationDestination(isPresented: $showsSourceManagement) {
+            SourceManagementView()
         }
         .sheet(isPresented: $showsScope) {
             SearchScopeSheet(
@@ -1251,7 +1248,7 @@ struct SearchView: View {
         SearchStateCard(
             title: "当前范围没有可搜索书源",
             detail: "请启用带搜索规则的书源，或调整当前搜索范围。",
-            systemImage: "network.slash"
+            systemImage: "wifi.slash"
         ) {
             Button("调整范围", systemImage: "scope") { showsScope = true }
                 .readingProminentButtonStyle()
@@ -2051,7 +2048,7 @@ private struct BookmarkReaderDestination: View {
                 } else if let source {
                     ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex, source: source)
                 } else {
-                    ReadingUnavailableView("书源不可用", systemImage: "network.slash", description: Text("请先恢复或启用这本书对应的书源。"))
+                    ReadingUnavailableView("书源不可用", systemImage: "wifi.slash", description: Text("请先恢复或启用这本书对应的书源。"))
                 }
             } else {
                 Group {

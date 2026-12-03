@@ -169,7 +169,7 @@ struct WebDAVBackupView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if !localAttachments.isEmpty {
-                    Text("本地书附件 \(localAttachments.count) 个（\(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))）")
+                    Text("本地书附件 \(localAttachments.count) 个（\(totalBytes.formatted(.readingFileSize))）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -221,7 +221,7 @@ struct WebDAVBackupView: View {
                                         Text(Self.dateFormatter.string(from: date))
                                     }
                                     if backup.sizeBytes > 0 {
-                                        Text(ByteCountFormatter.string(fromByteCount: backup.sizeBytes, countStyle: .file))
+                                        Text(backup.sizeBytes.formatted(.readingFileSize))
                                     }
                                 }
                                 .font(.caption)

@@ -235,12 +235,13 @@ struct FileManagementView: View {
     @ViewBuilder private var localFilesSection: some View {
         Section {
             ReadingLabeledContent("本地文件", value: "\(model.files.count) 个")
-            ReadingLabeledContent("占用空间", value: ByteCountFormatter.string(fromByteCount: model.files.reduce(0) { $0 + $1.bytes }, countStyle: .file))
+            ReadingLabeledContent("占用空间", value: model.files.reduce(0) { $0 + $1.bytes }.formatted(.readingFileSize))
         }
         Section("文件") {
             if displayedFiles.isEmpty {
                 ReadingUnavailableView(query.isEmpty ? "还没有本地文件" : "没有匹配的文件", systemImage: "doc.text", description: Text("可从系统“文件”导入 TXT 或 EPUB，文件会复制到应用中。"))
                 Button("导入 TXT / EPUB", systemImage: "plus") { importsFile = true }
+                    .foregroundStyle(ReadingTheme.accent)
             }
             ForEach(displayedFiles) { file in
                 Group {
@@ -308,7 +309,7 @@ struct FileManagementView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(filename(for: file.url)).foregroundStyle(.primary).lineLimit(2)
                 HStack(spacing: 8) {
-                    Text(ByteCountFormatter.string(fromByteCount: file.bytes, countStyle: .file))
+                    Text(file.bytes.formatted(.readingFileSize))
                     if let modified = file.modified { Text(modified, style: .date) }
                 }.font(.caption).foregroundStyle(.secondary)
                 if let book = book(for: file.url) {

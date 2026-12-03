@@ -94,7 +94,7 @@ struct LocalBackupView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if !localAttachments.isEmpty {
-                            Text("本地书附件 \(localAttachments.count) 个（\(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))）")
+                            Text("本地书附件 \(localAttachments.count) 个（\(totalBytes.formatted(.readingFileSize))）")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

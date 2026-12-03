@@ -13,6 +13,8 @@ struct RSSHomeView: View {
     @State private var showsExport = false
     @State private var confirmsClear = false
     @State private var editingStar: RssStar?
+    private enum MenuDestination { case newSource, ruleSubscription }
+    @State private var menuDestination: MenuDestination?
 
     var body: some View {
         let content = AnyView(VStack(spacing: 0) {
@@ -28,8 +30,8 @@ struct RSSHomeView: View {
         let actions = AnyView(navigation.toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu("RSS操作", systemImage: "ellipsis.circle") {
-                    NavigationLink { RSSSourceEditorView() } label: { Label("新建RSS源", systemImage: "plus") }
-                    NavigationLink { RuleSubscriptionView() } label: { Label("规则订阅", systemImage: "link") }
+                    Button("新建RSS源", systemImage: "plus") { menuDestination = .newSource }
+                    Button("规则订阅", systemImage: "link") { menuDestination = .ruleSubscription }
                     Button("导入文件", systemImage: "doc.badge.plus") { showsFiles = true }
                     Button("URL或粘贴JSON", systemImage: "link.badge.plus") { showsTextImport = true }
                     Button("导出全部RSS源", systemImage: "square.and.arrow.up") { showsExport = true }
@@ -63,6 +65,15 @@ struct RSSHomeView: View {
         return status.confirmationDialog(section == 1 ? "确定清空全部RSS收藏？" : "确定清空全部RSS阅读记录？", isPresented: $confirmsClear, titleVisibility: Visibility.visible) {
             Button("清空", role: .destructive) { Task { if section == 1 { await library.clearStars() } else { await library.clearRecords() } } }
             Button("取消", role: .cancel) {}
+        }
+        .readingNavigationDestination(isPresented: Binding(
+            get: { menuDestination != nil }, set: { if !$0 { menuDestination = nil } }
+        )) {
+            switch menuDestination {
+            case .newSource: RSSSourceEditorView()
+            case .ruleSubscription: RuleSubscriptionView()
+            case nil: EmptyView()
+            }
         }
     }
 
@@ -334,8 +345,11 @@ private struct RSSArticleDetailView: View {
     @State private var forceRefresh = false
     @StateObject private var speech = RSSSpeechController()
     @State private var nativeRoute: RSSNativeRoute?
+    private enum MenuDestination { case login, editSource, debugSource }
+    @State private var menuDestination: MenuDestination?
 
     var body: some View {
+        let speechIsActive = speech.isSpeaking || speech.isPaused
         Group {
             if let mode {
                 RSSWebReaderView(mode: mode, source: source, onTextChange: { speechText = $0 }, onAction: handleWebAction)
@@ -356,17 +370,27 @@ private struct RSSArticleDetailView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu("阅读操作", systemImage: "ellipsis.circle") {
-                    Button(speech.isSpeaking ? "停止朗读" : "朗读正文", systemImage: speech.isSpeaking ? "stop.fill" : "speaker.wave.2.fill") {
-                        speech.isSpeaking ? speech.stop() : speech.speak(speechText)
-                    }.disabled(speechText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(speechIsActive ? "停止朗读" : "朗读正文", systemImage: speechIsActive ? "stop.fill" : "speaker.wave.2.fill") {
+                        speechIsActive ? speech.stop() : speech.speak(speechText)
+                    }.disabled(!speechIsActive && speechText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button("刷新", systemImage: "arrow.clockwise") { forceRefresh = true; reloadID = UUID() }
                     if let url = URL(string: article.link) { Link("浏览器打开", destination: url) }
                     if source.loginUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-                        NavigationLink { SourceLoginView(source: source.bookSourceAdapter) } label: { Label("源登录", systemImage: "person.badge.key") }
+                        Button("源登录", systemImage: "key.fill") { menuDestination = .login }
                     }
-                    NavigationLink { RSSSourceEditorView(source: source) } label: { Label("编辑源", systemImage: "pencil") }
-                    NavigationLink { RSSSourceDebugView(source: source) } label: { Label("调试源", systemImage: "stethoscope") }
+                    Button("编辑源", systemImage: "pencil") { menuDestination = .editSource }
+                    Button("调试源", systemImage: "stethoscope") { menuDestination = .debugSource }
                 }
+            }
+        }
+        .readingNavigationDestination(isPresented: Binding(
+            get: { menuDestination != nil }, set: { if !$0 { menuDestination = nil } }
+        )) {
+            switch menuDestination {
+            case .login: SourceLoginView(source: source.bookSourceAdapter)
+            case .editSource: RSSSourceEditorView(source: source)
+            case .debugSource: RSSSourceDebugView(source: source)
+            case nil: EmptyView()
             }
         }
         .task(id: "\(article.id):\(reloadID)") {
@@ -451,9 +475,9 @@ private struct RSSDownloadView: View {
             if loading { ProgressView("正在下载…") }
             else if let errorMessage { ReadingUnavailableView("下载失败", systemImage: "exclamationmark.arrow.triangle.2.circlepath", description: Text(errorMessage)) }
             else {
-                Image(systemName: "doc.badge.arrow.up").font(.system(size: 48)).foregroundStyle(ReadingTheme.accent)
+                Image(systemName: "square.and.arrow.up").font(.system(size: 48)).foregroundStyle(ReadingTheme.accent)
                 Text(fileName).font(.headline)
-                Text(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)).foregroundStyle(.secondary)
+                Text(Int64(data.count).formatted(.readingFileSize)).foregroundStyle(.secondary)
                 Button("选择保存位置", systemImage: "folder") { showsExporter = true }.readingProminentButtonStyle()
             }
         }.padding().navigationTitle("文件下载").toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
@@ -523,7 +547,7 @@ struct RSSPhotoView: View {
                     Group {
                         if let image { Image(uiImage: image).resizable().scaledToFit() }
                         else if loading { ProgressView() }
-                        else { ReadingUnavailableView("图片加载失败", systemImage: "photo.badge.exclamationmark") }
+                        else { ReadingUnavailableView("图片加载失败", systemImage: "photo") }
                     }.frame(minWidth: proxy.size.width, minHeight: proxy.size.height)
                 }
                 .background(.black)
@@ -574,6 +598,7 @@ struct RSSPhotoView: View {
 private final class RSSSpeechController: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var isSpeaking = false
     private let synthesizer = AVSpeechSynthesizer()
+    var isPaused: Bool { synthesizer.isPaused }
 
     override init() { super.init(); synthesizer.delegate = self }
     func speak(_ text: String) {

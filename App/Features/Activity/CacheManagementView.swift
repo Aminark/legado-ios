@@ -41,7 +41,7 @@ struct CacheManagementView: View {
         List {
             Section("章节正文") {
                 ReadingLabeledContent("已缓存章节", value: "\(model.entries)")
-                ReadingLabeledContent("占用空间", value: ByteCountFormatter.string(fromByteCount: Int64(model.bytes), countStyle: .file))
+                ReadingLabeledContent("占用空间", value: Int64(model.bytes).formatted(.readingFileSize))
                 Text("阅读网络章节后自动落盘，预加载数量可配置。缓存上限可在“其他设置 → 网络与缓存设置”调整，超限时优先清理最久未读取的章节。")
                     .font(.footnote).foregroundStyle(.secondary)
             }

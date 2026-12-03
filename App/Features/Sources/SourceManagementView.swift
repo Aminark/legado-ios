@@ -13,6 +13,7 @@ struct SourceManagementView: View {
     @State private var pendingTextImport: (mode: Int, value: String)?
     @State private var showsGroupManager = false
     @State private var showsBatchGroups = false
+    @State private var showsBatchTest = false
     @State private var selectedGroup: String?
     @State private var searchText = ""
     @State private var visibleEntries: [SourceCatalogIndex.Entry] = []
@@ -196,6 +197,9 @@ struct SourceManagementView: View {
                 SearchView(fixedSource: source)
             }
         }
+        .readingNavigationDestination(isPresented: $showsBatchTest) {
+            SourceBatchTestView()
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button(isSelecting ? "完成" : "选择") {
@@ -210,11 +214,7 @@ struct SourceManagementView: View {
                     Button("从文件导入", systemImage: "doc.badge.plus", action: presentFileImporter)
                     Button("URL 或粘贴 JSON", systemImage: "link.badge.plus") { showsTextImporter = true }
                     Divider()
-                    NavigationLink {
-                        SourceBatchTestView()
-                    } label: {
-                        Label("测试书源", systemImage: "checkmark.circle.badge.questionmark")
-                    }
+                    Button("测试书源", systemImage: "checkmark.circle") { showsBatchTest = true }
                     Button("管理分组", systemImage: "folder.badge.gearshape") { showsGroupManager = true }
                 }
             }
@@ -444,7 +444,7 @@ private struct SourceRow: View {
     @ViewBuilder
     private var rowLabel: some View {
         let label = HStack(spacing: 12) {
-            Image(systemName: entry.enabled ? "network" : "network.slash")
+            Image(systemName: entry.enabled ? "network" : "wifi.slash")
                 .font(.system(size: 20))
                 .frame(width: 28)
                 .foregroundStyle(.secondary)
@@ -766,14 +766,14 @@ private struct SourceDetailView: View {
             if current.offersLogin {
                 Section("账户") {
                     if PixivDiscoveryWebsite(source: current) != nil {
-                        Button("登录 Pixiv", systemImage: "person.badge.key.fill") { showsPixivLogin = true }
+                        Button("登录 Pixiv", systemImage: "key.fill") { showsPixivLogin = true }
                         Text("登录后可以在发现页浏览关注作品与账户可见的榜单。")
                             .font(.footnote).foregroundStyle(.secondary)
                     } else {
                         NavigationLink {
                             SourceLoginView(source: current)
                         } label: {
-                            Label("登录此书源", systemImage: "person.badge.key.fill")
+                            Label("登录此书源", systemImage: "key.fill")
                         }
                         Text("登录 Cookie 与阅读请求共享；若书源提供检测脚本，会在页面载入后自动验证。")
                             .font(.footnote).foregroundStyle(.secondary)

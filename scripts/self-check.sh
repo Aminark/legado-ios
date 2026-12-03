@@ -14,10 +14,22 @@ python3 -m json.tool docs/altstore.json >/dev/null
 python3 -m unittest discover -s scripts/tests -v
 
 echo "[2/5] Check project and Swift formatting hazards"
-plutil -lint Legado.xcodeproj/project.pbxproj >/dev/null
-if rg --glob '*.swift' '[[:blank:]]+$' App Sources Tests; then
+plutil -lint Legado.xcodeproj/project.pbxproj App/Info.plist >/dev/null
+find_swift_whitespace() {
+    if command -v rg >/dev/null 2>&1; then
+        rg --glob '*.swift' "$@"
+    elif [ -x /opt/homebrew/bin/rg ]; then
+        /opt/homebrew/bin/rg --glob '*.swift' "$@"
+    else
+        grep -rnE --include='*.swift' "$@"
+    fi
+}
+if find_swift_whitespace '[[:blank:]]+$' App Sources Tests; then
     echo "Trailing whitespace found" >&2
     exit 1
+else
+    search_status=$?
+    [ "$search_status" -eq 1 ] || exit "$search_status"
 fi
 
 echo "[3/5] Run core tests"

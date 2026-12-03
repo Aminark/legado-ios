@@ -37,7 +37,7 @@ struct ReadingHistoryView: View {
                                 destination(for: record)
                             } label: {
                                 HStack(spacing: 13) {
-                                    Image(systemName: "book.pages.fill")
+                                    Image(systemName: "book.closed.fill")
                                         .foregroundStyle(ReadingTheme.accent)
                                         .frame(width: 38, height: 38)
                                         .background(ReadingTheme.accentSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 11))

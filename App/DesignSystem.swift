@@ -2,6 +2,12 @@ import CryptoKit
 import ImageIO
 import SwiftUI
 
+extension FormatStyle where Self == ByteCountFormatStyle {
+    static var readingFileSize: Self {
+        .byteCount(style: .file, spellsOutZero: false).locale(Locale(identifier: "zh-Hans"))
+    }
+}
+
 struct ReadingUnavailableView<Label: View, Description: View, Actions: View>: View {
     private let label: Label
     private let description: Description

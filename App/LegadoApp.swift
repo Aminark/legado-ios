@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct LegadoApp: App {
     @UIApplicationDelegateAdaptor(LegadoAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var sourceLibrary: SourceLibraryModel
     @StateObject private var bookLibrary: BookLibraryModel
     @StateObject private var replaceRuleLibrary: ReplaceRuleLibraryModel
@@ -82,6 +83,9 @@ struct LegadoApp: App {
                             await ruleSubscriptions.waitForLibraryWrites()
                         }
                     }
+                }
+                .onChange(of: scenePhase) { phase in
+                    if phase == .background { AppDiagnostics.shared.flushBeforeSuspension() }
                 }
                 .onOpenURL { url in
                     Task {

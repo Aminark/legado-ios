@@ -264,8 +264,6 @@ private struct ExploreSourceRow: View {
 }
 
 private struct ExploreSourceIcon: View {
-    private static let partySymbolName = UIImage(systemName: "party.popper") == nil ? "sparkles" : "party.popper"
-
     let source: BookSource
     let position: Int
 
@@ -277,7 +275,7 @@ private struct ExploreSourceIcon: View {
                 switch position % 7 {
                 case 0: Image(systemName: "cloud")
                 case 1, 4: ExploreGem().stroke(style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
-                case 3: Image(systemName: Self.partySymbolName)
+                case 3: Image(systemName: "sparkles")
                 case 6: ExploreStackIcon().stroke(style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
                 default: Image(systemName: "book")
                 }
@@ -335,6 +333,7 @@ private struct ExploreHeaderWave: Shape {
 
 private struct ExploreSourceView: View {
     @StateObject private var model: ExploreSourceViewModel
+    @State private var showsSourceLogin = false
     @State private var websitePage: WebsitePage?
     @State private var lastPixivPage: URL?
 
@@ -375,6 +374,13 @@ private struct ExploreSourceView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                Button { Task { await model.reload() } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel("刷新")
+                .disabled(model.state == .loading)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 if let pixiv = model.pixivWebsite {
                     Menu {
                         Button("常规排行榜") { openWebsite(pixiv.publicRanking) }
@@ -384,11 +390,14 @@ private struct ExploreSourceView: View {
                     }
                     .accessibilityLabel("Pixiv 账户与榜单")
                 } else if model.source.offersLogin {
-                    NavigationLink { SourceLoginView(source: model.source) } label: {
+                    Button { showsSourceLogin = true } label: {
                         Label("书源登录", systemImage: "person.crop.circle")
                     }
                 }
             }
+        }
+        .readingNavigationDestination(isPresented: $showsSourceLogin) {
+            SourceLoginView(source: model.source)
         }
         .sheet(item: $websitePage) { page in
             ReadingWebBrowser(url: page.url, close: { websitePage = nil }).ignoresSafeArea()
@@ -452,7 +461,7 @@ private struct ExploreSourceView: View {
             ReadingUnavailableView(
                 "暂无小说",
                 systemImage: "books.vertical",
-                description: Text("当前书源或分类暂时没有内容，可以下拉刷新。")
+                description: Text("当前书源或分类暂时没有内容，可以点按刷新按钮重试。")
             )
             .padding(.vertical, 40)
         case .failed where model.books.isEmpty:

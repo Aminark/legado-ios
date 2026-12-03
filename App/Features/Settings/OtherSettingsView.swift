@@ -24,7 +24,7 @@ struct OtherSettingsView: View {
                     Text("书架").tag("bookshelf")
                     Text("发现").tag("explore")
                     Text("统计").tag("statistics")
-                    Text("设置").tag("settings")
+                    Text("我的").tag("settings")
                 }
                 Toggle("启动时更新书架", isOn: $autoRefresh)
                 Toggle("自动更新仅检查已读至最新章的书", isOn: $onlyUpdateRead).disabled(!autoRefresh)

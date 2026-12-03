@@ -12,10 +12,14 @@ public struct DiagnosticLogEntry: Codable, Identifiable, Sendable {
 public final class DiagnosticLog: @unchecked Sendable {
     public static let shared = DiagnosticLog()
     private let lock = NSLock()
+    private let writer = DispatchQueue(label: "Legado.DiagnosticLog", qos: .utility)
     private let fileURL: URL
     private let maximumEntries: Int
     private let isEnabled: @Sendable () -> Bool
     private var entries: [DiagnosticLogEntry]
+    private var oldestIndex = 0
+    private var needsWrite = false
+    private var writeScheduled = false
 
     public init(directory: URL? = nil, maximumEntries: Int = 500,
                 isEnabled: @escaping @Sendable () -> Bool = { ApplicationSettingsStore.shared.settings.recordLog }) {
@@ -29,25 +33,44 @@ public final class DiagnosticLog: @unchecked Sendable {
 
     public func record(_ level: DiagnosticLogEntry.Level = .info, category: String, message: String) {
         guard isEnabled() else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        entries.append(.init(id: UUID(), date: Date(), level: level,
-                             category: String(category.prefix(80)), message: Self.redact(String(message.prefix(2048)))))
-        entries = Array(entries.suffix(maximumEntries))
-        try? persist()
+        let category = String(category.prefix(80))
+        let message = Self.redact(String(message.prefix(2048)))
+        lock.withLock {
+            let entry = DiagnosticLogEntry(id: UUID(), date: Date(), level: level, category: category, message: message)
+            if entries.count < maximumEntries {
+                entries.append(entry)
+            } else {
+                entries[oldestIndex] = entry
+                oldestIndex = (oldestIndex + 1) % entries.count
+            }
+            needsWrite = true
+            scheduleWriteLocked(after: .milliseconds(500), retryOnFailure: true)
+        }
     }
 
     public func snapshot() -> [DiagnosticLogEntry] {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries.reversed()
+        lock.withLock { entriesInOrderLocked().reversed() }
+    }
+
+    /// Writes the current snapshot without waiting for the next scheduled batch.
+    public func flush() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            writer.async { [self] in
+                continuation.resume(with: Result { try writePending() })
+            }
+        }
     }
 
     public func clear() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        if FileManager.default.fileExists(atPath: fileURL.path) { try FileManager.default.removeItem(at: fileURL) }
-        entries.removeAll()
+        try writer.sync {
+            do { try FileManager.default.removeItem(at: fileURL) }
+            catch CocoaError.fileNoSuchFile { }
+            lock.withLock {
+                entries.removeAll()
+                oldestIndex = 0
+                needsWrite = false
+            }
+        }
     }
 
     public func export() -> String {
@@ -77,27 +100,59 @@ public final class DiagnosticLog: @unchecked Sendable {
         return parts.string ?? "[URL]"
     }
 
+    private static let urlPattern = try? NSRegularExpression(pattern: #"https?://[^\s\"<>]+"#)
+    private static let secretPatterns = [
+        #"(?im)(authorization|cookie)["']?(\s*[=:]\s*)[^\r\n]+"#,
+        #"(?i)["']?(password|passwd|token|secret)["']?(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     public static func redact(_ text: String) -> String {
         var value = text
-        if let regex = try? NSRegularExpression(pattern: #"https?://[^\s\"<>]+"#) {
+        if let regex = urlPattern {
             for match in regex.matches(in: value, range: NSRange(value.startIndex..., in: value)).reversed() {
                 guard let range = Range(match.range, in: value), let url = URL(string: String(value[range])) else { continue }
                 value.replaceSubrange(range, with: safeURL(url))
             }
         }
-        for pattern in [
-            #"(?im)(authorization|cookie)["']?(\s*[=:]\s*)[^\r\n]+"#,
-            #"(?i)["']?(password|passwd|token|secret)["']?(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)"#
-        ] {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                value = regex.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: "$1$2[已隐藏]")
-            }
+        for regex in secretPatterns {
+            value = regex.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: "$1$2[已隐藏]")
         }
         return value
     }
 
-    private func persist() throws {
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(entries).write(to: fileURL, options: .atomic)
+    private func entriesInOrderLocked() -> [DiagnosticLogEntry] {
+        guard oldestIndex > 0 else { return entries }
+        return Array(entries[oldestIndex...] + entries[..<oldestIndex])
+    }
+
+    // Schedule from the first entry, so a continuous stream cannot postpone a batch indefinitely.
+    private func scheduleWriteLocked(after delay: DispatchTimeInterval, retryOnFailure: Bool) {
+        guard !writeScheduled else { return }
+        writeScheduled = true
+        writer.asyncAfter(deadline: .now() + delay) { [self] in
+            lock.withLock { writeScheduled = false }
+            do { try writePending() }
+            catch {
+                if retryOnFailure {
+                    lock.withLock { scheduleWriteLocked(after: .seconds(2), retryOnFailure: false) }
+                }
+            }
+        }
+    }
+
+    private func writePending() throws {
+        let pending = lock.withLock { () -> [DiagnosticLogEntry]? in
+            guard needsWrite else { return nil }
+            needsWrite = false
+            return entriesInOrderLocked()
+        }
+        guard let pending else { return }
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(pending).write(to: fileURL, options: .atomic)
+        } catch {
+            lock.withLock { needsWrite = true }
+            throw error
+        }
     }
 }
