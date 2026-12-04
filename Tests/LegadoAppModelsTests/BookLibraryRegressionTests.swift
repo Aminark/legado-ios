@@ -110,6 +110,20 @@ struct BookLibraryRegressionTests {
         #expect(model.errorMessage != nil)
     }
 
+    @Test func cancelledCustomCoverUpdateDoesNotMutateTheShelf() async {
+        let (book, _) = fixture()
+        let repository = InMemoryBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        let saving = Task { @MainActor in
+            await model.updateCustomCover(for: book, url: "data:image/jpeg;base64,new")
+        }
+        saving.cancel()
+        #expect(!(await saving.value))
+        #expect(model.books == [book])
+        #expect(await repository.load() == [book])
+    }
+
     @Test func customCoverUpdateDoesNotInsertUnshelvedPreview() async {
         let (book, _) = fixture()
         let repository = InMemoryBookRepository()

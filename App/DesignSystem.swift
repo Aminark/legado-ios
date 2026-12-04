@@ -317,7 +317,7 @@ private final class BookCoverCache: @unchecked Sendable {
             data = await Task.detached(priority: .userInitiated) {
                 Data(base64Encoded: encoded, options: .ignoreUnknownCharacters)
             }.value
-        } else if let url = URL(string: remoteURL), url.isFileURL {
+        } else if let url = URL(string: remoteURL), url.isFileURL, source == nil {
             if let cached = shared.image(forKey: key) { return cached }
             data = await Task.detached(priority: .userInitiated) { try? Data(contentsOf: url) }.value
         } else {

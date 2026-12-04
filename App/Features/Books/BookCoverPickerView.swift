@@ -21,8 +21,20 @@ private enum BookCoverImageError: LocalizedError {
 }
 
 enum BookCoverImageStore {
+    nonisolated static let maximumImageBytes = 32 * 1_024 * 1_024
+
+    nonisolated static func inlineImageData(from address: String) throws -> Data? {
+        guard address.hasPrefix("data:image/") else { return nil }
+        guard let comma = address.firstIndex(of: ","),
+              let data = Data(base64Encoded: String(address[address.index(after: comma)...]), options: .ignoreUnknownCharacters) else {
+            throw BookCoverImageError.invalidImage
+        }
+        return data
+    }
+
     nonisolated static func dataURL(from data: Data) throws -> String {
-        guard !data.isEmpty, data.count <= 32 * 1_024 * 1_024 else { throw BookCoverImageError.tooLarge }
+        try Task.checkCancellation()
+        guard !data.isEmpty, data.count <= maximumImageBytes else { throw BookCoverImageError.tooLarge }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let type = CGImageSourceGetType(source) as String?,
               UTType(type)?.conforms(to: .image) == true,
@@ -34,6 +46,7 @@ enum BookCoverImageStore {
               ] as CFDictionary) else {
             throw BookCoverImageError.invalidImage
         }
+        try Task.checkCancellation()
         let compressed = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(compressed, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw BookCoverImageError.encodeFailed
@@ -83,7 +96,10 @@ final class BookCoverSearchModel: ObservableObject {
         var seen = Set<[String]>()
         // Ordinary search merges editions by title/author. Cover selection must
         // retain each source's edition, including different covers of one book.
-        return outcomes.flatMap(\.books).filter { seen.insert([$0.origin, $0.bookURL]).inserted }
+        return outcomes.flatMap(\.books).filter { book in
+            guard book.coverURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return false }
+            return seen.insert([book.origin, book.bookURL]).inserted
+        }
     }
 
     func cancel() {
@@ -107,6 +123,8 @@ struct BookCoverPickerView: View {
     @State private var keyword: String
     @State private var scope: SourceScope
     @State private var isSaving = false
+    @State private var isActive = false
+    @State private var selectionTask: Task<Void, Never>?
     @State private var errorMessage: String?
     let book: Book
 
@@ -142,7 +160,7 @@ struct BookCoverPickerView: View {
                 }
                 if book.customCoverUrl != nil {
                     Button("恢复书源封面", systemImage: "arrow.uturn.backward", role: .destructive) {
-                        Task { await restoreSourceCover() }
+                        beginSelection { try await restoreSourceCover() }
                     }
                     .disabled(isSaving)
                 }
@@ -150,7 +168,7 @@ struct BookCoverPickerView: View {
 
             Section("选择本地图片") {
                 ReadingPhotoPicker { data in
-                    Task { await saveImage(data) }
+                    beginSelection { try await persistImage(data) }
                 } onError: { error in
                     errorMessage = error.localizedDescription
                 } label: {
@@ -208,7 +226,7 @@ struct BookCoverPickerView: View {
                 Section("搜索结果（\(choices.count)）") {
                     ForEach(choices, id: \.coverChoiceID) { result in
                         Button {
-                            Task { await select(result) }
+                            beginSelection { try await select(result) }
                         } label: {
                             HStack(spacing: 12) {
                                 BookCoverArtwork(title: result.name, author: result.author, remoteURL: result.coverURL,
@@ -250,7 +268,12 @@ struct BookCoverPickerView: View {
             if scope == .bookSource, originalSource == nil { scope = .otherSources }
             runSearch()
         }
-        .onDisappear { search.cancel() }
+        .onAppear { isActive = true }
+        .onDisappear {
+            isActive = false
+            search.cancel()
+            selectionTask?.cancel()
+        }
         .interactiveDismissDisabled(isSaving)
     }
 
@@ -258,69 +281,74 @@ struct BookCoverPickerView: View {
         search.search(keyword: keyword, sources: availableSources)
     }
 
+    private func beginSelection(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard isActive, !isSaving else { return }
+        isSaving = true
+        errorMessage = nil
+        selectionTask = Task { @MainActor in
+            defer { isSaving = false; selectionTask = nil }
+            do {
+                try Task.checkCancellation()
+                try await operation()
+                try Task.checkCancellation()
+                dismiss()
+            } catch where Task.isCancelled {
+                // Leaving the picker must not apply a late download or decode.
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func pickImageFile() {
         ReadingDocumentPickerPresenter.present(contentTypes: [.image], allowsMultipleSelection: false) { files in
             guard let file = files.first else { return }
-            Task { @MainActor in
-                do {
-                    let data = try await Task.detached(priority: .utility) { try file.readData() }.value
-                    await saveImage(data)
-                } catch {
-                    errorMessage = error.localizedDescription
+            beginSelection {
+                let reading = Task.detached(priority: .utility) {
+                    try file.readData(maximumSize: BookCoverImageStore.maximumImageBytes)
                 }
+                let data = try await withTaskCancellationHandler { try await reading.value } onCancel: { reading.cancel() }
+                try await persistImage(data)
             }
         }
     }
 
-    private func select(_ result: SearchBook) async {
-        guard !isSaving else { return }
+    private func select(_ result: SearchBook) async throws {
         guard let address = result.coverURL,
               let source = sourceLibrary.source(id: result.origin) else {
-            errorMessage = "无法读取所选书源的封面地址。"
+            throw LocalizedErrorMessage(message: "无法读取所选书源的封面地址。")
+        }
+        if address.hasPrefix("data:image/") {
+            let decoding = Task.detached(priority: .utility) {
+                try Task.checkCancellation()
+                return try BookCoverImageStore.inlineImageData(from: address)
+            }
+            let data = try await withTaskCancellationHandler { try await decoding.value } onCancel: { decoding.cancel() }
+            guard let data else { throw BookCoverImageError.invalidImage }
+            try await persistImage(data)
             return
         }
-        isSaving = true
-        defer { isSaving = false }
-        do {
-            let request = try await LegadoURLBuilder().coverRequest(address, source: source, bookURL: result.bookURL)
-            let response = try await URLSessionHTTPTransport.shared.data(for: request)
-            guard (200..<300).contains(response.statusCode) else {
-                throw URLError(.badServerResponse)
-            }
-            try await persistImage(response.data)
-        } catch {
-            errorMessage = "封面下载失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func saveImage(_ data: Data) async {
-        guard !isSaving else { return }
-        isSaving = true
-        defer { isSaving = false }
-        do { try await persistImage(data) }
-        catch { errorMessage = error.localizedDescription }
+        let request = try await LegadoURLBuilder().coverRequest(address, source: source, bookURL: result.bookURL)
+        let response = try await URLSessionHTTPTransport.shared.data(for: request)
+        guard (200..<300).contains(response.statusCode) else { throw URLError(.badServerResponse) }
+        try await persistImage(response.data)
     }
 
     private func persistImage(_ data: Data) async throws {
-        let reference = try await Task.detached(priority: .utility) {
-            try BookCoverImageStore.dataURL(from: data)
-        }.value
+        try Task.checkCancellation()
+        let processing = Task.detached(priority: .utility) { try BookCoverImageStore.dataURL(from: data) }
+        let reference = try await withTaskCancellationHandler { try await processing.value } onCancel: { processing.cancel() }
+        try Task.checkCancellation()
         guard await library.updateCustomCover(for: book, url: reference) else {
             throw LocalizedErrorMessage(message: library.errorMessage ?? "书籍已不在书架，封面未保存。")
         }
-        errorMessage = nil
-        dismiss()
     }
 
-    private func restoreSourceCover() async {
-        guard !isSaving else { return }
-        isSaving = true
-        defer { isSaving = false }
+    private func restoreSourceCover() async throws {
+        try Task.checkCancellation()
         guard await library.updateCustomCover(for: book, url: nil) else {
-            errorMessage = library.errorMessage ?? "书籍已不在书架，无法恢复书源封面。"
-            return
+            throw LocalizedErrorMessage(message: library.errorMessage ?? "书籍已不在书架，无法恢复书源封面。")
         }
-        dismiss()
     }
 }
 

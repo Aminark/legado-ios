@@ -224,6 +224,8 @@ final class BookLibraryModel: ObservableObject {
     func updateCustomCover(for book: Book, url: String?) async -> Bool {
         await waitForSourceSwitch()
         _ = await bookSaveTask?.value
+        await waitForSourceSwitch()
+        guard !Task.isCancelled else { return false }
         guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else {
             return false
         }
