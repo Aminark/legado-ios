@@ -250,12 +250,13 @@ struct OfflineSpeechModelControls: View {
                     }
                 }
             case .downloading(let bytes):
-                let total = OfflineSpeechSynthesizer.downloadByteCount
-                let percentage = bytes * 100 / total
-                ProgressView(value: Double(bytes), total: Double(total)) {
-                    Text("正在下载 MeloTTS")
+                let total = max(OfflineSpeechSynthesizer.downloadByteCount, 1)
+                let clamped = min(max(bytes, 0), total)
+                let percentage = clamped * 100 / total
+                ProgressView(value: Double(clamped), total: Double(total)) {
+                    Text(clamped == 0 ? "正在连接离线语音服务器…" : "正在下载 MeloTTS")
                 } currentValueLabel: {
-                    Text("\(percentage)% · \(bytes / 1_000_000) / \(total / 1_000_000) MB")
+                    Text(String(format: "%lld%% · %.1f / %.1f MB", percentage, Double(clamped) / 1_000_000, Double(total) / 1_000_000))
                         .monospacedDigit()
                 }
                 .progressViewStyle(.linear)
