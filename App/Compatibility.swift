@@ -298,12 +298,26 @@ final class SecurityScopedImportURL: @unchecked Sendable {
         return (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
     }
 
-    func readData() throws -> Data {
+    func readData(maximumSize: Int? = nil) throws -> Data {
         var coordinationError: NSError?
         var readResult: Result<Data, Error>?
         let coordinator = NSFileCoordinator()
         coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
-            readResult = Result { try Data(contentsOf: coordinatedURL) }
+            readResult = Result {
+                guard let maximumSize else { return try Data(contentsOf: coordinatedURL) }
+                guard maximumSize >= 0 else { throw CocoaError(.fileReadTooLarge) }
+                let handle = try FileHandle(forReadingFrom: coordinatedURL)
+                defer { try? handle.close() }
+                var data = Data()
+                while true {
+                    try Task.checkCancellation()
+                    let remaining = maximumSize - data.count
+                    let chunk = try handle.read(upToCount: min(remaining, 1_048_575) + 1) ?? Data()
+                    if chunk.isEmpty { return data }
+                    guard chunk.count <= remaining else { throw CocoaError(.fileReadTooLarge) }
+                    data.append(chunk)
+                }
+            }
         }
         if let coordinationError { throw coordinationError }
         guard let readResult else { throw CocoaError(.fileReadUnknown) }
