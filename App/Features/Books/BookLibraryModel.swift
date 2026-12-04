@@ -221,6 +221,18 @@ final class BookLibraryModel: ObservableObject {
     }
 
     @discardableResult
+    func updateCustomCover(for book: Book, url: String?) async -> Bool {
+        await waitForSourceSwitch()
+        _ = await bookSaveTask?.value
+        guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else {
+            return false
+        }
+        var updated = books
+        updated[index].customCoverUrl = url
+        return await persist(updated)
+    }
+
+    @discardableResult
     func addOrUpdate(_ book: Book, chapters: [BookChapter] = []) async -> Bool {
         await waitForSourceSwitch()
         if chapters.isEmpty { return await saveBook(book, chapters: []) }
@@ -296,7 +308,9 @@ final class BookLibraryModel: ObservableObject {
             guard books.contains(where: { $0.bookUrl == oldBookURL }), !report.chapters.isEmpty else { return false }
             var updated = books.filter { $0.bookUrl == oldBookURL || $0.bookUrl != report.book.bookUrl }
             guard let index = updated.firstIndex(where: { $0.bookUrl == oldBookURL }) else { return false }
+            let customCover = updated[index].customCoverUrl
             updated[index] = report.book
+            updated[index].customCoverUrl = customCover
             let snapshot = updated
             let succeeded = await persist(snapshot) {
                 try await Self.writeBooksAndChapters(snapshot, chapters: report.chapters, bookURL: report.book.bookUrl,

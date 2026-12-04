@@ -9,6 +9,7 @@
 		DA1000000000000000000002 /* AppearanceContrastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000002; };
 		DA1000000000000000000001 /* DarkModeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000001; };
 		B10000000000000000000050 = {isa = PBXBuildFile; fileRef = B20000000000000000000050; };
+		E61000000000000000000002 /* BookCoverPickerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E62000000000000000000002 /* BookCoverPickerTests.swift */; };
 		B10000000000000000000030 /* ReaderScrollGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000030; };
 		B11000000000000000000030 /* ReaderSpeechControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B21000000000000000000030; };
 		BC1000000000000000000001 /* WebReaderBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC2000000000000000000001; };
@@ -46,6 +47,7 @@
 		A1000000000000000000000D /* SourceLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000E /* SourceLoginView.swift */; };
 		C7B100000000000000000003 /* SourceInteractionSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7F100000000000000000003 /* SourceInteractionSession.swift */; };
 		C7B100000000000000000002 /* SourceCredentialsForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7F100000000000000000002 /* SourceCredentialsForm.swift */; };
+		E61000000000000000000001 /* BookCoverPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E62000000000000000000001 /* BookCoverPickerView.swift */; };
 		A1000000000000000000000E /* LocalBookDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000F /* LocalBookDetailView.swift */; };
 		A1000000000000000000000F /* ReplaceRuleLibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010 /* ReplaceRuleLibraryModel.swift */; };
 		A10000000000000000000010 /* ReplaceRuleManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* ReplaceRuleManagementView.swift */; };
@@ -174,6 +176,7 @@
 		DA2000000000000000000001 /* DarkModeUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderUITests/DarkModeUITests.swift; sourceTree = SOURCE_ROOT; };
 		B20000000000000000000050 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderUITests/ReaderScrollGestureTests.swift; sourceTree = SOURCE_ROOT; };
 		B20000000000000000000051 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = LegadoReaderUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		E62000000000000000000002 /* BookCoverPickerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/BookCoverPickerTests.swift; sourceTree = SOURCE_ROOT; };
 		B20000000000000000000030 /* ReaderScrollGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/ReaderScrollGeometryTests.swift; sourceTree = SOURCE_ROOT; };
 		B21000000000000000000030 /* ReaderSpeechControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/ReaderSpeechControllerTests.swift; sourceTree = SOURCE_ROOT; };
 		BC2000000000000000000001 /* WebReaderBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/WebReaderBridgeTests.swift; sourceTree = SOURCE_ROOT; };
@@ -210,6 +213,7 @@
 		A2000000000000000000000E /* SourceLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceLoginView.swift; sourceTree = "<group>"; };
 		C7F100000000000000000003 /* SourceInteractionSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceInteractionSession.swift; sourceTree = "<group>"; };
 		C7F100000000000000000002 /* SourceCredentialsForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceCredentialsForm.swift; sourceTree = "<group>"; };
+		E62000000000000000000001 /* BookCoverPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookCoverPickerView.swift; sourceTree = "<group>"; };
 		A2000000000000000000000F /* LocalBookDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBookDetailView.swift; sourceTree = "<group>"; };
 		A20000000000000000000010 /* ReplaceRuleLibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplaceRuleLibraryModel.swift; sourceTree = "<group>"; };
 		A20000000000000000000011 /* ReplaceRuleManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplaceRuleManagementView.swift; sourceTree = "<group>"; };
@@ -362,6 +366,7 @@
 				B20000000000000000000050 /* ReaderScrollGestureTests.swift */,
 				AA2200000000000000000009,
 				AA2200000000000000000010,
+				E62000000000000000000002 /* BookCoverPickerTests.swift */,
 				B20000000000000000000030 /* ReaderScrollGeometryTests.swift */,
 				B21000000000000000000030 /* ReaderSpeechControllerTests.swift */,
 				BC2000000000000000000001 /* WebReaderBridgeTests.swift */, ED2000000000000000000003 /* EPUBReaderIntegrationTests.swift */,
@@ -429,6 +434,7 @@
 				B20000000000000000000028 /* BookDetailViewModel.swift */,
 				B20000000000000000000027 /* BookshelfReadViewModel.swift */,
 				A20000000000000000000008 /* BookDetailView.swift */,
+				E62000000000000000000001 /* BookCoverPickerView.swift */,
 				A20000000000000000000015 /* SourceSwitchView.swift */,
 				A2000000000000000000000F /* LocalBookDetailView.swift */,
 			);
@@ -851,7 +857,7 @@
 
 /* Begin PBXSourcesBuildPhase section */
 		B30000000000000000000050 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000050, AA1100000000000000000009, AA1100000000000000000010, DA1000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
-		B30000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000030, B11000000000000000000030, BC1000000000000000000001, ED1000000000000000000003, DA1000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
+		B30000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (E61000000000000000000002 /* BookCoverPickerTests.swift in Sources */, B10000000000000000000030, B11000000000000000000030, BC1000000000000000000001, ED1000000000000000000003, DA1000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
 		D30000000000000000000002 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -908,6 +914,7 @@
 				A1000000000000000000000D /* SourceLoginView.swift in Sources */,
 				C7B100000000000000000003 /* SourceInteractionSession.swift in Sources */,
 				C7B100000000000000000002 /* SourceCredentialsForm.swift in Sources */,
+				E61000000000000000000001 /* BookCoverPickerView.swift in Sources */,
 				A1000000000000000000000E /* LocalBookDetailView.swift in Sources */,
 				A1000000000000000000000F /* ReplaceRuleLibraryModel.swift in Sources */,
 				A10000000000000000000010 /* ReplaceRuleManagementView.swift in Sources */,

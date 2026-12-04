@@ -513,6 +513,7 @@ private struct BookshelfBookLink: View {
     let grid: Bool
     let open: () -> Void
     @State private var showsGroupSelector = false
+    @State private var showsCoverPicker = false
 
     private var source: BookSource? { sources.source(id: book.origin) }
 
@@ -530,12 +531,20 @@ private struct BookshelfBookLink: View {
                 Label("书籍信息", systemImage: "info.circle")
             }
             Button("移至分组", systemImage: "rectangle.3.group") { showsGroupSelector = true }
+            Button("更换封面", systemImage: "photo") { showsCoverPicker = true }
             Button("移出书架", systemImage: "trash", role: .destructive) {
                 Task { await library.remove(bookURL: book.bookUrl) }
             }
         }
         .sheet(isPresented: $showsGroupSelector) {
             BookGroupSelectView(book: book).environmentObject(library)
+        }
+        .sheet(isPresented: $showsCoverPicker) {
+            ReadingNavigationStack {
+                BookCoverPickerView(book: book)
+                    .environmentObject(library)
+                    .environmentObject(sources)
+            }
         }
     }
 }
@@ -550,7 +559,7 @@ private struct BookshelfGridItem: View {
                 BookCoverArtwork(
                     title: book.name,
                     author: book.author,
-                    remoteURL: book.coverUrl, source: source, bookURL: book.bookUrl,
+                    remoteURL: book.customCoverUrl ?? book.coverUrl, source: source, bookURL: book.bookUrl,
                     width: geometry.size.width,
                     height: geometry.size.height
                 )
@@ -640,7 +649,7 @@ private struct ContinueReadingCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if !dynamicTypeSize.isAccessibilitySize {
-                BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.coverUrl, source: source, bookURL: book.bookUrl, width: 94, height: 140)
+                BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.customCoverUrl ?? book.coverUrl, source: source, bookURL: book.bookUrl, width: 94, height: 140)
             }
         }
         .padding(20)
@@ -969,7 +978,7 @@ private struct BookshelfRow: View {
             BookCoverArtwork(
                 title: book.name,
                 author: book.author,
-                remoteURL: book.coverUrl, source: source, bookURL: book.bookUrl,
+                remoteURL: book.customCoverUrl ?? book.coverUrl, source: source, bookURL: book.bookUrl,
                 width: compact ? 40 : coverWidth,
                 height: compact ? 56 : coverWidth * 1.42
             )

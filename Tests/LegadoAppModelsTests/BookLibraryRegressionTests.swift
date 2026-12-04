@@ -55,6 +55,70 @@ struct BookLibraryRegressionTests {
         #expect(await repository.load() == [switched])
     }
 
+    @Test func customCoverPersistsAcrossReloadAndCanBeRestoredToSourceCover() async throws {
+        let (book, _) = fixture()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("books.sqlite")
+        let repository = SQLiteBookRepository(database: try LegadoDatabase(url: databaseURL))
+        try await repository.save([book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        let selectedCover = "data:image/jpeg;base64,AA=="
+        #expect(await model.updateCustomCover(for: book, url: selectedCover))
+        #expect(model.books.first?.customCoverUrl == selectedCover)
+        #expect(try await repository.load().first?.customCoverUrl == selectedCover)
+
+        let reopenedRepository = SQLiteBookRepository(database: try LegadoDatabase(url: databaseURL))
+        let restored = BookLibraryModel(repository: reopenedRepository, chapterRepository: InMemoryBookChapterRepository())
+        await restored.load()
+        #expect(restored.books.first?.customCoverUrl == selectedCover)
+        #expect(await restored.updateCustomCover(for: book, url: nil))
+        #expect(try await reopenedRepository.load().first?.customCoverUrl == nil)
+    }
+
+    @Test(arguments: [false, true]) func sourceSwitchKeepsLatestCustomCoverInsteadOfPreparedSnapshot(restoresSourceCover: Bool) async {
+        var (book, chapters) = fixture()
+        book.customCoverUrl = "data:image/jpeg;base64,old"
+        let repository = InMemoryBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        let selectedCover = restoresSourceCover ? nil : "data:image/jpeg;base64,new"
+        #expect(await model.updateCustomCover(for: book, url: selectedCover))
+        var replacement = book
+        replacement.bookUrl += "/new-source"
+        replacement.origin = "new-source"
+        let replacementChapters = chapters.map { chapter in
+            var value = chapter
+            value.bookUrl = replacement.bookUrl
+            return value
+        }
+        let report = BookSourceSwitchReport(book: replacement, chapters: replacementChapters, exactChapterMatch: true)
+
+        #expect(await model.commitSourceSwitch(oldBookURL: book.bookUrl, report: report))
+        #expect(model.books.first?.customCoverUrl == selectedCover)
+        #expect(await repository.load().first?.customCoverUrl == selectedCover)
+    }
+
+    @Test func customCoverSaveFailureKeepsThePreviousShelfRecord() async {
+        let (book, _) = fixture()
+        let repository = FailingBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        #expect(!(await model.updateCustomCover(for: book, url: "data:image/jpeg;base64,new")))
+        #expect(model.books == [book])
+        #expect(model.errorMessage != nil)
+    }
+
+    @Test func customCoverUpdateDoesNotInsertUnshelvedPreview() async {
+        let (book, _) = fixture()
+        let repository = InMemoryBookRepository()
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        #expect(!(await model.updateCustomCover(for: book, url: "data:image/jpeg;base64,AA==")))
+        #expect(await repository.load().isEmpty)
+    }
+
     @Test func togglingUpdatesDoesNotShelvePreviewOrOverwriteCurrentMetadata() async {
         let (book, _) = fixture()
         let repository = InMemoryBookRepository()

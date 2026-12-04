@@ -164,7 +164,7 @@ struct BookDetailView: View {
                 BookCoverArtwork(
                     title: model.book.name,
                     author: model.book.author,
-                    remoteURL: model.book.coverUrl, source: model.source, bookURL: model.book.bookUrl,
+                    remoteURL: model.book.customCoverUrl ?? model.book.coverUrl, source: model.source, bookURL: model.book.bookUrl,
                     width: 88,
                     height: 126
                 )
