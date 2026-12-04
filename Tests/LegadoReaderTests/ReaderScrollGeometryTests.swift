@@ -95,6 +95,53 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, pages[pages.count - 2].offset, accuracy: 0.5)
     }
 
+    func testOnlyCoverAndCurlUseTheWholeWindowCanvasWithoutResizingTextView() throws {
+        for size in [CGSize(width: 430, height: 850), CGSize(width: 850, height: 430), CGSize(width: 1024, height: 1366)] {
+            for style in [0, 1, 2] {
+                let text = String(repeating: "全屏翻页保留正文原有分页，但动画纸张延伸到阅读窗口边缘。\n", count: 180)
+                let reader = pagedReader(text: text, title: "全屏动画", animation: style)
+                let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+                let host = UIHostingController(rootView: reader.frame(maxWidth: 760).padding(.vertical, 30))
+                window.rootViewController = host
+                window.makeKeyAndVisible()
+                host.view.layoutIfNeeded()
+                defer { window.isHidden = true }
+
+                let view = try XCTUnwrap(findTextView(host.view))
+                let originalBounds = view.bounds
+                let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+                defer { coordinator.invalidate() }
+                XCTAssertGreaterThan(ReaderTextPage.layout(in: view, height: originalBounds.height - 32).count, 1)
+
+                coordinator.turnPage(1)
+
+                let overlay = try XCTUnwrap(findPageTurnView(in: window))
+                let expectedHost: UIView? = style == 1 ? view.superview : window
+                XCTAssertTrue(overlay.superview === expectedHost)
+                let expectedFrame = style == 1 ? view.convert(view.bounds, to: try XCTUnwrap(view.superview)) : window.bounds
+                XCTAssertEqual(overlay.frame, expectedFrame)
+                XCTAssertFalse(overlay.isUserInteractionEnabled)
+                XCTAssertEqual(view.bounds, originalBounds, "Full-screen animation must not reflow or resize the text view")
+                let pageImage = try XCTUnwrap(findImageView(in: overlay)?.image)
+                XCTAssertEqual(pageImage.size, expectedFrame.size, "The moving page itself must match the mode's canvas")
+                let bitmap = try XCTUnwrap(pageImage.cgImage)
+                XCTAssertLessThanOrEqual(bitmap.width * bitmap.height, 6_000_000)
+
+                coordinator.cancelTurn()
+                XCTAssertNil(findPageTurnView(in: window))
+                XCTAssertEqual(view.bounds, originalBounds, "Cancelling must not commit a reading position")
+
+                if style != 1 {
+                    coordinator.turnPage(1)
+                    XCTAssertNotNil(findPageTurnView(in: window))
+                    window.frame.size = CGSize(width: size.height, height: size.width)
+                    coordinator.cancelTurnIfGeometryChanged(in: view)
+                    XCTAssertNil(findPageTurnView(in: window), "A rotated or resized window must discard the old canvas")
+                }
+            }
+        }
+    }
+
     func testSinglePageAutoReadWaitsAFullIntervalAfterRestart() {
         var completions = 0
         let reader = pagedReader(text: "短章", title: "", onReachedEnd: { _ in completions += 1 })
@@ -124,8 +171,9 @@ final class ReaderPagingGeometryTests: XCTestCase {
             context.fill(swatch)
         }
         let coordinator = reader.makeCoordinator()
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 100))
-        let view = UITextView(frame: window.bounds)
+        defer { coordinator.invalidate() }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 160))
+        let view = UITextView(frame: CGRect(x: 20, y: 30, width: 160, height: 100))
         window.addSubview(view)
         view.text = reader.text
         view.font = .systemFont(ofSize: 20)
@@ -137,7 +185,9 @@ final class ReaderPagingGeometryTests: XCTestCase {
         coordinator.updateAutoRead(isRunning: true, isPaused: false, secondsPerScreen: 1)
         coordinator.advancePagedAutoRead(in: view, elapsed: 0.25)
         XCTAssertEqual(view.contentOffset.y, 0, accuracy: 0.5)
-        let image = try XCTUnwrap(view.subviews.compactMap { ($0 as? UIImageView)?.image?.cgImage }.last)
+        let preview = try XCTUnwrap(view.subviews.compactMap { ($0 as? UIImageView)?.image }.last)
+        XCTAssertEqual(preview.size, view.bounds.size, "Auto-read must retain its text-viewport-sized reveal image")
+        let image = try XCTUnwrap(preview.cgImage)
         var pixel = [UInt8](repeating: 0, count: 4)
         CIContext().render(CIImage(cgImage: image), toBitmap: &pixel, rowBytes: 4,
                            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
@@ -372,6 +422,14 @@ final class ReaderPagingGeometryTests: XCTestCase {
         let mask = try XCTUnwrap((view.layer.mask as? CAShapeLayer)?.path?.boundingBoxOfPath)
         XCTAssertEqual(mask.minY, view.textContainerInset.top + page.offset, accuracy: 0.5)
         XCTAssertEqual(mask.height, page.height, accuracy: 0.5)
+    }
+
+    private func findPageTurnView(in view: UIView) -> ReaderPageTurnView? {
+        (view as? ReaderPageTurnView) ?? view.subviews.lazy.compactMap { self.findPageTurnView(in: $0) }.first
+    }
+
+    private func findImageView(in view: UIView) -> UIImageView? {
+        (view as? UIImageView) ?? view.subviews.lazy.compactMap { self.findImageView(in: $0) }.first
     }
 
     private func findTextView(_ view: UIView) -> UITextView? {
