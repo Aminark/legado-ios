@@ -37,10 +37,13 @@ final class ReaderPageTurnView: UIView {
         underneath = UIImageView(image: base)
         curl = style == .curl ? ReaderPaperCurl(front: front, base: base, paper: paper) : nil
         super.init(frame: frame)
+        isOpaque = true
         clipsToBounds = true
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true
+        underneath.isOpaque = true
         underneath.frame = bounds
+        leaf.isOpaque = true
         leaf.frame = bounds
         leaf.clipsToBounds = false
         addSubview(underneath)
@@ -54,6 +57,7 @@ final class ReaderPageTurnView: UIView {
         }
         if let curl {
             curl.frame = bounds
+            curl.isHidden = true
             addSubview(curl)
         }
         update(progress: 0)
@@ -141,16 +145,20 @@ private final class ReaderPaperCurl: UIView, MTKViewDelegate {
         extent = image.extent
         if let device = Self.device, Self.queue != nil {
             let surface = MTKView(frame: CGRect(origin: .zero, size: front.size), device: device)
+            surface.isOpaque = true
+            surface.backgroundColor = paper
             surface.framebufferOnly = false
             surface.isPaused = true
             surface.autoResizeDrawable = false
             surface.drawableSize = extent.size
             surface.isUserInteractionEnabled = false
+            (surface.layer as? CAMetalLayer)?.presentsWithTransaction = true
             self.surface = surface
         } else {
             surface = nil
         }
         super.init(frame: CGRect(origin: .zero, size: front.size))
+        isOpaque = true
         filter.inputImage = image
         filter.targetImage = CIImage(cgImage: baseCG)
         let tint = CIImage(color: CIColor(color: paper.withAlphaComponent(0.82)))
@@ -183,13 +191,24 @@ private final class ReaderPaperCurl: UIView, MTKViewDelegate {
         }
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        surface?.frame = bounds
+    }
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
         guard let frame = filter.outputImage, let drawable = view.currentDrawable,
               let buffer = Self.queue?.makeCommandBuffer() else { return }
         Self.context.render(frame, to: drawable.texture, commandBuffer: buffer, bounds: extent, colorSpace: Self.colorSpace)
-        buffer.present(drawable)
-        buffer.commit()
+        if (view.layer as? CAMetalLayer)?.presentsWithTransaction == true {
+            buffer.commit()
+            buffer.waitUntilScheduled()
+            drawable.present()
+        } else {
+            buffer.present(drawable)
+            buffer.commit()
+        }
     }
 }

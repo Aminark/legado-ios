@@ -166,6 +166,96 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertNil(removed)
     }
 
+    func testAnimatedPageTurnMatchesLiveTextWeightAndCommitsBeforeRemovingOverlay() async throws {
+        let text = String(repeating: "一个红色的光团在他的手心诞生，就在下一刻光明大放。剧烈的强光辐冲四面八方。\n", count: 80)
+        let paperSwatch = UIGraphicsImageRenderer(bounds: CGRect(x: 0, y: 0, width: 16, height: 16)).image { ctx in
+            UIColor(red: 0.94, green: 0.96, blue: 0.98, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+        for (style, usesPaperImage) in [(0, false), (1, false), (2, false), (2, true)] {
+            var reader = pagedReader(text: text, title: "第一章", animation: style, fontSize: 22)
+            reader.paperColor = .white
+            if usesPaperImage {
+                reader.paperImage = paperSwatch
+            }
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            let host = UIHostingController(rootView: reader)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            host.view.layoutIfNeeded()
+            await Task.yield()
+
+            let view = try XCTUnwrap(findTextView(host.view))
+            if usesPaperImage {
+                view.backgroundColor = .clear
+                view.isOpaque = false
+            }
+            let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+            defer { coordinator.invalidate() }
+            let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+            XCTAssertGreaterThan(pages.count, 2)
+
+            // Snapshot scale must stay at native display scale even for curl.
+            let snapshot = coordinator.pageImage(pages[0], in: view)
+            let expectedScale = min(max(view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : UIScreen.main.scale, 1), 3)
+            XCTAssertEqual(snapshot.scale, expectedScale, accuracy: 0.01)
+
+            // Compare stroke density between live UITextView and rendered snapshot
+            // so turning a page does not thicken or thin the font weight.
+            let format = UIGraphicsImageRendererFormat(for: view.traitCollection)
+            format.opaque = true
+            format.preferredRange = .standard
+            format.scale = expectedScale
+            let live = UIGraphicsImageRenderer(bounds: view.bounds, format: format).image { ctx in
+                if usesPaperImage {
+                    paperSwatch.draw(in: view.bounds)
+                } else {
+                    UIColor.white.setFill()
+                    ctx.fill(view.bounds)
+                }
+                view.layer.render(in: ctx.cgContext)
+            }
+            let liveInk = try XCTUnwrap(darkPixelRatio(in: live))
+            let snapInk = try XCTUnwrap(darkPixelRatio(in: snapshot))
+            XCTAssertGreaterThan(liveInk, 0.01)
+            XCTAssertEqual(snapInk, liveInk, accuracy: liveInk * 0.015,
+                           "Style \(style) (paperImage=\(usesPaperImage)) snapshot ink density (\(snapInk)) drifted from live UITextView (\(liveInk))")
+
+            // Starting a committed turn must immediately move the live UITextView
+            // to the target offset underneath the turn overlay so tiles render before
+            // the overlay is dismissed.
+            coordinator.turnPage(1)
+            XCTAssertEqual(view.contentOffset.y, pages[1].offset, accuracy: 0.5)
+            let overlay = try XCTUnwrap(view.superview?.subviews.first { $0 is ReaderPageTurnView } as? ReaderPageTurnView)
+            overlay.update(progress: 0.5)
+        }
+    }
+
+    private func darkPixelRatio(in image: UIImage) -> Double? {
+        guard let cg = image.cgImage else { return nil }
+        let width = cg.width
+        let height = cg.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var dark = 0
+        let total = width * height
+        for idx in stride(from: 0, to: pixels.count, by: 4) {
+            let luma = 0.299 * Double(pixels[idx]) + 0.587 * Double(pixels[idx + 1]) + 0.114 * Double(pixels[idx + 2])
+            if luma < 128 { dark += 1 }
+        }
+        return Double(dark) / Double(max(total, 1))
+    }
+
     func testScrollSpeechRangeUsesWholeChapterWithoutAViewport() {
         let reader = pagedReader(text: "新章节🙂", title: "标题", animation: 3)
         XCTAssertEqual(reader.speechPageRanges(viewport: .zero), [NSRange(location: 0, length: reader.text.utf16.count)])
