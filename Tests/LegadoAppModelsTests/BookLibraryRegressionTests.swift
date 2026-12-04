@@ -17,6 +17,39 @@ struct BookLibraryRegressionTests {
         return (book, chapters)
     }
 
+    @Test func customCoverPersistsWithoutReplacingSourceOrReadingProgress() async {
+        var (book, chapters) = fixture()
+        book.coverUrl = "/original.jpg"
+        let repository = InMemoryBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        await model.updateProgress(for: book, chapter: chapters[1], position: 42)
+        var expected = model.books[0]
+        let cover = "data:image/jpeg;base64,Y292ZXI="
+        expected.customCoverUrl = cover
+        #expect(await model.setCustomCover(cover, for: book))
+        await model.load()
+        #expect(model.books == [expected])
+        #expect(model.books.first?.displayCoverURL == cover)
+        #expect(await model.setCustomCover(nil, for: book))
+        expected.customCoverUrl = nil
+        #expect(await repository.load() == [expected])
+        #expect(model.books.first?.displayCoverURL == book.coverUrl)
+    }
+
+    @Test func coverChangeRejectsStaleSourceAndRollsBackFailedWrite() async {
+        let (book, _) = fixture()
+        let model = BookLibraryModel(repository: FailingBookRepository(books: [book]), chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        var stale = book
+        stale.origin = "old"
+        #expect(await model.setCustomCover("cover", for: stale) == false)
+        #expect(model.errorMessage == nil)
+        #expect(await model.setCustomCover("cover", for: book) == false)
+        #expect(model.errorMessage != nil)
+        #expect(model.books == [book])
+    }
+
     @Test func readerSettingSavesOnlyChangedFieldAndKeepsCurrentMetadataAndProgress() async {
         let (snapshot, chapters) = fixture()
         var current = snapshot

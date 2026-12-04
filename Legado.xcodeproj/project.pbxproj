@@ -53,6 +53,7 @@
 		A10000000000000000000012 /* ReadingHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013 /* ReadingHistoryView.swift */; };
 		A10000000000000000000013 /* CacheManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000014 /* CacheManagementView.swift */; };
 		A10000000000000000000014 /* SourceSwitchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000015 /* SourceSwitchView.swift */; };
+		B30B01000000000000000001 /* BookCoverPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B30B02000000000000000001 /* BookCoverPicker.swift */; };
 		A10000000000000000000015 /* RSSLibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000016 /* RSSLibraryModel.swift */; };
 		A10000000000000000000016 /* RSSViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000017 /* RSSViews.swift */; };
 		A10000000000000000000017 /* RSSSourceEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000018 /* RSSSourceEditorView.swift */; };
@@ -157,6 +158,7 @@
         ED1000000000000000000002 /* Readium-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = ED2000000000000000000002; };
         ED1000000000000000000004 /* OfflineTTS-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = ED2000000000000000000004; };
         ED1000000000000000000003 /* EPUBReaderIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED2000000000000000000003; };
+        B30B01000000000000000002 /* BookCoverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B30B02000000000000000002; };
 		C01800000000000000000001 /* ChapterImages.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01700000000000000000001; };
 		C01800000000000000000002 /* ReaderComicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01700000000000000000002; };
 		D81000000000000000000001 /* ReaderPresentationStages.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000001 /* ReaderPresentationStages.swift */; };
@@ -217,6 +219,7 @@
 		A20000000000000000000013 /* ReadingHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingHistoryView.swift; sourceTree = "<group>"; };
 		A20000000000000000000014 /* CacheManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CacheManagementView.swift; sourceTree = "<group>"; };
 		A20000000000000000000015 /* SourceSwitchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceSwitchView.swift; sourceTree = "<group>"; };
+		B30B02000000000000000001 /* BookCoverPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookCoverPicker.swift; sourceTree = "<group>"; };
 		A20000000000000000000016 /* RSSLibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSLibraryModel.swift; sourceTree = "<group>"; };
 		A20000000000000000000017 /* RSSViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSViews.swift; sourceTree = "<group>"; };
 		A20000000000000000000018 /* RSSSourceEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSSourceEditorView.swift; sourceTree = "<group>"; };
@@ -318,6 +321,7 @@
         ED2000000000000000000002 /* Readium-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Readium-LICENSE.txt"; sourceTree = "<group>"; };
         ED2000000000000000000004 /* OfflineTTS-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "OfflineTTS-LICENSE.txt"; sourceTree = "<group>"; };
         ED2000000000000000000003 /* EPUBReaderIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/EPUBReaderIntegrationTests.swift; sourceTree = SOURCE_ROOT; };
+        B30B02000000000000000002 /* BookCoverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/BookCoverTests.swift; sourceTree = SOURCE_ROOT; };
 		C01700000000000000000001 /* ChapterImages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Book/ChapterImages.swift; sourceTree = SOURCE_ROOT; };
 		C01700000000000000000002 /* ReaderComicView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Reader/ReaderComicView.swift; sourceTree = SOURCE_ROOT; };
 		D82000000000000000000001 /* ReaderPresentationStages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPresentationStages.swift; sourceTree = "<group>"; };
@@ -365,6 +369,7 @@
 				B20000000000000000000030 /* ReaderScrollGeometryTests.swift */,
 				B21000000000000000000030 /* ReaderSpeechControllerTests.swift */,
 				BC2000000000000000000001 /* WebReaderBridgeTests.swift */, ED2000000000000000000003 /* EPUBReaderIntegrationTests.swift */,
+				B30B02000000000000000002 /* BookCoverTests.swift */,
 				DA2000000000000000000001 /* DarkModeUITests.swift */,
 				DA2000000000000000000002 /* AppearanceContrastTests.swift */,
 				A30000000000000000000001 /* App */,
@@ -430,6 +435,7 @@
 				B20000000000000000000027 /* BookshelfReadViewModel.swift */,
 				A20000000000000000000008 /* BookDetailView.swift */,
 				A20000000000000000000015 /* SourceSwitchView.swift */,
+				B30B02000000000000000001 /* BookCoverPicker.swift */,
 				A2000000000000000000000F /* LocalBookDetailView.swift */,
 			);
 			path = Features/Books;
@@ -851,7 +857,7 @@
 
 /* Begin PBXSourcesBuildPhase section */
 		B30000000000000000000050 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000050, AA1100000000000000000009, AA1100000000000000000010, DA1000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
-		B30000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000030, B11000000000000000000030, BC1000000000000000000001, ED1000000000000000000003, DA1000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
+		B30000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000030, B11000000000000000000030, BC1000000000000000000001, ED1000000000000000000003, B30B01000000000000000002, DA1000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
 		D30000000000000000000002 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -919,6 +925,7 @@
 				F11000000000000000000004 /* RuleImportInput.swift in Sources */,
 				A10000000000000000000013 /* CacheManagementView.swift in Sources */,
 				A10000000000000000000014 /* SourceSwitchView.swift in Sources */,
+				B30B01000000000000000001 /* BookCoverPicker.swift in Sources */,
 				A10000000000000000000015 /* RSSLibraryModel.swift in Sources */,
 				A10000000000000000000016 /* RSSViews.swift in Sources */,
 				A10000000000000000000017 /* RSSSourceEditorView.swift in Sources */,

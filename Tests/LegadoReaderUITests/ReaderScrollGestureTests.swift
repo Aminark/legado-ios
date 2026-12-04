@@ -140,6 +140,25 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["书库已恢复"].waitForExistence(timeout: 10))
     }
 
+    func testShelfCoverPickerOffersLocalAndSourceChoices() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-defaultHomePage", "bookshelf", "-bookshelfLayout", "grid3"]
+        app.launch()
+        let book = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND NOT label BEGINSWITH %@", "群星沉默时", "继续阅读")).firstMatch
+        XCTAssertTrue(book.waitForExistence(timeout: 15))
+        book.press(forDuration: 1)
+        app.buttons["更换封面"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["更换封面"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["从相册选择"].exists)
+        XCTAssertTrue(app.buttons["从文件选择"].exists)
+        XCTAssertEqual(app.textFields.firstMatch.value as? String, "群星沉默时")
+        XCTAssertTrue(app.buttons["搜索"].exists)
+        XCTAssertTrue(app.staticTexts["已有书源"].exists)
+        app.buttons["取消"].tap()
+        XCTAssertTrue(book.waitForExistence(timeout: 5))
+    }
+
     func testLibrarySearchAndDownloadScreensOpenFromShelf() {
         let app = XCUIApplication()
         app.launchArguments = ["-uiDemo", "-defaultHomePage", "bookshelf"]

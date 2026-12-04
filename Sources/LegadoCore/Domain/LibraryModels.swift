@@ -37,6 +37,11 @@ public struct Book: Codable, Hashable, Identifiable, Sendable {
 
     public var id: String { bookUrl }
 
+    public var displayCoverURL: String? {
+        if let customCoverUrl, !customCoverUrl.isEmpty { return customCoverUrl }
+        return coverUrl
+    }
+
     public init(bookUrl: String, name: String, author: String = "", origin: String = "local") {
         self.bookUrl = bookUrl
         tocUrl = ""

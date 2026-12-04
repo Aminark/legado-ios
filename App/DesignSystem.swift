@@ -288,7 +288,7 @@ struct ReadingProgressLine: View {
     }
 }
 
-private final class BookCoverCache: @unchecked Sendable {
+final class BookCoverCache: @unchecked Sendable {
     static let shared = BookCoverCache()
     private let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -305,6 +305,15 @@ private final class BookCoverCache: @unchecked Sendable {
         let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
             ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         cache.setObject(image, forKey: key as NSString, cost: max(cost, 1))
+    }
+
+    nonisolated static func thumbnail(_ source: CGImageSource?, maxPixelSize: Int) -> UIImage? {
+        guard let source, let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
     }
 
     nonisolated static func load(remoteURL: String, source: BookSource?, bookURL: String?, maxPixelSize: Int) async -> UIImage? {
@@ -335,15 +344,8 @@ private final class BookCoverCache: @unchecked Sendable {
         }
         guard let data, !data.isEmpty, !Task.isCancelled else { return nil }
         let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-            if let source = CGImageSourceCreateWithData(data as CFData, nil),
-               let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-               ] as CFDictionary) {
-                return UIImage(cgImage: thumbnail)
-            }
-            return UIImage(data: data)
+            thumbnail(CGImageSourceCreateWithData(data as CFData, nil), maxPixelSize: maxPixelSize)
+                ?? UIImage(data: data)
         }.value
         if let decoded {
             shared.store(decoded, forKey: key)

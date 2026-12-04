@@ -376,6 +376,14 @@ final class BookLibraryModel: ObservableObject {
         book.durChapterTime = progress.durChapterTime
     }
 
+    func setCustomCover(_ dataURL: String?, for book: Book) async -> Bool {
+        await waitForSourceSwitch()
+        guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else { return false }
+        var updated = books
+        updated[index].customCoverUrl = dataURL
+        return await persist(updated, progressBook: updated[index])
+    }
+
     func restoreLocalCover(for book: Book, dataURL: String) async {
         await waitForSourceSwitch()
         guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl }),
