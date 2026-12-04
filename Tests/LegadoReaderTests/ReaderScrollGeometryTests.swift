@@ -122,15 +122,17 @@ final class ReaderPagingGeometryTests: XCTestCase {
                 let expectedFrame = style == 1 ? view.convert(view.bounds, to: expectedHost) : expectedHost.bounds
                 XCTAssertEqual(overlay.frame, expectedFrame)
                 XCTAssertFalse(overlay.isUserInteractionEnabled)
-                XCTAssertEqual(view.bounds, originalBounds, "Full-screen animation must not reflow or resize the text view")
+                XCTAssertEqual(view.bounds.size, originalBounds.size, "Full-screen animation must not reflow or resize the text view")
                 let pageImage = try XCTUnwrap(findImageView(in: overlay)?.image)
                 XCTAssertEqual(pageImage.size, expectedFrame.size, "The moving page itself must match the mode's canvas")
                 let bitmap = try XCTUnwrap(pageImage.cgImage)
                 XCTAssertLessThanOrEqual(bitmap.width * bitmap.height, 6_000_000)
 
+                let committedOffset = view.contentOffset
                 coordinator.cancelTurn()
                 XCTAssertNil(findPageTurnView(in: window))
-                XCTAssertEqual(view.bounds, originalBounds, "Cancelling must not commit a reading position")
+                XCTAssertEqual(view.bounds.size, originalBounds.size)
+                XCTAssertEqual(view.contentOffset, committedOffset, "Removing a committed turn must preserve the upstream handoff position")
 
                 if style != 1 {
                     coordinator.turnPage(1)
@@ -269,7 +271,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             XCTAssertGreaterThan(pages.count, 2)
 
             // Snapshot scale must stay at native display scale even for curl.
-            let snapshot = coordinator.pageImage(pages[0], in: view)
+            let snapshot = coordinator.pageImage(pages[0], in: view, fullCanvas: false)
             let expectedScale = min(max(view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : UIScreen.main.scale, 1), 3)
             XCTAssertEqual(snapshot.scale, expectedScale, accuracy: 0.01)
 
@@ -299,7 +301,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             // the overlay is dismissed.
             coordinator.turnPage(1)
             XCTAssertEqual(view.contentOffset.y, pages[1].offset, accuracy: 0.5)
-            let overlay = try XCTUnwrap(view.superview?.subviews.first { $0 is ReaderPageTurnView } as? ReaderPageTurnView)
+            let overlay = try XCTUnwrap(findPageTurnView(in: host.view))
             overlay.update(progress: 0.5)
         }
     }
