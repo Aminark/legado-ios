@@ -95,7 +95,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, pages[pages.count - 2].offset, accuracy: 0.5)
     }
 
-    func testOnlyCoverAndCurlUseTheWholeWindowCanvasWithoutResizingTextView() throws {
+    func testOnlyCoverAndCurlUseTheWholeReaderCanvasWithoutResizingTextView() throws {
         for size in [CGSize(width: 430, height: 850), CGSize(width: 850, height: 430), CGSize(width: 1024, height: 1366)] {
             for style in [0, 1, 2] {
                 let text = String(repeating: "全屏翻页保留正文原有分页，但动画纸张延伸到阅读窗口边缘。\n", count: 180)
@@ -116,9 +116,10 @@ final class ReaderPagingGeometryTests: XCTestCase {
                 coordinator.turnPage(1)
 
                 let overlay = try XCTUnwrap(findPageTurnView(in: window))
-                let expectedHost: UIView? = style == 1 ? view.superview : window
+                let expectedHost = try XCTUnwrap(style == 1 ? view.superview : host.view)
                 XCTAssertTrue(overlay.superview === expectedHost)
-                let expectedFrame = style == 1 ? view.convert(view.bounds, to: try XCTUnwrap(view.superview)) : window.bounds
+                XCTAssertFalse(overlay.superview === window, "Animation must stay below unrelated window siblings and presented UI")
+                let expectedFrame = style == 1 ? view.convert(view.bounds, to: expectedHost) : expectedHost.bounds
                 XCTAssertEqual(overlay.frame, expectedFrame)
                 XCTAssertFalse(overlay.isUserInteractionEnabled)
                 XCTAssertEqual(view.bounds, originalBounds, "Full-screen animation must not reflow or resize the text view")
@@ -134,12 +135,33 @@ final class ReaderPagingGeometryTests: XCTestCase {
                 if style != 1 {
                     coordinator.turnPage(1)
                     XCTAssertNotNil(findPageTurnView(in: window))
-                    window.frame.size = CGSize(width: size.height, height: size.width)
+                    host.view.frame.size = CGSize(width: size.height, height: size.width)
                     coordinator.cancelTurnIfGeometryChanged(in: view)
-                    XCTAssertNil(findPageTurnView(in: window), "A rotated or resized window must discard the old canvas")
+                    XCTAssertNil(findPageTurnView(in: window), "A rotated or resized reader must discard the old canvas")
                 }
             }
         }
+    }
+
+    func testPageTurnCanvasUsesTheClosestReadingControllerInsideASharedWindow() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 1024, height: 800))
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        let reading = UIViewController()
+        root.addChild(reading)
+        reading.view.frame = CGRect(x: 300, y: 0, width: 724, height: 800)
+        root.view.addSubview(reading.view)
+        reading.didMove(toParent: root)
+        let text = UITextView(frame: CGRect(x: 20, y: 40, width: 684, height: 700))
+        reading.view.addSubview(text)
+        let unrelated = UIView(frame: window.bounds)
+        window.addSubview(unrelated)
+        defer { window.isHidden = true }
+
+        XCTAssertTrue(ReaderTextView.Coordinator.pageTurnCanvas(for: text) === reading.view)
+        XCTAssertFalse(ReaderTextView.Coordinator.pageTurnCanvas(for: text) === root.view)
+        XCTAssertFalse(ReaderTextView.Coordinator.pageTurnCanvas(for: text) === window)
     }
 
     func testSinglePageAutoReadWaitsAFullIntervalAfterRestart() {

@@ -1149,7 +1149,7 @@ struct ReaderTextView: UIViewRepresentable {
             guard let pending = chapterTurn else { return }
             chapterTurn = nil
             guard let style = parent.turnStyle, pending.index == parent.chapterIndex,
-                  (style == .slide ? view.bounds.size : view.window?.bounds.size) == pending.image.size else { return }
+                  (style == .slide ? view.bounds.size : Self.pageTurnCanvas(for: view)?.bounds.size) == pending.image.size else { return }
             let pages = pages(in: view)
             guard !pages.isEmpty else { return }
             showTurn(in: view, style: style, direction: pending.direction, touchHeight: pending.touchHeight,
@@ -1157,31 +1157,46 @@ struct ReaderTextView: UIViewRepresentable {
             settleTurn(commit: true, velocity: 0)
         }
 
+        /// Capture and animate only the reading presentation. Window siblings
+        /// (sheets, alerts and other columns) must never become page textures.
+        static func pageTurnCanvas(for view: UIView) -> UIView? {
+            guard view.window != nil else { return nil }
+            var responder = view.next
+            while let current = responder {
+                if let controller = current as? UIViewController,
+                   let canvas = controller.viewIfLoaded, view.isDescendant(of: canvas) {
+                    return canvas
+                }
+                responder = current.next
+            }
+            return nil
+        }
+
         private func canvasTouchHeight(_ height: CGFloat, in view: UITextView) -> CGFloat {
-            guard parent.turnStyle != .slide, let window = view.window else { return height }
+            guard parent.turnStyle != .slide, let canvas = Self.pageTurnCanvas(for: view) else { return height }
             let point = CGPoint(x: view.bounds.midX, y: view.bounds.minY + height * view.bounds.height)
-            return (view.convert(point, to: window).y - window.bounds.minY) / max(window.bounds.height, 1)
+            return (view.convert(point, to: canvas).y - canvas.bounds.minY) / max(canvas.bounds.height, 1)
         }
 
         private func showTurn(in view: UITextView, style: ReaderPageTurnStyle, direction: Int, touchHeight: CGFloat,
                               current: UIImage, target: UIImage) {
-            guard let window = view.window else { return }
-            let host: UIView = style == .slide ? (view.superview ?? window) : window
-            let frame = style == .slide ? view.convert(view.bounds, to: host) : window.bounds
+            guard let host = style == .slide ? view.superview : Self.pageTurnCanvas(for: view) else { return }
+            let frame = style == .slide ? view.convert(view.bounds, to: host) : host.bounds
             let overlay = ReaderPageTurnView(frame: frame, style: style, direction: direction,
                                              current: current, target: target, paper: parent.paperColor ?? parent.backgroundColor,
                                              touchHeight: canvasTouchHeight(touchHeight, in: view))
             if style == .slide { host.insertSubview(overlay, aboveSubview: view) }
             else { host.addSubview(overlay) }
             turnView = overlay
-            turnTextFrame = view.convert(view.bounds, to: window)
+            turnTextFrame = view.convert(view.bounds, to: host)
         }
 
         func cancelTurnIfGeometryChanged(in view: UITextView) {
             guard let turnView else { return }
-            guard let window = view.window,
-                  turnView.bounds.size == (parent.turnStyle == .slide ? view.bounds.size : window.bounds.size),
-                  turnTextFrame == view.convert(view.bounds, to: window) else {
+            guard let host = parent.turnStyle == .slide ? view.superview : Self.pageTurnCanvas(for: view),
+                  turnView.superview === host,
+                  turnView.frame == (parent.turnStyle == .slide ? view.convert(view.bounds, to: host) : host.bounds),
+                  turnTextFrame == view.convert(view.bounds, to: host) else {
                 cancelTurn()
                 chapterTurn = nil
                 return
@@ -1273,13 +1288,13 @@ struct ReaderTextView: UIViewRepresentable {
                        left: CGFloat? = nil, fullCanvas: Bool = true) -> UIImage {
             let manager = manager ?? view.layoutManager
             let usesFullCanvas = fullCanvas && parent.turnStyle != .slide
-            let window = usesFullCanvas ? view.window : nil
-            let canvasSize = window?.bounds.size ?? view.bounds.size
+            let canvas = usesFullCanvas ? Self.pageTurnCanvas(for: view) : nil
+            let canvasSize = canvas?.bounds.size ?? view.bounds.size
             let rect = CGRect(origin: .zero, size: canvasSize)
             let viewRect: CGRect
-            if let window {
-                viewRect = view.convert(view.bounds, to: window)
-                    .offsetBy(dx: -window.bounds.minX, dy: -window.bounds.minY)
+            if let canvas {
+                viewRect = view.convert(view.bounds, to: canvas)
+                    .offsetBy(dx: -canvas.bounds.minX, dy: -canvas.bounds.minY)
             } else {
                 viewRect = view.bounds.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
             }
@@ -1307,14 +1322,14 @@ struct ReaderTextView: UIViewRepresentable {
                     image.draw(in: CGRect(x: paperRect.midX - size.width / 2, y: paperRect.midY - size.height / 2,
                                           width: size.width, height: size.height))
                 }
-                if let window {
+                if let canvas {
                     // Keep the existing tips, safe-area background and iPad gutters
                     // on the moving sheet; only the TextKit page is replaced below.
                     context.cgContext.saveGState()
                     context.cgContext.addRect(rect)
                     context.cgContext.addRect(viewRect.intersection(rect))
                     context.cgContext.clip(using: .evenOdd)
-                    window.drawHierarchy(in: rect, afterScreenUpdates: false)
+                    canvas.drawHierarchy(in: rect, afterScreenUpdates: false)
                     context.cgContext.restoreGState()
                 }
                 let cg = context.cgContext
