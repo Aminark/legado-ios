@@ -46,7 +46,7 @@ public struct BookUpdateMerger: Sendable {
         }
         apply(\.bookUrl); apply(\.tocUrl); apply(\.origin); apply(\.originName)
         apply(\.name); apply(\.author); apply(\.kind); apply(\.customTag)
-        apply(\.coverUrl); apply(\.customCoverUrl); apply(\.intro); apply(\.customIntro)
+        apply(\.coverUrl); apply(\.intro); apply(\.customIntro)
         apply(\.charset); apply(\.type); apply(\.group); apply(\.wordCount)
         apply(\.canUpdate); apply(\.order); apply(\.originOrder); apply(\.variable)
         apply(\.readConfig); apply(\.syncTime)

@@ -10,6 +10,8 @@ struct BookCoverPicker: View {
 
     @State private var importsFile = false
     @State private var saving = false
+    @State private var isActive = false
+    @State private var saveTask: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var known: [SearchBook] = []
     @State private var results: [SearchBook] = []
@@ -90,6 +92,11 @@ struct BookCoverPicker: View {
             )) { Button("好") {} } message: { Text(errorMessage ?? "") }
         }
         .interactiveDismissDisabled(saving)
+        .onAppear { isActive = true }
+        .onDisappear {
+            isActive = false
+            saveTask?.cancel()
+        }
     }
 
     private func candidates(_ books: [SearchBook]) -> some View {
@@ -134,16 +141,24 @@ struct BookCoverPicker: View {
     }
 
     private func save(_ input: BookCoverInput) {
-        guard !saving else { return }
+        guard isActive, !saving else { return }
         saving = true
-        Task {
-            defer { saving = false }
+        saveTask = Task { @MainActor in
+            defer { saving = false; saveTask = nil }
             do {
-                let dataURL = try await Task.detached(priority: .userInitiated) { try input.dataURL() }.value
-                if await library.setCustomCover(dataURL, for: book) { dismiss() }
-                else { errorMessage = library.errorMessage ?? "书籍已移除或已换源，请重新打开。" }
+                try Task.checkCancellation()
+                let processing = Task.detached(priority: .userInitiated) { try input.dataURL() }
+                let dataURL = try await withTaskCancellationHandler { try await processing.value } onCancel: { processing.cancel() }
+                try Task.checkCancellation()
+                if await library.setCustomCover(dataURL, for: book) {
+                    if !Task.isCancelled { dismiss() }
+                } else if !Task.isCancelled {
+                    errorMessage = library.errorMessage ?? "书籍已移除或已换源，请重新打开。"
+                }
+            } catch where Task.isCancelled {
+                // A dismissed picker must not save a late image or show an alert.
             } catch {
-                errorMessage = "无法读取图片，请选择其他图片。"
+                errorMessage = error.localizedDescription
             }
         }
     }
@@ -199,20 +214,24 @@ enum BookCoverInput: Sendable {
     case original, photo(Data), file(URL), image(UIImage)
 
     static let maxPixels = 720
+    static let maximumImageBytes = 32 * 1_024 * 1_024
 
     func dataURL() throws -> String? {
+        try Task.checkCancellation()
         let image: UIImage?
         switch self {
         case .original: return nil
         case .image(let selected): image = selected
         case .photo(let data):
+            guard data.count <= Self.maximumImageBytes else { throw CocoaError(.fileReadTooLarge) }
             image = BookCoverCache.thumbnail(CGImageSourceCreateWithData(data as CFData, nil), maxPixelSize: Self.maxPixels)
         case .file(let url):
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            image = BookCoverCache.thumbnail(CGImageSourceCreateWithURL(url as CFURL, nil), maxPixelSize: Self.maxPixels)
+            let data = try SecurityScopedImportURL(url: url).readData(maximumSize: Self.maximumImageBytes)
+            image = BookCoverCache.thumbnail(CGImageSourceCreateWithData(data as CFData, nil), maxPixelSize: Self.maxPixels)
         }
+        try Task.checkCancellation()
         guard let data = image?.jpegData(compressionQuality: 0.82) else { throw CocoaError(.fileReadCorruptFile) }
+        try Task.checkCancellation()
         return "data:image/jpeg;base64,\(data.base64EncodedString())"
     }
 }
