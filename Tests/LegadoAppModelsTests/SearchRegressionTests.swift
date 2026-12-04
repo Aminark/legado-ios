@@ -112,6 +112,25 @@ struct SearchRegressionTests {
         #expect(model.books.isEmpty)
     }
 
+    @Test func switchingSortOrderReordersDisplayedResultsImmediately() async throws {
+        let sourceA = source("a")
+        let sourceB = source("b")
+        var exactLow = SearchBook(bookURL: "https://a.example/exact", origin: sourceA.id, originName: "a", type: 0, name: "游戏", author: "作者甲")
+        exactLow.origins = [sourceA.id]
+        var popular = SearchBook(bookURL: "https://a.example/popular", origin: sourceA.id, originName: "a", type: 0, name: "这游戏也太真实了", author: "晨星LL")
+        popular.origins = [sourceA.id, sourceB.id]
+        let transport = GatedModelSearchTransport()
+        let model = model(transport: transport, repository: InMemorySearchBookRepository(values: [exactLow, popular]))
+        defer { model.cancel(reset: true) }
+
+        model.search(keyword: "游戏", sources: [sourceA, sourceB], sortOrder: .relevance)
+        try await waitUntil { model.books.count == 2 }
+        #expect(model.books.map(\.name) == ["游戏", "这游戏也太真实了"])
+
+        model.updateSortOrder(.originCount)
+        #expect(model.books.map(\.name) == ["这游戏也太真实了", "游戏"])
+    }
+
     private func source(_ name: String) -> BookSource {
         var value = BookSource(bookSourceUrl: "https://\(name).example", bookSourceName: name)
         value.searchUrl = "/search?q={{key}}&page={{page}}"

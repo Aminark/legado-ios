@@ -47,13 +47,47 @@ struct BookSearchServiceTests {
         accumulator.add(books)
 
         #expect(accumulator.results(keyword: "key").map(\.bookURL) == [
-            "exact-high", "exact-tie", "exact-low", "tag-high", "tag-low",
-            "contains-high", "contains-low", "other-low", "other-high"
+            "exact-high", "exact-tie", "exact-low",
+            "contains-high", "contains-low",
+            "tag-high", "tag-low",
+            "other-high", "other-low"
+        ])
+        #expect(accumulator.results(keyword: "key", sortOrder: .originCount).map(\.bookURL) == [
+            "other-high", "tag-high", "exact-high", "exact-tie", "contains-high",
+            "exact-low", "contains-low", "tag-low", "other-low"
         ])
         var extraOrigin = books[0]
         extraOrigin.origins = ["source-1", "source-2", "source-3"]
         accumulator.add([extraOrigin])
         #expect(accumulator.results(keyword: "key").first?.bookURL == "exact-low")
+    }
+
+    @Test func authorSearchNormalizesDecorationAndCaseAndRanksByOriginCountDescending() {
+        func book(_ name: String, author: String, origins: Int) -> SearchBook {
+            var value = SearchBook(bookURL: "https://source.test/\(name)", origin: "s0", originName: "s0", type: 0, name: name, author: author)
+            value.origins = Set((0..<origins).map { "source-\($0)" })
+            return value
+        }
+        var accumulator = BookSearchAccumulator()
+        accumulator.add([
+            book("星界游民", author: "作者：晨星LL", origins: 28),
+            book("我在末世有套房", author: "作者：晨星LL", origins: 33),
+            book("学霸的黑科技系统：番外", author: "作者：晨星LL", origins: 3),
+            book("学霸的黑科技系统", author: "晨星LL", origins: 37),
+            book("野朋友", author: "作者：晨星LL", origins: 10),
+            book("这游戏也太真实了", author: "作者：晨星LL", origins: 44)
+        ])
+
+        let expected = [
+            "这游戏也太真实了",
+            "学霸的黑科技系统",
+            "我在末世有套房",
+            "星界游民",
+            "野朋友",
+            "学霸的黑科技系统：番外"
+        ]
+        #expect(accumulator.results(keyword: "晨星ll").map(\.name) == expected)
+        #expect(accumulator.results(keyword: "晨星LL").map(\.name) == expected)
     }
 
     @Test func exposesEarlierMetadataAndVariablesToLaterSearchFields() async throws {
@@ -113,7 +147,7 @@ struct BookSearchServiceTests {
 
         let report = await BookSearchService(transport: transport).search(keyword: "关键词", sources: [source])
 
-        #expect(report.books.map(\.name) == ["关键词", "分类书", "关键词扩展", "其他"])
+        #expect(report.books.map(\.name) == ["关键词", "关键词扩展", "分类书", "其他"])
     }
 
     @Test func searchesJSONSourceAndResolvesRelativeURLs() async throws {

@@ -105,6 +105,11 @@ public actor BookSearchHistory {
     }
 }
 
+public enum SearchResultSortOrder: String, CaseIterable, Sendable {
+    case relevance
+    case originCount
+}
+
 public struct BookSearchAccumulator: Sendable {
     private var books: [SearchBook] = []
     private var indices: [String: Int] = [:]
@@ -124,27 +129,61 @@ public struct BookSearchAccumulator: Sendable {
         }
     }
 
-    public func results(keyword: String) -> [SearchBook] {
-        var buckets = Array(repeating: [SearchBook](), count: 4)
-        for book in books {
-            let rank: Int
-            if book.name == keyword || book.author == keyword { rank = 0 }
-            else if book.kind?.contains(keyword) == true { rank = 1 }
-            else if book.name.contains(keyword) || book.author.contains(keyword) { rank = 2 }
-            else { rank = 3 }
-            buckets[rank].append(book)
+    public func results(keyword: String, sortOrder: SearchResultSortOrder = .relevance) -> [SearchBook] {
+        let trimmedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedKeyword = BookSearchService.normalizedIdentityText(trimmedKeyword)
+        let normalizedAuthorKeyword = BookSearchService.normalizedAuthor(trimmedKeyword)
+
+        func relevanceRank(for book: SearchBook) -> Int {
+            guard !trimmedKeyword.isEmpty else { return 3 }
+            let normalizedName = BookSearchService.normalizedIdentityText(book.name)
+            let normalizedAuthor = BookSearchService.normalizedAuthor(book.author)
+            if (!normalizedKeyword.isEmpty && normalizedName == normalizedKeyword)
+                || (!normalizedAuthorKeyword.isEmpty && normalizedAuthor == normalizedAuthorKeyword) {
+                return 0
+            }
+            if (!normalizedKeyword.isEmpty && normalizedName.contains(normalizedKeyword))
+                || (!normalizedAuthorKeyword.isEmpty && normalizedAuthor.contains(normalizedAuthorKeyword))
+                || book.name.localizedCaseInsensitiveContains(trimmedKeyword)
+                || book.author.localizedCaseInsensitiveContains(trimmedKeyword) {
+                return 1
+            }
+            if book.kind?.localizedCaseInsensitiveContains(trimmedKeyword) == true {
+                return 2
+            }
+            return 3
         }
-        // Android ranks matching books by the number of available sources,
-        // retaining arrival order for ties and for unrelated results.
-        for index in 0..<3 {
-            buckets[index] = buckets[index].enumerated().sorted {
-                if $0.element.origins.count != $1.element.origins.count {
-                    return $0.element.origins.count > $1.element.origins.count
+
+        switch sortOrder {
+        case .relevance:
+            var buckets = Array(repeating: [(offset: Int, book: SearchBook)](), count: 4)
+            for (offset, book) in books.enumerated() {
+                buckets[relevanceRank(for: book)].append((offset, book))
+            }
+            // Rank every relevance tier by available source count descending,
+            // preserving arrival order on ties.
+            for index in buckets.indices {
+                buckets[index].sort {
+                    if $0.book.origins.count != $1.book.origins.count {
+                        return $0.book.origins.count > $1.book.origins.count
+                    }
+                    return $0.offset < $1.offset
+                }
+            }
+            return buckets.flatMap { $0.map(\.book) }
+        case .originCount:
+            return books.enumerated().map { item in
+                (offset: item.offset, rank: relevanceRank(for: item.element), book: item.element)
+            }.sorted {
+                if $0.book.origins.count != $1.book.origins.count {
+                    return $0.book.origins.count > $1.book.origins.count
+                }
+                if $0.rank != $1.rank {
+                    return $0.rank < $1.rank
                 }
                 return $0.offset < $1.offset
-            }.map(\.element)
+            }.map(\.book)
         }
-        return buckets.flatMap { $0 }
     }
 }
 
@@ -620,7 +659,7 @@ public struct BookSearchService: Sendable {
         "\(normalizedIdentityText(book.name))\u{0}\(normalizedAuthor(book.author))"
     }
 
-    private static func normalizedIdentityText(_ value: String) -> String {
+    static func normalizedIdentityText(_ value: String) -> String {
         var normalized = String(value.unicodeScalars.filter {
             !CharacterSet.whitespacesAndNewlines.contains($0)
         }).lowercased()
@@ -642,7 +681,7 @@ public struct BookSearchService: Sendable {
         return normalized
     }
 
-    private static func normalizedAuthor(_ value: String) -> String {
+    static func normalizedAuthor(_ value: String) -> String {
         var value = normalizedIdentityText(value)
         for prefix in ["作者", "author", "著者"] where value.hasPrefix(prefix) {
             value.removeFirst(prefix.count)

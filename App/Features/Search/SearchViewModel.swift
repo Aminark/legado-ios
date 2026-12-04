@@ -27,6 +27,7 @@ final class SearchViewModel: ObservableObject {
     private var currentKeyword = ""
     private var pagedSources: [BookSource] = []
     private var currentPrecision = false
+    private var currentSortOrder: SearchResultSortOrder = .relevance
     private var page = 1
     private var activePage = 1
     private var searchGeneration = 0
@@ -50,7 +51,7 @@ final class SearchViewModel: ObservableObject {
 
     deinit { searchTask?.cancel() }
 
-    func search(keyword: String, sources: [BookSource], precision: Bool = false) {
+    func search(keyword: String, sources: [BookSource], precision: Bool = false, sortOrder: SearchResultSortOrder = .relevance) {
         let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { cancel(reset: true); return }
         searchTask?.cancel()
@@ -58,6 +59,7 @@ final class SearchViewModel: ObservableObject {
         currentKeyword = keyword
         submittedKeyword = keyword
         currentPrecision = precision
+        currentSortOrder = sortOrder
         page = 1
         activePage = 1
         pendingSources = eligible(sources)
@@ -146,8 +148,15 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
+    func updateSortOrder(_ sortOrder: SearchResultSortOrder) {
+        guard currentSortOrder != sortOrder else { return }
+        currentSortOrder = sortOrder
+        guard !currentKeyword.isEmpty else { return }
+        publishResults()
+    }
+
     private func publishResults() {
-        let values = accumulator.results(keyword: currentKeyword)
+        let values = accumulator.results(keyword: currentKeyword, sortOrder: currentSortOrder)
         let visible = currentPrecision ? values.filter {
             $0.name.localizedCaseInsensitiveContains(currentKeyword)
                 || $0.author.localizedCaseInsensitiveContains(currentKeyword)

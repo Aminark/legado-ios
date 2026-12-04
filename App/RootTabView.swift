@@ -1020,6 +1020,11 @@ struct SearchView: View {
     @State private var searchIsPresented = false
     @State private var visibleResultIDs = Set<String>()
     @AppStorage("precisionSearch") private var precisionSearch = false
+    @AppStorage("searchResultSortOrder") private var searchSortOrderRaw = SearchResultSortOrder.relevance.rawValue
+
+    private var searchSortOrder: SearchResultSortOrder {
+        SearchResultSortOrder(rawValue: searchSortOrderRaw) ?? .relevance
+    }
 
     init(fixedSource: BookSource? = nil, initialKeyword: String = "") {
         self.fixedSource = fixedSource
@@ -1067,6 +1072,9 @@ struct SearchView: View {
         .onChange(of: model.isLoadingMore) { loading in
             if !loading { loadMoreForVisibleLastResult() }
         }
+        .onChange(of: searchSortOrderRaw) { _ in
+            model.updateSortOrder(searchSortOrder)
+        }
         .onChange(of: library.sources.count) { _ in
             guard !didStartInitialSearch,
                   !initialKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1087,6 +1095,10 @@ struct SearchView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Toggle("精准搜索", isOn: $precisionSearch)
+                    Picker("排序方式", selection: $searchSortOrderRaw) {
+                        Text("综合排序（来源数优先）").tag(SearchResultSortOrder.relevance.rawValue)
+                        Text("仅按来源数降序").tag(SearchResultSortOrder.originCount.rawValue)
+                    }
                     Button("分组或书源", systemImage: "scope") { showsScope = true }
                     Button("书源管理", systemImage: "network") { showsSourceManagement = true }
                     if model.state == .searching {
@@ -1367,7 +1379,7 @@ struct SearchView: View {
         let value = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
         searchIsPresented = false
-        model.search(keyword: value, sources: scopedSources, precision: precisionSearch)
+        model.search(keyword: value, sources: scopedSources, precision: precisionSearch, sortOrder: searchSortOrder)
     }
 }
 
