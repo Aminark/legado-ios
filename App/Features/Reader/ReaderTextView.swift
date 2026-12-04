@@ -204,7 +204,9 @@ struct ReaderTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> UITextView {
         let view = Self.makeLayoutView()
         view.onLayout = { [weak coordinator = context.coordinator] view in
-            guard let coordinator, !coordinator.parent.holdsDisplayedPage, !coordinator.isApplyingContent else { return }
+            guard let coordinator else { return }
+            coordinator.cancelTurnIfGeometryChanged(in: view)
+            guard !coordinator.parent.holdsDisplayedPage, !coordinator.isApplyingContent else { return }
             coordinator.restoreLayoutAnchor(in: view)
             coordinator.reportPage(in: view)
             coordinator.reportPageRanges(in: view)
@@ -227,6 +229,7 @@ struct ReaderTextView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.cancelTurnIfGeometryChanged(in: view)
         hardwareInput?.turn = { [weak coordinator = context.coordinator] direction in coordinator?.turnPage(direction) }
         let wasHoldingPage = context.coordinator.parent.holdsDisplayedPage
         let chapterChanged = context.coordinator.parent.chapterGeneration != chapterGeneration
@@ -418,6 +421,7 @@ struct ReaderTextView: UIViewRepresentable {
         private var isTurningPage = false
         private weak var pagePan: UIPanGestureRecognizer?
         private var turnView: ReaderPageTurnView?
+        private var turnTextFrame: CGRect?
         private var turnOffset: CGFloat?
         private var panDirection: Int?
         private var previewTask: Task<Void, Never>?
@@ -1033,7 +1037,9 @@ struct ReaderTextView: UIViewRepresentable {
                 fallthrough
             case .changed:
                 guard let direction = panDirection else { return }
-                turnView?.update(progress: -CGFloat(direction) * translation.x / view.bounds.width, touchHeight: touchHeight)
+                let canvasWidth = max(turnView?.bounds.width ?? view.bounds.width, 1)
+                turnView?.update(progress: -CGFloat(direction) * translation.x / canvasWidth,
+                                 touchHeight: canvasTouchHeight(touchHeight, in: view))
             case .ended, .cancelled, .failed:
                 guard let direction = panDirection else { return }
                 panDirection = nil
@@ -1041,8 +1047,9 @@ struct ReaderTextView: UIViewRepresentable {
                 previewTask = nil
                 let velocity = gesture.velocity(in: view).x
                 let distance = -CGFloat(direction) * translation.x
+                let canvasWidth = max(turnView?.bounds.width ?? view.bounds.width, 1)
                 let projected = distance - CGFloat(direction) * velocity * 0.16
-                let complete = gesture.state == .ended && distance > 6 && projected > view.bounds.width * 0.32
+                let complete = gesture.state == .ended && distance > 6 && projected > canvasWidth * 0.32
                 if turnView != nil {
                     settleTurn(commit: complete, velocity: velocity)
                 } else if complete {
@@ -1110,8 +1117,8 @@ struct ReaderTextView: UIViewRepresentable {
                         self.showTurn(in: view, style: style, direction: direction, touchHeight: touchHeight,
                                       current: self.pageImage(pages[index], in: view), target: image)
                         self.previewChapter = neighbor
-                        self.turnView?.update(progress: -CGFloat(direction) * pan.translation(in: view).x / view.bounds.width,
-                                              touchHeight: (pan.location(in: view).y - view.bounds.minY) / view.bounds.height)
+                        self.turnView?.update(progress: -CGFloat(direction) * pan.translation(in: view).x / max(self.turnView?.bounds.width ?? view.bounds.width, 1),
+                                              touchHeight: self.canvasTouchHeight((pan.location(in: view).y - view.bounds.minY) / view.bounds.height, in: view))
                     }
                 }
                 return
@@ -1125,7 +1132,7 @@ struct ReaderTextView: UIViewRepresentable {
             guard let pending = chapterTurn else { return }
             chapterTurn = nil
             guard let style = parent.turnStyle, pending.index == parent.chapterIndex,
-                  view.bounds.size == pending.image.size else { return }
+                  (style == .slide ? view.bounds.size : view.window?.bounds.size) == pending.image.size else { return }
             let pages = pages(in: view)
             guard !pages.isEmpty else { return }
             showTurn(in: view, style: style, direction: pending.direction, touchHeight: pending.touchHeight,
@@ -1133,14 +1140,35 @@ struct ReaderTextView: UIViewRepresentable {
             settleTurn(commit: true, velocity: 0)
         }
 
+        private func canvasTouchHeight(_ height: CGFloat, in view: UITextView) -> CGFloat {
+            guard parent.turnStyle != .slide, let window = view.window else { return height }
+            let point = CGPoint(x: view.bounds.midX, y: view.bounds.minY + height * view.bounds.height)
+            return (view.convert(point, to: window).y - window.bounds.minY) / max(window.bounds.height, 1)
+        }
+
         private func showTurn(in view: UITextView, style: ReaderPageTurnStyle, direction: Int, touchHeight: CGFloat,
                               current: UIImage, target: UIImage) {
-            guard let host = view.superview else { return }
-            let overlay = ReaderPageTurnView(frame: view.convert(view.bounds, to: host), style: style, direction: direction,
+            guard let window = view.window else { return }
+            let host: UIView = style == .slide ? (view.superview ?? window) : window
+            let frame = style == .slide ? view.convert(view.bounds, to: host) : window.bounds
+            let overlay = ReaderPageTurnView(frame: frame, style: style, direction: direction,
                                              current: current, target: target, paper: parent.paperColor ?? parent.backgroundColor,
-                                             touchHeight: touchHeight)
-            host.insertSubview(overlay, aboveSubview: view)
+                                             touchHeight: canvasTouchHeight(touchHeight, in: view))
+            if style == .slide { host.insertSubview(overlay, aboveSubview: view) }
+            else { host.addSubview(overlay) }
             turnView = overlay
+            turnTextFrame = view.convert(view.bounds, to: window)
+        }
+
+        func cancelTurnIfGeometryChanged(in view: UITextView) {
+            guard let turnView else { return }
+            guard let window = view.window,
+                  turnView.bounds.size == (parent.turnStyle == .slide ? view.bounds.size : window.bounds.size),
+                  turnTextFrame == view.convert(view.bounds, to: window) else {
+                cancelTurn()
+                chapterTurn = nil
+                return
+            }
         }
 
         private func navigateToAdjacentChapter(direction: Int, in view: UITextView) {
@@ -1175,6 +1203,7 @@ struct ReaderTextView: UIViewRepresentable {
             turnView?.cancelAnimation()
             turnView?.removeFromSuperview()
             turnView = nil
+            turnTextFrame = nil
             turnOffset = nil
             panDirection = nil
         }
@@ -1182,27 +1211,56 @@ struct ReaderTextView: UIViewRepresentable {
         /// Render the exact TextKit page without scrolling the live document.
         /// A partial or cancelled drag must never publish a new reading position.
         private func pageImage(_ page: ReaderTextPage, in view: UITextView, manager: NSLayoutManager? = nil,
-                               left: CGFloat? = nil) -> UIImage {
+                               left: CGFloat? = nil, fullCanvas: Bool = true) -> UIImage {
             let manager = manager ?? view.layoutManager
-            let rect = CGRect(origin: .zero, size: view.bounds.size)
+            let usesFullCanvas = fullCanvas && parent.turnStyle != .slide
+            let window = usesFullCanvas ? view.window : nil
+            let canvasSize = window?.bounds.size ?? view.bounds.size
+            let rect = CGRect(origin: .zero, size: canvasSize)
+            let viewRect: CGRect
+            if let window {
+                viewRect = view.convert(view.bounds, to: window)
+                    .offsetBy(dx: -window.bounds.minX, dy: -window.bounds.minY)
+            } else {
+                viewRect = view.bounds.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
+            }
             let format = UIGraphicsImageRendererFormat()
             format.opaque = true
             format.scale = min(view.traitCollection.displayScale, parent.turnStyle == .curl ? 2 : 3)
+            if usesFullCanvas {
+                let maximumPixels: CGFloat = 6_000_000
+                let pixelBudgetScale = sqrt(maximumPixels / max(canvasSize.width * canvasSize.height, 1))
+                format.scale = max(1, min(format.scale, floor(pixelBudgetScale)))
+            }
             return UIGraphicsImageRenderer(bounds: rect, format: format).image { context in
                 (parent.paperColor ?? parent.backgroundColor).setFill()
                 context.fill(rect)
-                if let image = parent.paperImage, let window = view.window {
-                    let canvas = view.convert(window.bounds, from: window).offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
-                    let scale = max(canvas.width / image.size.width, canvas.height / image.size.height)
+                if let image = parent.paperImage {
+                    let paperRect = !usesFullCanvas ? view.window.map {
+                        view.convert($0.bounds, from: $0).offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
+                    } ?? rect : rect
+                    let scale = max(paperRect.width / image.size.width, paperRect.height / image.size.height)
                     let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-                    image.draw(in: CGRect(x: canvas.midX - size.width / 2, y: canvas.midY - size.height / 2,
+                    image.draw(in: CGRect(x: paperRect.midX - size.width / 2, y: paperRect.midY - size.height / 2,
                                           width: size.width, height: size.height))
                 }
+                if let window {
+                    // Keep the existing tips, safe-area background and iPad gutters
+                    // on the moving sheet; only the TextKit page is replaced below.
+                    context.cgContext.saveGState()
+                    context.cgContext.addRect(rect)
+                    context.cgContext.addRect(viewRect.intersection(rect))
+                    context.cgContext.clip(using: .evenOdd)
+                    window.drawHierarchy(in: rect, afterScreenUpdates: false)
+                    context.cgContext.restoreGState()
+                }
                 let inset = view.textContainerInset
-                context.cgContext.clip(to: CGRect(x: 0, y: inset.top, width: rect.width,
+                context.cgContext.clip(to: CGRect(x: viewRect.minX, y: viewRect.minY + inset.top,
+                                                  width: viewRect.width,
                                                   height: min(page.height, readingViewportHeight(for: view))))
                 let glyphs = manager.glyphRange(forCharacterRange: page.characterRange, actualCharacterRange: nil)
-                let origin = CGPoint(x: left ?? inset.left, y: inset.top - page.offset)
+                let origin = CGPoint(x: viewRect.minX + (left ?? inset.left),
+                                     y: viewRect.minY + inset.top - page.offset)
                 manager.drawBackground(forGlyphRange: glyphs, at: origin)
                 manager.drawGlyphs(forGlyphRange: glyphs, at: origin)
             }
@@ -1223,7 +1281,7 @@ struct ReaderTextView: UIViewRepresentable {
             let next = pageIndex(in: view, pages: pages) + 1
             guard pages.indices.contains(next) else { return false }
             let target = pages[next]
-            let overlay = UIImageView(image: pageImage(target, in: view))
+            let overlay = UIImageView(image: pageImage(target, in: view, fullCanvas: false))
             overlay.isUserInteractionEnabled = false
             overlay.contentMode = .top
             overlay.clipsToBounds = true
