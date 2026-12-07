@@ -22,6 +22,20 @@ struct BookUpdateCoordinatorTests {
         #expect(await repository.load(bookURL: "book") == old)
     }
 
+    @Test func preparedRefreshNeverClearsAnExistingOrConcurrentlyEditedCustomCover() {
+        let merger = BookUpdateMerger()
+        var original = Book(bookUrl: "book", name: "书", origin: "source")
+        original.customCoverUrl = "data:image/jpeg;base64,existing"
+        var refreshed = original
+        refreshed.customCoverUrl = nil
+
+        #expect(merger.applyingPreparation(original: original, current: original, prepared: refreshed).customCoverUrl == original.customCoverUrl)
+
+        var editedDuringRequest = original
+        editedDuringRequest.customCoverUrl = "data:image/jpeg;base64,new"
+        #expect(merger.applyingPreparation(original: original, current: editedDuringRequest, prepared: refreshed).customCoverUrl == editedDuringRequest.customCoverUrl)
+    }
+
     @Test func repeatedTitlesPreserveNearestReadingPosition() {
         let chapters = (0..<6).map { BookChapter(url: "\($0)", title: $0.isMultiple(of: 2) ? "番外" : "正文", bookUrl: "book", index: $0) }
         var book = Book(bookUrl: "book", name: "书")

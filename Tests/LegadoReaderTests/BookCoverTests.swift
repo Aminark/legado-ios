@@ -27,4 +27,30 @@ final class BookCoverTests: XCTestCase {
         XCTAssertThrowsError(try BookCoverInput.photo(Data("invalid".utf8)).dataURL())
         XCTAssertNil(try BookCoverInput.original.dataURL())
     }
+
+    func testImageFileReadRejectsOversizedInputAtTheReadBoundary() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let bytes = Data([1, 2, 3])
+        try bytes.write(to: url)
+        let file = SecurityScopedImportURL(url: url)
+        XCTAssertEqual(try file.readData(maximumSize: 3), bytes)
+        XCTAssertThrowsError(try file.readData(maximumSize: 2)) { error in
+            XCTAssertEqual((error as? CocoaError)?.code, .fileReadTooLarge)
+        }
+        XCTAssertThrowsError(try BookCoverInput.photo(Data(count: BookCoverInput.maximumImageBytes + 1)).dataURL()) { error in
+            XCTAssertEqual((error as? CocoaError)?.code, .fileReadTooLarge)
+        }
+    }
+
+    func testCancelledInputStopsBeforeDecoding() async {
+        let processing = Task { try BookCoverInput.photo(Data([1, 2, 3])).dataURL() }
+        processing.cancel()
+        do {
+            _ = try await processing.value
+            XCTFail("Cancelled processing must not produce a cover")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
 }

@@ -47,18 +47,22 @@ struct SyntaxCodeEditor: UIViewRepresentable {
         let bar = UIToolbar()
         bar.tintColor = UIColor(ReadingTheme.accent)
         bar.sizeToFit()
-        bar.items = [
-            UIBarButtonItem(image: UIImage(systemName: "magnifyingglass"), primaryAction: UIAction(title: "", subtitle: nil) { [weak view, coordinator = context.coordinator] _ in
-                guard let view else { return }
-                if #available(iOS 16.0, *) { view.findInteraction?.presentFindNavigator(showingReplace: true) }
-                else { coordinator.presentFindAndReplace(in: view) }
-            }),
-            UIBarButtonItem(image: UIImage(systemName: "arrow.uturn.backward"), primaryAction: UIAction(title: "", subtitle: nil) { [weak view] _ in view?.undoManager?.undo() }),
-            UIBarButtonItem(image: UIImage(systemName: "arrow.uturn.forward"), primaryAction: UIAction(title: "", subtitle: nil) { [weak view] _ in view?.undoManager?.redo() }),
-        ] + ["@", "$", "{}", "[]", "##", "\n", "\t"].map { symbol in
+        let findButton = UIBarButtonItem(image: UIImage(systemName: "magnifyingglass"), primaryAction: UIAction(title: "", subtitle: nil) { [weak view, coordinator = context.coordinator] _ in
+            guard let view else { return }
+            if #available(iOS 16.0, *) { view.findInteraction?.presentFindNavigator(showingReplace: true) }
+            else { coordinator.presentFindAndReplace(in: view) }
+        })
+        let undoButton = UIBarButtonItem(image: UIImage(systemName: "arrow.uturn.backward"), primaryAction: UIAction(title: "", subtitle: nil) { [weak view] _ in view?.undoManager?.undo() })
+        let redoButton = UIBarButtonItem(image: UIImage(systemName: "arrow.uturn.forward"), primaryAction: UIAction(title: "", subtitle: nil) { [weak view] _ in view?.undoManager?.redo() })
+        let symbolButtons: [UIBarButtonItem] = ["@", "$", "{}", "[]", "##", "\n", "\t"].map { symbol in
             UIBarButtonItem(title: symbol == "\n" ? "↵" : symbol == "\t" ? "⇥" : symbol,
                 primaryAction: UIAction(title: "", subtitle: nil) { [weak view] _ in view?.insertText(symbol) })
-        } + [UIBarButtonItem(systemItem: .flexibleSpace), UIBarButtonItem(title: "完成", primaryAction: UIAction(title: "", subtitle: nil) { [weak view] _ in view?.resignFirstResponder() })]
+        }
+        let trailingButtons = [
+            UIBarButtonItem(systemItem: .flexibleSpace),
+            UIBarButtonItem(title: "完成", primaryAction: UIAction(title: "", subtitle: nil) { [weak view] _ in view?.resignFirstResponder() })
+        ]
+        bar.items = [findButton, undoButton, redoButton] + symbolButtons + trailingButtons
         bar.items?.last?.accessibilityIdentifier = "syntaxCodeEditor.done"
         if #available(iOS 26.0, *) {
             view.inputAccessoryView = CodeInputAccessory(items: bar.items ?? [])
