@@ -252,6 +252,130 @@ struct LocalFileManagementTests {
         #expect(model.books == [book])
         #expect(try Data(contentsOf: external) == bytes)
     }
+
+    @Test func sharingTXTNovelImportsToBookshelfWithoutTriggeringSourceImport() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let novelURL = root.appendingPathComponent("雪中悍刀行.txt")
+        try Data("第一章 江湖\n北凉王世子徐凤年。".utf8).write(to: novelURL)
+
+        let bookLibrary = BookLibraryModel(
+            repository: InMemoryBookRepository(),
+            localDirectory: root.appendingPathComponent("managed", isDirectory: true),
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        let sourceLibrary = SourceLibraryModel.demo(sources: [])
+        let replaceRuleLibrary = ReplaceRuleLibraryModel.demo()
+        var backupURL: URL?
+
+        await IncomingURLHandler.handle(
+            novelURL,
+            bookLibrary: bookLibrary,
+            sourceLibrary: sourceLibrary,
+            replaceRuleLibrary: replaceRuleLibrary
+        ) { backupURL = $0 }
+
+        #expect(backupURL == nil)
+        #expect(sourceLibrary.pendingImport == nil)
+        #expect(sourceLibrary.sources.isEmpty)
+        #expect(bookLibrary.errorMessage == nil)
+        #expect(bookLibrary.books.count == 1)
+        #expect(bookLibrary.books.first?.origin == "local")
+        #expect(bookLibrary.books.first?.name == "雪中悍刀行")
+        #expect(bookLibrary.books.first?.originName == "雪中悍刀行.txt")
+        #expect(sourceLibrary.notice?.kind == .success)
+        #expect(sourceLibrary.notice?.title == "TXT 已加入书架")
+        #expect(sourceLibrary.notice?.detail == "雪中悍刀行.txt")
+    }
+
+    @Test func sharingEmptyTXTReportsBookImportFailureWithoutSourcePromptOrDuplicateShelfError() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let emptyURL = root.appendingPathComponent("空白小说.txt")
+        try Data().write(to: emptyURL)
+
+        let bookLibrary = BookLibraryModel(
+            repository: InMemoryBookRepository(),
+            localDirectory: root.appendingPathComponent("managed", isDirectory: true),
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        let sourceLibrary = SourceLibraryModel.demo(sources: [])
+        let replaceRuleLibrary = ReplaceRuleLibraryModel.demo()
+
+        await IncomingURLHandler.handle(
+            emptyURL,
+            bookLibrary: bookLibrary,
+            sourceLibrary: sourceLibrary,
+            replaceRuleLibrary: replaceRuleLibrary
+        ) { _ in }
+
+        #expect(bookLibrary.books.isEmpty)
+        #expect(bookLibrary.errorMessage == nil)
+        #expect(sourceLibrary.pendingImport == nil)
+        #expect(sourceLibrary.notice?.kind == .error)
+        #expect(sourceLibrary.notice?.title == "导入失败")
+        #expect(sourceLibrary.notice?.detail.contains("TXT 文件没有正文") == true)
+    }
+
+    @Test func sharingTXTBookSourceStillOpensSourcePreviewWithoutAddingBook() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceTXT = root.appendingPathComponent("分享书源.txt")
+        try Data(#"[{"bookSourceUrl":"https://shared.test","bookSourceName":"分享文本书源"}]"#.utf8).write(to: sourceTXT)
+
+        let bookLibrary = BookLibraryModel(
+            repository: InMemoryBookRepository(),
+            localDirectory: root.appendingPathComponent("managed", isDirectory: true),
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        let sourceLibrary = SourceLibraryModel.demo(sources: [])
+        let replaceRuleLibrary = ReplaceRuleLibraryModel.demo()
+
+        await IncomingURLHandler.handle(
+            sourceTXT,
+            bookLibrary: bookLibrary,
+            sourceLibrary: sourceLibrary,
+            replaceRuleLibrary: replaceRuleLibrary
+        ) { _ in }
+
+        #expect(bookLibrary.books.isEmpty)
+        #expect(sourceLibrary.notice == nil)
+        #expect(sourceLibrary.pendingImport?.items.map(\.source.bookSourceName) == ["分享文本书源"])
+    }
+
+    @Test func sharingBackupRoutesToBackupHandlerWithoutMutatingBooksOrSources() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let backup = root.appendingPathComponent("library.legadobackup")
+        let bookLibrary = BookLibraryModel(
+            repository: InMemoryBookRepository(),
+            localDirectory: root.appendingPathComponent("managed", isDirectory: true),
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        let sourceLibrary = SourceLibraryModel.demo(sources: [])
+        let replaceRuleLibrary = ReplaceRuleLibraryModel.demo()
+        var receivedBackup: URL?
+
+        await IncomingURLHandler.handle(
+            backup,
+            bookLibrary: bookLibrary,
+            sourceLibrary: sourceLibrary,
+            replaceRuleLibrary: replaceRuleLibrary
+        ) { receivedBackup = $0 }
+
+        #expect(receivedBackup == backup)
+        #expect(bookLibrary.books.isEmpty)
+        #expect(sourceLibrary.pendingImport == nil)
+        #expect(sourceLibrary.notice == nil)
+    }
 }
 
 private actor FileOperationFailingRepository: BookRepository {

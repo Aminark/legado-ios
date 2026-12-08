@@ -915,3 +915,57 @@ final class SourceBatchTestModel: ObservableObject {
         }
     }
 }
+
+@MainActor
+enum IncomingURLHandler {
+    static func handle(
+        _ url: URL,
+        bookLibrary: BookLibraryModel,
+        sourceLibrary: SourceLibraryModel,
+        replaceRuleLibrary: ReplaceRuleLibraryModel,
+        onBackup: (URL) -> Void
+    ) async {
+        if url.isFileURL && url.pathExtension.lowercased() == "legadobackup" {
+            onBackup(url)
+            return
+        }
+        let scopedFile = url.isFileURL ? LocalBookImportFile(url: url) : nil
+        defer { withExtendedLifetime(scopedFile) {} }
+
+        let route = await Task.detached(priority: .userInitiated) {
+            IncomingURLRoute.classify(url)
+        }.value
+
+        switch route {
+        case .libraryBackup:
+            onBackup(url)
+        case .localBook:
+            let file = scopedFile ?? LocalBookImportFile(url: url)
+            await bookLibrary.load()
+            await bookLibrary.importPickedLocalFiles([file])
+            let errorMessage = bookLibrary.errorMessage
+            if errorMessage != nil { bookLibrary.clearError() }
+            let successTitle = url.pathExtension.lowercased() == "epub" ? "EPUB 已加入书架" : "TXT 已加入书架"
+            sourceLibrary.notice = .init(
+                kind: errorMessage == nil ? .success : .error,
+                title: errorMessage == nil ? successTitle : "导入失败",
+                detail: errorMessage ?? url.lastPathComponent
+            )
+        case .replaceRuleDeepLink:
+            await sourceLibrary.load()
+            await replaceRuleLibrary.load()
+            await replaceRuleLibrary.importText(url.absoluteString)
+            if let notice = replaceRuleLibrary.notice {
+                sourceLibrary.notice = .init(
+                    kind: notice.kind == .error ? .error : .success,
+                    title: notice.title,
+                    detail: notice.detail
+                )
+                replaceRuleLibrary.notice = nil
+            }
+        case .bookSource:
+            await sourceLibrary.load()
+            await sourceLibrary.handleDeepLink(url)
+        }
+    }
+}

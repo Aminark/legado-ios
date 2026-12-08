@@ -89,28 +89,12 @@ struct LegadoApp: App {
                 }
                 .onOpenURL { url in
                     Task {
-                        if url.isFileURL && url.pathExtension.lowercased() == "legadobackup" {
-                            incomingBackupURL = url
-                            return
-                        }
-                        if url.isFileURL && url.pathExtension.lowercased() == "epub" {
-                            let file = LocalBookImportFile(url: url)
-                            await bookLibrary.load()
-                            await bookLibrary.importPickedLocalFiles([file])
-                            sourceLibrary.notice = .init(kind: bookLibrary.errorMessage == nil ? .success : .error,
-                                                         title: bookLibrary.errorMessage == nil ? "EPUB 已加入书架" : "导入失败",
-                                                         detail: bookLibrary.errorMessage ?? url.lastPathComponent)
-                            return
-                        }
-                        await sourceLibrary.load()
-                        if RuleImportInput.isDeepLink(url, for: "replaceRule") {
-                            await replaceRuleLibrary.load()
-                            await replaceRuleLibrary.importText(url.absoluteString)
-                            if let notice = replaceRuleLibrary.notice {
-                                sourceLibrary.notice = .init(kind: notice.kind == .error ? .error : .success, title: notice.title, detail: notice.detail)
-                                replaceRuleLibrary.notice = nil
-                            }
-                        } else { await sourceLibrary.handleDeepLink(url) }
+                        await IncomingURLHandler.handle(
+                            url,
+                            bookLibrary: bookLibrary,
+                            sourceLibrary: sourceLibrary,
+                            replaceRuleLibrary: replaceRuleLibrary
+                        ) { incomingBackupURL = $0 }
                     }
                 }
         }

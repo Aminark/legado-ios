@@ -188,4 +188,70 @@ struct BookSourceImporterTests {
 
         #expect(source.bookSourceName == "压缩书源")
     }
+
+    @Test func classifiesSharedTXTFilesAsLocalBooksUnlessBookSourceJSON() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func write(_ name: String, data: Data) throws -> URL {
+            let url = root.appendingPathComponent(name)
+            try data.write(to: url)
+            return url
+        }
+
+        let utf8Novel = try write("凡人修仙传.txt", data: Data("第一章 开始\n山村少年韩立。".utf8))
+        let upperNovel = try write("NOVEL.TXT", data: Data("Chapter 1\nBody text.".utf8))
+        let bracketNovel = try write("简介开头.txt", data: Data("[简介]\n第一章 序幕\n正文".utf8))
+        let braceNovel = try write("楔子开头.txt", data: Data("{楔子}\n第一章 序幕\n正文".utf8))
+        let urlTextNovel = try write("带链接文本.txt", data: Data("https://example.test/novel".utf8))
+        let genericJSONText = try write("普通json.txt", data: Data(#"{"title":"第一章","content":"正文"}"#.utf8))
+        let emptyTXT = try write("空文件.txt", data: Data())
+        let gbk = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        )
+        let gbkNovel = try write("编码小说.txt", data: try #require("第一章 初入江湖\n正文内容".data(using: gbk)))
+        var utf16NovelData = Data([0xFF, 0xFE])
+        utf16NovelData.append(try #require("第一章 开始\n正文".data(using: .utf16LittleEndian)))
+        let utf16Novel = try write("utf16小说.txt", data: utf16NovelData)
+        let missingTXT = root.appendingPathComponent("不存在.txt")
+        let folderTXT = root.appendingPathComponent("目录.txt", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderTXT, withIntermediateDirectories: true)
+
+        for bookURL in [
+            utf8Novel, upperNovel, bracketNovel, braceNovel, urlTextNovel,
+            genericJSONText, emptyTXT, gbkNovel, utf16Novel, missingTXT, folderTXT
+        ] {
+            #expect(IncomingURLRoute.classify(bookURL) == .localBook, "Expected localBook for \(bookURL.lastPathComponent)")
+        }
+
+        let singleSourceTXT = try write(
+            "单书源.txt",
+            data: Data(#"{"bookSourceUrl":"https://single.test","bookSourceName":"单书源"}"#.utf8)
+        )
+        var bomSourceData = Data([0xEF, 0xBB, 0xBF])
+        bomSourceData.append(contentsOf: #"[{"bookSourceUrl":"https://array.test","bookSourceName":"数组书源"}]"#.utf8)
+        let arraySourceTXT = try write("数组书源.txt", data: bomSourceData)
+        let manifestTXT = try write(
+            "订阅清单.txt",
+            data: Data(#"{"sourceUrls":["https://manifest.test/a.json"]}"#.utf8)
+        )
+        let gbkSourceTXT = try write(
+            "gbk书源.txt",
+            data: try #require(#"[{"bookSourceUrl":"https://gbk.test","bookSourceName":"中文书源"}]"#.data(using: gbk))
+        )
+        let jsonSourceFile = try write("书源.json", data: Data(#"[]"#.utf8))
+        let epubFile = root.appendingPathComponent("测试.epub")
+        let backupFile = root.appendingPathComponent("备份.legadobackup")
+
+        #expect(IncomingURLRoute.classify(singleSourceTXT) == .bookSource)
+        #expect(IncomingURLRoute.classify(arraySourceTXT) == .bookSource)
+        #expect(IncomingURLRoute.classify(manifestTXT) == .bookSource)
+        #expect(IncomingURLRoute.classify(gbkSourceTXT) == .bookSource)
+        #expect(IncomingURLRoute.classify(jsonSourceFile) == .bookSource)
+        #expect(IncomingURLRoute.classify(epubFile) == .localBook)
+        #expect(IncomingURLRoute.classify(backupFile) == .libraryBackup)
+        #expect(IncomingURLRoute.classify(try #require(URL(string: "legado://import/replaceRule?src=https%3A%2F%2Fa.test"))) == .replaceRuleDeepLink)
+        #expect(IncomingURLRoute.classify(try #require(URL(string: "legado://import/bookSource?src=https%3A%2F%2Fa.test"))) == .bookSource)
+    }
 }

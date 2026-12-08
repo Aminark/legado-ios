@@ -48,21 +48,30 @@ public actor LocalFileService {
 
     public func importFile(from source: URL) throws -> URL {
         guard LocalBookService.supports(source) else { throw LocalBookError.unsupportedFormat }
-        let values = try source.resourceValues(forKeys: [.isRegularFileKey])
-        guard values.isRegularFile == true else { throw LocalFileError.missingFile }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // File providers can preserve the extension's case differently between
-        // imports. Reserve names case-insensitively before asking Cocoa to copy.
-        let occupiedNames = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path).map { $0.lowercased() })
-        let stem = source.deletingPathExtension().lastPathComponent
-        var target = directory.appendingPathComponent(source.lastPathComponent)
-        var suffix = 2
-        while occupiedNames.contains(target.lastPathComponent.lowercased()) || FileManager.default.fileExists(atPath: target.path) {
-            target = directory.appendingPathComponent("\(stem) (\(suffix)).\(source.pathExtension)")
-            suffix += 1
+        var coordinationError: NSError?
+        var result: Result<URL, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { readableURL in
+            result = Result {
+                let values = try readableURL.resourceValues(forKeys: [.isRegularFileKey])
+                guard values.isRegularFile == true else { throw LocalFileError.missingFile }
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                // File providers can preserve the extension's case differently between
+                // imports. Reserve names case-insensitively before asking Cocoa to copy.
+                let occupiedNames = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path).map { $0.lowercased() })
+                let stem = source.deletingPathExtension().lastPathComponent
+                var target = directory.appendingPathComponent(source.lastPathComponent)
+                var suffix = 2
+                while occupiedNames.contains(target.lastPathComponent.lowercased()) || FileManager.default.fileExists(atPath: target.path) {
+                    target = directory.appendingPathComponent("\(stem) (\(suffix)).\(source.pathExtension)")
+                    suffix += 1
+                }
+                try FileManager.default.copyItem(at: readableURL, to: target)
+                return target
+            }
         }
-        try FileManager.default.copyItem(at: source, to: target)
-        return target
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw LocalFileError.missingFile }
+        return try result.get()
     }
 
     public func rename(_ source: URL, to name: String) throws -> URL {
