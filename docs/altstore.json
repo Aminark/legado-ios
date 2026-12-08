@@ -36,20 +36,20 @@
       ],
       "versions": [
         {
-          "version": "0.1.20",
-          "buildVersion": "35",
-          "date": "2026-12-04T18:30:48Z",
-          "localizedDescription": "小浣熊阅读 0.1.20（构建 35），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 长按书架中的书可更换封面，支持相册、文件、已有书源和搜源结果，也可恢复默认封面。\n- 搜索结果可选择「仅按来源数降序」，切换后立即重排并记住设置。\n- EPUB 文字阅读模式支持多级目录的展开和折叠。减少动画翻页时的闪烁和字重变化，改进自动翻页及朗读暂停、恢复。\n- 修复 MeloTTS 离线语音下载，支持镜像切换和断点续传，并显示下载进度。\n- 修复阅读进度回写与 WebDAV 同步、书源网页登录后的章节缓存刷新，以及 iOS 15 部分菜单跳转和中文显示问题。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。同页的 SHA256SUMS 可用于校验文件。封面功能已通过模拟器回归，本安装包尚未进行真机安装验证。在线阅读请自行导入书源。\n",
-          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.20/legado-ios-v0.1.20-build35-unsigned.ipa",
-          "size": 30442486,
+          "version": "0.1.21",
+          "buildVersion": "36",
+          "date": "2026-12-08T03:01:16Z",
+          "localizedDescription": "小浣熊阅读 0.1.21（构建 36），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 从其他应用分享 TXT 文件时，小说会加入书架，书源 JSON 会打开导入预览。\n- HTTP 朗读规则支持直接使用 speakText 和数值型 speakSpeed，修复语速计算和文本转义问题。\n- 文字阅读的覆盖和仿真翻页动画延伸至整个阅读页面，保留正文排版与边距。\n- 换源和刷新时保留自定义封面，修复退出后仍可能保存图片的问题。相册和文件选图上限为 32 MiB。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验文件。本版尚未进行真机安装验证。应用不提供书源或在线书库，在线阅读请自行导入书源。\n",
+          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.21/legado-ios-v0.1.21-build36-unsigned.ipa",
+          "size": 30456190,
           "minOSVersion": "15.0"
         }
       ],
-      "version": "0.1.20",
-      "versionDate": "2026-12-04T18:30:48Z",
-      "versionDescription": "小浣熊阅读 0.1.20（构建 35），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 长按书架中的书可更换封面，支持相册、文件、已有书源和搜源结果，也可恢复默认封面。\n- 搜索结果可选择「仅按来源数降序」，切换后立即重排并记住设置。\n- EPUB 文字阅读模式支持多级目录的展开和折叠。减少动画翻页时的闪烁和字重变化，改进自动翻页及朗读暂停、恢复。\n- 修复 MeloTTS 离线语音下载，支持镜像切换和断点续传，并显示下载进度。\n- 修复阅读进度回写与 WebDAV 同步、书源网页登录后的章节缓存刷新，以及 iOS 15 部分菜单跳转和中文显示问题。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。同页的 SHA256SUMS 可用于校验文件。封面功能已通过模拟器回归，本安装包尚未进行真机安装验证。在线阅读请自行导入书源。\n",
-      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.20/legado-ios-v0.1.20-build35-unsigned.ipa",
-      "size": 30442486,
+      "version": "0.1.21",
+      "versionDate": "2026-12-08T03:01:16Z",
+      "versionDescription": "小浣熊阅读 0.1.21（构建 36），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 从其他应用分享 TXT 文件时，小说会加入书架，书源 JSON 会打开导入预览。\n- HTTP 朗读规则支持直接使用 speakText 和数值型 speakSpeed，修复语速计算和文本转义问题。\n- 文字阅读的覆盖和仿真翻页动画延伸至整个阅读页面，保留正文排版与边距。\n- 换源和刷新时保留自定义封面，修复退出后仍可能保存图片的问题。相册和文件选图上限为 32 MiB。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验文件。本版尚未进行真机安装验证。应用不提供书源或在线书库，在线阅读请自行导入书源。\n",
+      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.21/legado-ios-v0.1.21-build36-unsigned.ipa",
+      "size": 30456190,
       "appPermissions": {
         "entitlements": [],
         "privacy": {
