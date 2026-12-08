@@ -160,4 +160,16 @@ struct SearchDetailFallbackTests {
         #expect(detail.book.tocUrl == finalURL.absoluteString)
         #expect(detail.diagnostics.isEmpty)
     }
+
+    @Test func emptySearchDetailFallbackStopsWhenNameIsEmpty() async {
+        var source = source()
+        source.ruleBookInfo?.name = "@CSS:h1.missing@text"
+        source.ruleBookInfo?.intro = "@js:throw new Error('intro script should not run on empty search page')"
+        let transport = DetailFallbackTransport(body: "<div class='empty'>没有找到相关结果</div>")
+
+        let outcome = await BookSearchService(transport: transport).search(keyword: "不存在", page: 1, source: source)
+
+        #expect(outcome.books.isEmpty)
+        #expect(outcome.diagnostics.isEmpty)
+    }
 }

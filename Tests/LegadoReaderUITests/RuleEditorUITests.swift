@@ -765,7 +765,8 @@ func openImportFixtureFolder(in app: XCUIApplication) {
             if browse.exists { browse.tap() }
             if !fixtures.waitForExistence(timeout: 2) {
                 let local = app.descendants(matching: .any).matching(NSPredicate(
-                    format: "label CONTAINS %@ OR label CONTAINS %@ OR label == %@", "我的 iPhone", "我的iPhone", "On My iPhone"
+                    format: "label CONTAINS %@ OR label CONTAINS %@ OR label == %@ OR label CONTAINS %@ OR label CONTAINS %@ OR label == %@",
+                    "我的 iPhone", "我的iPhone", "On My iPhone", "我的 iPad", "我的iPad", "On My iPad"
                 )).firstMatch
                 XCTAssertTrue(local.waitForExistence(timeout: 5))
                 local.tap()

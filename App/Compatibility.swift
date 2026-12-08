@@ -3,9 +3,14 @@ import PhotosUI
 import UniformTypeIdentifiers
 
 enum ReadingCompatibility {
+    #if DEBUG
+    nonisolated(unsafe) static var legacyUIOverrideForTesting: Bool?
+    #endif
+
     static var usesLegacyUI: Bool {
         #if DEBUG
-        ProcessInfo.processInfo.arguments.contains("-uiLegacyCompatibility")
+        if let legacyUIOverrideForTesting { return legacyUIOverrideForTesting }
+        return ProcessInfo.processInfo.arguments.contains("-uiLegacyCompatibility")
         #else
         false
         #endif
@@ -647,27 +652,150 @@ private struct ReadingUIKitConfiguration: UIViewControllerRepresentable {
     }
 }
 
-private struct ReadingHiddenTabBar: UIViewControllerRepresentable {
+@MainActor
+private final class ReadingHiddenTabBarCoordinator {
+    static let shared = ReadingHiddenTabBarCoordinator()
+
+    private struct WeakHolder {
+        weak var controller: UIViewController?
+    }
+
+    private final class BarState {
+        weak var bar: UITabBar?
+        let originalIsHidden: Bool
+        var holders: [UUID: WeakHolder] = [:]
+
+        init(bar: UITabBar, originalIsHidden: Bool) {
+            self.bar = bar
+            self.originalIsHidden = originalIsHidden
+        }
+    }
+
+    private var states: [ObjectIdentifier: BarState] = [:]
+
+    func acquire(bar: UITabBar, for controller: UIViewController, token: UUID) {
+        let barID = ObjectIdentifier(bar)
+        pruneDeadHolders()
+        let state: BarState
+        if let existing = states[barID], existing.bar === bar {
+            state = existing
+        } else {
+            state = BarState(bar: bar, originalIsHidden: bar.isHidden)
+            states[barID] = state
+        }
+        state.holders[token] = WeakHolder(controller: controller)
+        if !bar.isHidden {
+            bar.isHidden = true
+        }
+    }
+
+    func release(bar: UITabBar?, token: UUID) {
+        if let bar {
+            states[ObjectIdentifier(bar)]?.holders.removeValue(forKey: token)
+        } else {
+            for state in states.values {
+                state.holders.removeValue(forKey: token)
+            }
+        }
+        pruneDeadHolders()
+    }
+
+    private func pruneDeadHolders() {
+        for (barID, state) in states {
+            guard let bar = state.bar else {
+                states.removeValue(forKey: barID)
+                continue
+            }
+            state.holders = state.holders.filter { $0.value.controller != nil }
+            if state.holders.isEmpty {
+                bar.isHidden = state.originalIsHidden
+                bar.setNeedsLayout()
+                bar.superview?.setNeedsLayout()
+                states.removeValue(forKey: barID)
+            }
+        }
+    }
+}
+
+struct ReadingHiddenTabBar: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Controller { Controller() }
     func updateUIViewController(_ controller: Controller, context: Context) {}
 
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
+        controller.releaseTabBar()
+    }
+
     final class Controller: UIViewController {
+        private let token = UUID()
         private weak var hiddenBar: UITabBar?
-        private var previouslyHidden = false
+        private var wantsHidden = false
+
+        deinit {
+            let token = token
+            Task { @MainActor in
+                ReadingHiddenTabBarCoordinator.shared.release(bar: nil, token: token)
+            }
+        }
 
         override func loadView() { view = UIView(); view.isUserInteractionEnabled = false }
 
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
-            guard let bar = tabBarController?.tabBar else { return }
-            hiddenBar = bar
-            previouslyHidden = bar.isHidden
-            bar.isHidden = true
+            wantsHidden = true
+            acquireTabBar()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            wantsHidden = true
+            acquireTabBar()
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            if parent == nil {
+                wantsHidden = false
+                releaseTabBar()
+            } else if wantsHidden {
+                acquireTabBar()
+            }
         }
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            hiddenBar?.isHidden = previouslyHidden
+            wantsHidden = false
+            releaseTabBar()
+            transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
+                guard let self else { return }
+                if context.isCancelled, self.parent != nil, self.viewIfLoaded?.window != nil {
+                    self.wantsHidden = true
+                    self.acquireTabBar()
+                } else if !context.isCancelled {
+                    self.wantsHidden = false
+                    self.releaseTabBar()
+                }
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            wantsHidden = false
+            releaseTabBar()
+        }
+
+        func acquireTabBar() {
+            guard let bar = tabBarController?.tabBar else { return }
+            if let existing = hiddenBar, existing !== bar {
+                ReadingHiddenTabBarCoordinator.shared.release(bar: existing, token: token)
+            }
+            hiddenBar = bar
+            ReadingHiddenTabBarCoordinator.shared.acquire(bar: bar, for: self, token: token)
+        }
+
+        func releaseTabBar() {
+            let bar = hiddenBar
+            hiddenBar = nil
+            ReadingHiddenTabBarCoordinator.shared.release(bar: bar, token: token)
         }
     }
 }

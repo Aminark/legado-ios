@@ -10,6 +10,7 @@ public struct RuleExecutionContext: Sendable {
     var isGeneratingExploreKinds = false
     var cancellation: RuleExecutionCancellation?
     var requestTimeout: TimeInterval?
+    var maximumResponseBytes: Int?
 
     func checkCancellation() throws {
         try cancellation?.check()
@@ -155,7 +156,7 @@ private final class RuleExecutionThreadPool: @unchecked Sendable {
 
     private static let marker = "Legado.RuleExecutionWorker"
     private static let vmStateKey = "Legado.RuleExecutionWorker.VMState"
-    private static let vmRecycleThreshold = 64
+    private static let vmRecycleThreshold = 24
 
     static var isCurrentWorker: Bool { Thread.current.threadDictionary[marker] as? Bool == true }
 
@@ -255,89 +256,35 @@ public final class SynchronousJavaScriptNetworkLoader: JavaScriptRedirectNetwork
     ) throws -> HTTPResponse {
         try cancellation?.check()
         let settings = ApplicationSettingsStore.shared.settings
-        let request = settings.configure(original)
-        let address = try ApplicationSettingsStore.shared.hostsMap(for: settings)[request.url?.host?.lowercased() ?? ""]
-        if followRedirects || (settings.proxy.isEmpty && address != nil) {
-            let signal = BlockingRequestSignal<HTTPResponse>()
-            // The synchronous JS caller waits for this request. Detached tasks
-            // otherwise default to medium priority and cause priority inversion
-            // during interactive search/source switching.
-            let task = Task.detached(priority: Task.currentPriority) {
-                let value: Result<HTTPResponse, Error>
-                do {
-                    let response: HTTPResponse
-                    if followRedirects { response = try await URLSessionHTTPTransport.shared.data(for: request) }
-                    else { response = try await HostsHTTPTransport.data(for: request, address: address!, ignoreCertificateErrors: settings.ignoreCertificateErrors) }
-                    value = .success(response)
-                } catch HTTPClientError.statusResponse(let response) { value = .success(response) }
-                catch { value = .failure(error) }
-                signal.complete(value)
-            }
-            let cancelToken = cancellation?.addHandler {
-                task.cancel()
-                signal.complete(.failure(CancellationError()))
-            }
-            defer { if let cancelToken { cancellation?.removeHandler(cancelToken) } }
-            let timeout = min(max(request.timeoutInterval, 1), 180)
-            guard signal.wait(timeout: timeout + 1) else {
-                task.cancel()
-                throw URLError(.timedOut)
-            }
-            return try signal.result().get()
+        var request = settings.configure(original)
+        if !followRedirects {
+            let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+            URLProtocol.setProperty(true, forKey: LegadoHTTPRequestProperty.sourceHandlesRedirects, in: mutable)
+            request = mutable as URLRequest
         }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieAcceptPolicy = .always
-        configuration.httpShouldSetCookies = true
-        configuration.httpCookieStorage = .shared
-        try settings.configure(configuration)
-        let delegate: any URLSessionDelegate = followRedirects ? LegadoUnsafeTrustDelegate.shared : JavaScriptRedirectBlocker()
-        let callbackQueue = OperationQueue()
-        callbackQueue.qualityOfService = Thread.current.qualityOfService
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: callbackQueue)
-        defer { session.finishTasksAndInvalidate() }
-        let started = Date()
-        do {
-            let response = try load(request, session: session, cancellation: cancellation)
-            DiagnosticLog.shared.network(request, status: response.statusCode, startedAt: started)
-            return response
-        } catch {
-            DiagnosticLog.shared.network(request, error: error, startedAt: started)
-            throw error
-        }
-    }
-
-    private func load(
-        _ request: URLRequest,
-        session: URLSession,
-        cancellation: RuleExecutionCancellation?
-    ) throws -> HTTPResponse {
-        try cancellation?.check()
+        let configuredRequest = request
         let signal = BlockingRequestSignal<HTTPResponse>()
-        let task = session.dataTask(with: request) { data, response, error in
-            let result: Result<HTTPResponse, Error>
-            if let error {
-                result = .failure(error)
-            } else if let http = response as? HTTPURLResponse, let url = http.url {
-                result = .success(.init(
-                    data: data ?? Data(),
-                    statusCode: http.statusCode,
-                    headers: http.allHeaderFields.reduce(into: [:]) { values, entry in
-                        values[String(describing: entry.key)] = String(describing: entry.value)
-                    },
-                    finalURL: url
-                ))
-            } else {
-                result = .failure(HTTPClientError.nonHTTPResponse)
+        // The synchronous JS caller waits for this request. Detached tasks
+        // otherwise default to medium priority and cause priority inversion
+        // during interactive search/source switching.
+        let task = Task.detached(priority: Task.currentPriority) {
+            let value: Result<HTTPResponse, Error>
+            do {
+                let response = try await URLSessionHTTPTransport.shared.data(for: configuredRequest)
+                value = .success(response)
+            } catch HTTPClientError.statusResponse(let response) {
+                value = .success(response)
+            } catch {
+                value = .failure(error)
             }
-            signal.complete(result)
+            signal.complete(value)
         }
         let cancelToken = cancellation?.addHandler {
             task.cancel()
             signal.complete(.failure(CancellationError()))
         }
         defer { if let cancelToken { cancellation?.removeHandler(cancelToken) } }
-        task.resume()
-        let timeout = min(max(request.timeoutInterval, 1), 180)
+        let timeout = min(max(configuredRequest.timeoutInterval, 1), 180)
         guard signal.wait(timeout: timeout + 1) else {
             task.cancel()
             throw URLError(.timedOut)
@@ -366,25 +313,6 @@ private final class BlockingRequestSignal<Value: Sendable>: @unchecked Sendable 
 
     func result() -> Result<Value, Error> {
         lock.withLock { stored ?? .failure(HTTPClientError.nonHTTPResponse) }
-    }
-}
-
-private final class JavaScriptRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge
-    ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
-        LegadoUnsafeTrustDelegate.resolution(for: challenge)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }
 
@@ -1254,7 +1182,14 @@ public struct JavaScriptRuleEvaluator: Sendable {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method.uppercased()
         request.httpShouldHandleCookies = executionContext.source?.enabledCookieJar == true
-        var requestHeaders = try executionContext.source.map { try BookSourceHeaderResolver().resolve($0) } ?? [:]
+        var requestHeaders = try executionContext.source.map {
+            try BookSourceHeaderResolver().resolve(
+                $0,
+                cancellation: executionContext.cancellation,
+                requestTimeout: executionContext.requestTimeout,
+                maximumResponseBytes: executionContext.maximumResponseBytes
+            )
+        } ?? [:]
         requestHeaders.merge(headers) { _, explicit in explicit }
         if !requestHeaders.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
             requestHeaders["User-Agent"] = ApplicationSettingsStore.shared.settings.effectiveUserAgent
@@ -1268,6 +1203,11 @@ public struct JavaScriptRuleEvaluator: Sendable {
             let explicit = request.value(forHTTPHeaderField: "Cookie") ?? ""
             let merged = Self.mergeCookieHeaders(stored, explicit)
             if !merged.isEmpty { request.setValue(merged, forHTTPHeaderField: "Cookie") }
+        }
+        if let maxBytes = executionContext.maximumResponseBytes {
+            let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+            URLProtocol.setProperty(maxBytes, forKey: LegadoHTTPRequestProperty.maximumResponseBytes, in: mutable)
+            request = mutable as URLRequest
         }
         let response: HTTPResponse
         if let syncLoader = networkLoader as? SynchronousJavaScriptNetworkLoader {
@@ -1294,7 +1234,14 @@ public struct JavaScriptRuleEvaluator: Sendable {
             throw RuleEngineError.invalidInput(rule: rawURL, expected: "java.ajax/connect URL")
         }
         let source = executionContext.source
-        var headers = try source.map { try BookSourceHeaderResolver().resolve($0) } ?? [:]
+        var headers = try source.map {
+            try BookSourceHeaderResolver().resolve(
+                $0,
+                cancellation: executionContext.cancellation,
+                requestTimeout: executionContext.requestTimeout,
+                maximumResponseBytes: executionContext.maximumResponseBytes
+            )
+        } ?? [:]
         headers.merge(extraHeaders) { _, extra in extra }
         let base = URL(string: executionContext.baseURL.isEmpty ? source?.bookSourceUrl ?? "" : executionContext.baseURL)
         var requestBuilder = urlBuilder
@@ -1306,7 +1253,11 @@ public struct JavaScriptRuleEvaluator: Sendable {
         requestContext.cancellation = executionContext.cancellation
         requestContext.nestedRuleDepth = executionContext.nestedRuleDepth
         requestContext.requestTimeout = executionContext.requestTimeout
-        let prepared = try requestBuilder.prepare(rawURL, context: requestContext, baseURL: base, defaultHeaders: headers)
+        requestContext.maximumResponseBytes = executionContext.maximumResponseBytes
+        var prepared = try requestBuilder.prepare(rawURL, context: requestContext, baseURL: base, defaultHeaders: headers)
+        if let maxBytes = executionContext.maximumResponseBytes {
+            prepared.maximumResponseBytes = prepared.maximumResponseBytes.map { min($0, maxBytes) } ?? maxBytes
+        }
         if prepared.useWebView {
             throw RuleEngineError.unsupportedRule(rule: rawURL, feature: "JS 内 WKWebView 请求")
         }

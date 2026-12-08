@@ -13,11 +13,17 @@ public struct RuleDiagnostic: Codable, Hashable, Identifiable, Sendable {
 
     public var id: String { "\(severity.rawValue):\(code):\(rule):\(message)" }
 
+    public static let maximumRuleLength = 1_024
+
     public init(severity: Severity, code: String, message: String, rule: String) {
         self.severity = severity
         self.code = code
         self.message = message
-        self.rule = rule
+        if rule.count > Self.maximumRuleLength {
+            self.rule = String(rule.prefix(Self.maximumRuleLength)) + "…"
+        } else {
+            self.rule = rule
+        }
     }
 }
 

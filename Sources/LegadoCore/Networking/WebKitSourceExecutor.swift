@@ -322,10 +322,18 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
     private func waitIfChallengePage(epoch: Int) async throws {
         for attempt in 0...18 {
             if attempt > 0 { try await Task.sleep(nanoseconds: 500_000_000) }
-            let document = try? await webView.evaluateJavaScript(Self.challengeDocumentScript)
+            let (snapshot, _) = await evaluateJavaScript(Self.challengeDocumentScript) { raw -> (String, String, Bool)? in
+                guard let dictionary = raw as? [String: Any],
+                      let title = dictionary["title"] as? String,
+                      let html = dictionary["html"] as? String,
+                      let hasBody = dictionary["hasBody"] as? Bool else { return nil }
+                return (title, html, hasBody)
+            }
             try Task.checkCancellation()
             guard !completed, navigationEpoch == epoch else { throw CancellationError() }
-            if let document { observeChallenge(document) }
+            if let (title, html, hasBody) = snapshot {
+                challenge.observe(statusCode: mainFrameStatus, title: title, html: html, hasBody: hasBody)
+            }
             if challenge != .waiting { return }
         }
         // An unresolved interstitial is still a response. Return its actual
@@ -338,7 +346,10 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
         challenge.observe(statusCode: mainFrameStatus, title: title, html: html, hasBody: hasBody)
     }
 
-    private func evaluateScriptSafely(_ script: String) async -> (value: String?, error: Error?) {
+    private func evaluateJavaScript<T: Sendable>(
+        _ script: String,
+        transform: @escaping @MainActor (Any) -> T?
+    ) async -> (value: T?, error: Error?) {
         await withCheckedContinuation { continuation in
             webView.evaluateJavaScript(script) { result, error in
                 if let error {
@@ -355,15 +366,21 @@ private final class WebKitRequestSession: NSObject, WKNavigationDelegate, WKScri
                     continuation.resume(returning: (nil, nil))
                     return
                 }
-                if let string = result as? String {
-                    continuation.resume(returning: (string, nil))
-                } else if JSONSerialization.isValidJSONObject(result),
-                          let data = try? JSONSerialization.data(withJSONObject: result, options: [.fragmentsAllowed]) {
-                    continuation.resume(returning: (String(decoding: data, as: UTF8.self), nil))
-                } else {
-                    continuation.resume(returning: (String(describing: result), nil))
-                }
+                continuation.resume(returning: (transform(result), nil))
             }
+        }
+    }
+
+    private func evaluateScriptSafely(_ script: String) async -> (value: String?, error: Error?) {
+        await evaluateJavaScript(script) { result in
+            if let string = result as? String {
+                return string
+            }
+            if JSONSerialization.isValidJSONObject(result),
+               let data = try? JSONSerialization.data(withJSONObject: result, options: [.fragmentsAllowed]) {
+                return String(decoding: data, as: UTF8.self)
+            }
+            return String(describing: result)
         }
     }
 

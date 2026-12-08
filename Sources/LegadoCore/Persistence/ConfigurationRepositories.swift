@@ -228,7 +228,17 @@ public actor SQLiteSearchKeywordRepository: SearchKeywordRepository {
 public actor InMemorySearchKeywordRepository: SearchKeywordRepository {
     private var values: [String: SearchKeyword]
     public init(values: [SearchKeyword] = []) {
-        self.values = Dictionary(uniqueKeysWithValues: values.map { ($0.word, $0) })
+        self.values = values.reduce(into: [String: SearchKeyword](minimumCapacity: values.count)) { table, keyword in
+            if let existing = table[keyword.word] {
+                table[keyword.word] = .init(
+                    word: keyword.word,
+                    usage: max(existing.usage, keyword.usage),
+                    lastUseTime: max(existing.lastUseTime, keyword.lastUseTime)
+                )
+            } else {
+                table[keyword.word] = keyword
+            }
+        }
     }
     public func load(order: SearchKeywordOrder) -> [SearchKeyword] {
         values.values.sorted {
@@ -360,7 +370,7 @@ public actor SQLiteSearchBookRepository: SearchBookRepository {
         key: String?
     ) async throws -> [SearchBook] {
         let sources = try await database.loadBookSources()
-        let sourceMap = Dictionary(uniqueKeysWithValues: sources.map { ($0.bookSourceUrl, $0) })
+        let sourceMap = indexSourcesByURL(sources)
         let books = try await database.loadSearchBooks()
         return books.compactMap { book in
             guard book.name == name,
@@ -378,7 +388,7 @@ public actor SQLiteSearchBookRepository: SearchBookRepository {
 
     public func enabledWithCover(name: String, author: String) async throws -> [SearchBook] {
         let sources = try await database.loadBookSources()
-        let sourceMap = Dictionary(uniqueKeysWithValues: sources.map { ($0.bookSourceUrl, $0) })
+        let sourceMap = indexSourcesByURL(sources)
         let books = try await database.loadSearchBooks()
         return books.compactMap { book in
             guard book.name == name, book.author == author,
@@ -388,6 +398,13 @@ public actor SQLiteSearchBookRepository: SearchBookRepository {
             value.originOrder = source.customOrder
             return value
         }.sorted { $0.originOrder < $1.originOrder }
+    }
+
+    private func indexSourcesByURL(_ sources: [BookSource]) -> [String: BookSource] {
+        sources.reduce(into: [String: BookSource](minimumCapacity: sources.count)) { table, source in
+            if let existing = table[source.bookSourceUrl], existing.enabled, !source.enabled { return }
+            table[source.bookSourceUrl] = source
+        }
     }
 
     public func put(_ books: [SearchBook]) async throws { try await database.putSearchBooks(books) }
@@ -552,7 +569,10 @@ public final class PersistentRuntimeCache: @unchecked Sendable {
 public actor InMemorySearchBookRepository: SearchBookRepository {
     private var values: [String: SearchBook] = [:]
     public init(values: [SearchBook] = []) {
-        self.values = Dictionary(uniqueKeysWithValues: values.map { ($0.bookURL, $0) })
+        self.values = values.reduce(into: [String: SearchBook](minimumCapacity: values.count)) { table, book in
+            if let existing = table[book.bookURL], existing.time > book.time { return }
+            table[book.bookURL] = book
+        }
     }
     public func get(bookURL: String) -> SearchBook? { values[bookURL] }
     public func cachedMatches(keyword: String) async throws -> [SearchBook] {

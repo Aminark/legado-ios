@@ -46,7 +46,11 @@ public struct ReplaceRuleImporter: Sendable {
 
     public func merge(_ incoming: [ReplaceRule], into existing: [ReplaceRule]) -> [ReplaceRule] {
         var result = existing
-        var indexes = Dictionary(uniqueKeysWithValues: result.enumerated().map { ($1.id, $0) })
+        var indexes: [Int64: Int] = [:]
+        indexes.reserveCapacity(result.count)
+        for (offset, rule) in result.enumerated() where indexes[rule.id] == nil {
+            indexes[rule.id] = offset
+        }
         for rule in incoming {
             if let index = indexes[rule.id] {
                 result[index] = rule

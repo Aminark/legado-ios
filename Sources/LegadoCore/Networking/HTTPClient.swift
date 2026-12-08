@@ -1230,6 +1230,7 @@ public actor SourceNetworkPolicy {
         )
         execution.cancellation = cancellation
         execution.requestTimeout = timeout
+        execution.maximumResponseBytes = prepared.maximumResponseBytes
         let snapshot = execution
         let decodedText = response.decodedText
         let transformed = try await withTaskCancellationHandler {

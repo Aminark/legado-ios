@@ -201,7 +201,7 @@ private struct ScriptBrowser: UIViewControllerRepresentable {
         @objc private func done() {
             navigationItem.rightBarButtonItem?.isEnabled = false
             Task {
-                let body = (try? await browser.evaluateJavaScript("document.documentElement.outerHTML")) as? String
+                let body = await captureOuterHTML()
                 if page.source.enabledCookieJar != false {
                     let jar = browser.configuration.websiteDataStore.httpCookieStore
                     let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
@@ -213,9 +213,17 @@ private struct ScriptBrowser: UIViewControllerRepresentable {
                 }
                 let headers = response?.allHeaderFields as? [String: String] ?? [:]
                 let encoded = (try? JSONEncoder().encode(headers)) ?? Data()
-                close(["body": body ?? "", "url": browser.url?.absoluteString ?? "",
+                close(["body": body, "url": browser.url?.absoluteString ?? "",
                                     "status": String(response?.statusCode ?? (browser.url?.scheme == "data" ? 200 : 0)),
                                     "headers": String(decoding: encoded, as: UTF8.self)])
+            }
+        }
+
+        private func captureOuterHTML() async -> String {
+            await withCheckedContinuation { continuation in
+                browser.evaluateJavaScript("document.documentElement ? document.documentElement.outerHTML : ''") { value, _ in
+                    continuation.resume(returning: value as? String ?? "")
+                }
             }
         }
     }

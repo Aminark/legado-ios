@@ -137,7 +137,11 @@ public struct BookSourceImporter: Sendable {
         }
 
         var merged = existing
-        var index = Dictionary(uniqueKeysWithValues: merged.enumerated().map { ($1.id, $0) })
+        var index: [String: Int] = [:]
+        index.reserveCapacity(merged.count)
+        for (offset, source) in merged.enumerated() where index[source.id] == nil {
+            index[source.id] = offset
+        }
         var inserted = 0
         var replaced = 0
         var skipped = 0

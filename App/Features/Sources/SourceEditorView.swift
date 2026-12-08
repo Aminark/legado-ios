@@ -20,15 +20,18 @@ struct SourceEditorView: View {
     init(source: BookSource? = nil, onSaved: ((BookSource) -> Void)? = nil) {
         self.onSaved = onSaved
         original = source
-        let doc = try! BookSourceEditorDocument(source: source ?? BookSource(bookSourceUrl: "", bookSourceName: ""))
-        let json = (try? doc.json()) ?? "{}"
-        initialJSON = json
-        _document = State(initialValue: doc)
-        _jsonText = State(initialValue: json)
+        let draft = source ?? BookSource(bookSourceUrl: "", bookSourceName: "")
+        let initialDocument = (try? BookSourceEditorDocument(source: draft)) ?? BookSourceEditorDocument()
+        let encoded = (try? initialDocument.json()) ?? "{}"
+        initialJSON = encoded
+        _document = State(initialValue: initialDocument)
+        _jsonText = State(initialValue: encoded)
     }
 
     private var isDirty: Bool { mode == 1 ? jsonText != initialJSON : (try? document.json()) != initialJSON }
-    private var currentSection: BookSourceEditorSection { BookSourceEditorSchema.sections.first { $0.id == sectionID }! }
+    private var currentSection: BookSourceEditorSection? {
+        BookSourceEditorSchema.sections.first { $0.id == sectionID } ?? BookSourceEditorSchema.sections.first
+    }
 
     var body: some View {
         ReadingNavigationStack {
@@ -52,16 +55,17 @@ struct SourceEditorView: View {
                     }.padding(.vertical, 6)
                     Form {
                         if sectionID == "options" { options }
-                        else {
-                            Section(currentSection.title) {
-                                ForEach(currentSection.fields) { field in
+                        else if let section = currentSection {
+                            Section(section.title) {
+                                ForEach(section.fields) { field in
                                     NavigationLink {
                                         RuleCodeFieldView(title: field.title, path: field.path, text: string(field.path),
                                                           language: field.isJavaScript ? .javascript : .rule, help: field.help)
                                     } label: {
                                         VStack(alignment: .leading, spacing: 5) {
                                             Text(field.title)
-                                            Text(document.value(at: field.path)?.stringValue.isEmpty == false ? document.value(at: field.path)!.stringValue : field.path)
+                                            let preview = document.value(at: field.path)?.stringValue
+                                            Text((preview?.isEmpty == false ? preview : nil) ?? field.path)
                                                 .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(2)
                                         }
                                     }

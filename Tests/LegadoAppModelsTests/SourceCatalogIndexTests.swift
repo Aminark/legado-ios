@@ -138,6 +138,25 @@ struct SourceCatalogIndexTests {
         #expect(model.selectedFailedIDs.count == model.failedCount)
         #expect(publishCount < 100)
     }
+
+    @Test func batchTestClampsOversizedDiagnosticErrorMessages() async {
+        var broken = BookSource(bookSourceUrl: "https://broken-long-error.example", bookSourceName: "长错误源")
+        broken.searchUrl = "@js:throw new Error('" + String(repeating: "错", count: 600) + "')"
+        let model = SourceBatchTestModel(
+            service: BookSearchService(transport: BatchScaleTestTransport(), networkPolicy: .init(), history: .init()),
+            publishInterval: 0
+        )
+
+        model.start(sources: [broken], keyword: "测试")
+        await model.waitUntilFinished()
+
+        guard case .failed(let message)? = model.statuses[broken.id] else {
+            Issue.record("预期记录为失败状态")
+            return
+        }
+        #expect(message.count <= 241)
+        #expect(message.hasSuffix("…"))
+    }
 }
 
 private actor BatchScaleTestTransport: HTTPTransport {

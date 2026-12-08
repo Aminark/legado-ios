@@ -804,7 +804,9 @@ final class SourceBatchTestModel: ObservableObject {
         )
         let batchConcurrency = min(requestedConcurrency, Self.maximumBatchConcurrency)
 
-        let testWords = Dictionary(uniqueKeysWithValues: testable.map { ($0.id, $0.testKeyword(fallback: keyword)) })
+        let testWords = testable.reduce(into: [String: String](minimumCapacity: testable.count)) { table, source in
+            table[source.id] = source.testKeyword(fallback: keyword)
+        }
         task = Task { [service] in
             for await outcome in service.searchOutcomes(
                 keyword: keyword,
@@ -825,7 +827,8 @@ final class SourceBatchTestModel: ObservableObject {
                 guard !Task.isCancelled, generation == runGeneration else { return }
                 working.completedCount += 1
                 if outcome.books.isEmpty, let message = outcome.diagnostics.first(where: { $0.severity == .error })?.message {
-                    working.statuses[outcome.sourceID] = .failed(message)
+                    let clamped = message.count > 240 ? String(message.prefix(240)) + "…" : message
+                    working.statuses[outcome.sourceID] = .failed(clamped)
                     working.failedCount += 1
                     working.selectedFailedIDs.insert(outcome.sourceID)
                 } else if outcome.books.isEmpty {

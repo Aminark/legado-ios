@@ -1566,7 +1566,11 @@ extension LegadoDatabase {
         try transaction {
             if sections.contains(.books) {
                 var books = try loadBooks()
-                var positions = Dictionary(uniqueKeysWithValues: books.indices.map { (books[$0].id, $0) })
+                var positions: [String: Int] = [:]
+                positions.reserveCapacity(books.count)
+                for index in books.indices where positions[books[index].id] == nil {
+                    positions[books[index].id] = index
+                }
                 // The shelf also has a unique (name, author) constraint. Keep its current
                 // source when an Android library contains the same work under another URL.
                 var works = Set(books.map { [$0.name, $0.author] })

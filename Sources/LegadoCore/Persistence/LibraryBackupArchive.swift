@@ -302,8 +302,21 @@ public actor LibraryBackupService {
         incoming.books.removeAll { skipped.contains($0.id) }
         incoming.chapters = incoming.chapters.filter { !skipped.contains($0.key) }
         let localBooks = before.books.filter { $0.origin == "local" }
-        let localByID = Dictionary(uniqueKeysWithValues: localBooks.map { ($0.id, $0) })
-        let localByWork = Dictionary(uniqueKeysWithValues: localBooks.map { ([$0.name, $0.author], $0) })
+        var localByID: [String: Book] = [:]
+        var localByWork: [[String]: Book] = [:]
+        localByID.reserveCapacity(localBooks.count)
+        localByWork.reserveCapacity(localBooks.count)
+        for book in localBooks {
+            if localByID[book.id] == nil { localByID[book.id] = book }
+            let workKey = [book.name, book.author]
+            if let existing = localByWork[workKey] {
+                if !Self.hasReadableLocalFile(existing), Self.hasReadableLocalFile(book) {
+                    localByWork[workKey] = book
+                }
+            } else {
+                localByWork[workKey] = book
+            }
+        }
         var retainedLocalBooks = Set<String>()
         var missingLocalBooks = Set<String>()
         var localAttachments: [String: [Int]] = [:]

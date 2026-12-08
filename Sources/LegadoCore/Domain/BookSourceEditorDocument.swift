@@ -145,6 +145,10 @@ public enum BookSourceEditorSchema {
 public struct BookSourceEditorDocument: Sendable, Equatable {
     public private(set) var fields: [String: JSONValue]
 
+    public init(fields: [String: JSONValue] = [:]) {
+        self.fields = Self.normalizeRuleFields(fields)
+    }
+
     public init(source: BookSource) throws {
         self = try Self(json: String(decoding: JSONEncoder().encode(source), as: UTF8.self))
     }
@@ -153,13 +157,18 @@ public struct BookSourceEditorDocument: Sendable, Equatable {
         guard case .object(let object) = try JSONValue.decode(data: Data(json.utf8)) else {
             throw BookSourceImportError.invalidDocument("编辑器需要单个书源 JSON 对象")
         }
-        fields = object
-        for key in Self.ruleKeys {
-            if case .string(let text) = fields[key], !text.isEmpty,
-               case .object(let object) = try JSONValue.decode(data: Data(text.utf8)) {
-                fields[key] = .object(object)
-            }
+        fields = Self.normalizeRuleFields(object)
+    }
+
+    private static func normalizeRuleFields(_ rawFields: [String: JSONValue]) -> [String: JSONValue] {
+        var result = rawFields
+        for key in ruleKeys {
+            guard case .string(let text) = result[key], !text.isEmpty,
+                  let decoded = try? JSONValue.decode(data: Data(text.utf8)),
+                  case .object(let nested) = decoded else { continue }
+            result[key] = .object(nested)
         }
+        return result
     }
 
     public func value(at path: String) -> JSONValue? {

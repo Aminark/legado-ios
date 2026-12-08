@@ -10,6 +10,7 @@ public struct URLTemplateContext: Sendable {
     var cancellation: RuleExecutionCancellation?
     var nestedRuleDepth = 0
     var requestTimeout: TimeInterval?
+    var maximumResponseBytes: Int?
     public var key: String?
     public var page: Int?
     public var variables: [String: String]
@@ -538,6 +539,7 @@ public struct LegadoURLBuilder: Sendable {
         execution.cancellation = context.cancellation
         execution.nestedRuleDepth = context.nestedRuleDepth
         execution.requestTimeout = context.requestTimeout
+        execution.maximumResponseBytes = context.maximumResponseBytes
         return try JavaScriptRuleEvaluator(rssVariableStore: rssVariableStore).evaluate(
             script: script, result: result, executionContext: execution
         )

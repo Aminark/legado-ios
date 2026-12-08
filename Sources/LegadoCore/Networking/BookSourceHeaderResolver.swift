@@ -4,14 +4,21 @@ public struct BookSourceHeaderResolver: Sendable {
     public init() {}
 
     public func resolve(_ source: BookSource, includeLoginHeader: Bool = true) throws -> [String: String] {
-        try resolve(source, includeLoginHeader: includeLoginHeader, cancellation: nil, requestTimeout: nil)
+        try resolve(
+            source,
+            includeLoginHeader: includeLoginHeader,
+            cancellation: nil,
+            requestTimeout: nil,
+            maximumResponseBytes: nil
+        )
     }
 
     func resolve(
         _ source: BookSource,
         includeLoginHeader: Bool = true,
         cancellation: RuleExecutionCancellation?,
-        requestTimeout: TimeInterval?
+        requestTimeout: TimeInterval?,
+        maximumResponseBytes: Int? = nil
     ) throws -> [String: String] {
         var headers: [String: String] = [:]
         if let raw = source.header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
@@ -20,6 +27,7 @@ public struct BookSourceHeaderResolver: Sendable {
                 var context = RuleExecutionContext(source: source)
                 context.cancellation = cancellation
                 context.requestTimeout = requestTimeout
+                context.maximumResponseBytes = maximumResponseBytes
                 json = try JavaScriptRuleEvaluator().evaluate(
                     script: String(raw.dropFirst(4)),
                     result: .null,
@@ -29,6 +37,7 @@ public struct BookSourceHeaderResolver: Sendable {
                 var context = RuleExecutionContext(source: source)
                 context.cancellation = cancellation
                 context.requestTimeout = requestTimeout
+                context.maximumResponseBytes = maximumResponseBytes
                 json = try JavaScriptRuleEvaluator().evaluate(
                     script: String(raw.dropFirst(4).dropLast(5)),
                     result: .null,

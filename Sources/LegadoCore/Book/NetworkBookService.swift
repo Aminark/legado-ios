@@ -225,7 +225,8 @@ public struct NetworkBookService: Sendable {
         book initialBook: Book,
         source: BookSource,
         context: RuleExecutionContext = .init(),
-        predecoded: (text: String, json: JSONValue?)? = nil
+        predecoded: (text: String, json: JSONValue?)? = nil,
+        requireName: Bool = false
     ) async -> BookDetailReport {
         var book = initialBook
         guard let rules = source.ruleBookInfo else {
@@ -260,6 +261,9 @@ public struct NetworkBookService: Sendable {
         let name = await evaluate(rules.name, in: document, context: execution)
         execution.variables = name.variables
         if canRename || book.name.isEmpty { book.name = nonempty(name.joinedString) ?? book.name }
+        if requireName, book.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .init(book: book, diagnostics: diagnostics + name.diagnostics)
+        }
         execution.book = book
         let author = await evaluate(rules.author, in: document, context: execution)
         execution.variables = author.variables
@@ -314,7 +318,14 @@ public struct NetworkBookService: Sendable {
         seed.originName = source.bookSourceName
         seed.type = source.bookSourceType
         seed.originOrder = source.customOrder
-        let detail = await analyzeDetail(response: response, book: seed, source: source, context: context, predecoded: predecoded)
+        let detail = await analyzeDetail(
+            response: response,
+            book: seed,
+            source: source,
+            context: context,
+            predecoded: predecoded,
+            requireName: true
+        )
         let book = detail.book
         guard !book.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .init(sourceID: source.id, books: [], diagnostics: detail.diagnostics)

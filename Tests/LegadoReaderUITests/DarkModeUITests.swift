@@ -23,6 +23,42 @@ final class DarkModeUITests: XCTestCase {
         XCTAssertTrue(scroll.waitForExistence(timeout: 5))
     }
 
+    func testLegacyTabBarRestoresAfterOpeningAndClosingBook() {
+        continueAfterFailure = false
+        let app = launch([
+            "-defaultHomePage", "bookshelf", "-themeMode", "1", "-pageAnim", "0",
+            "-uiLegacyCompatibility"
+        ])
+        let shelfTab = app.tabBars.buttons["书架"]
+        XCTAssertTrue(shelfTab.waitForExistence(timeout: 20))
+        XCTAssertTrue(shelfTab.isHittable)
+
+        let book = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS %@ AND NOT label BEGINSWITH %@", "群星沉默时", "继续阅读"
+        )).firstMatch
+        XCTAssertTrue(book.waitForExistence(timeout: 15))
+        book.tap()
+
+        let body = app.textViews["reader.text"]
+        XCTAssertTrue(body.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.tabBars.buttons["书架"].exists && app.tabBars.buttons["书架"].isHittable)
+
+        body.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let back = app.buttons["返回"]
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        back.tap()
+
+        for title in ["书架", "发现", "统计", "我的"] {
+            let tab = app.tabBars.buttons[title]
+            XCTAssertTrue(tab.waitForExistence(timeout: 10), "Tab \(title) should reappear after exiting book")
+            XCTAssertTrue(tab.isHittable, "Tab \(title) should be interactive after exiting book")
+        }
+        app.tabBars.buttons["发现"].tap()
+        XCTAssertTrue(app.staticTexts["下一本好书，在这里遇见"].waitForExistence(timeout: 10))
+        app.tabBars.buttons["书架"].tap()
+        XCTAssertTrue(app.staticTexts["阅读，让时间有了形状"].waitForExistence(timeout: 10))
+    }
+
     func testPrimaryActionsKeepDarkFillInBothAppearances() throws {
         continueAfterFailure = false
         for theme in ["2", "1"] {

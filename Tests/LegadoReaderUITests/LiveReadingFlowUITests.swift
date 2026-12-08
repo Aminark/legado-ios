@@ -39,6 +39,59 @@ final class LiveReadingFlowUITests: XCTestCase {
         attach("detail-from-running-search")
     }
 
+    func testBatchTestAllSourcesFromURLDoesNotCrash() throws {
+        guard let sourceURL = ProcessInfo.processInfo.environment["LEGADO_LIVE_BATCH_SOURCE_TEST_URL"],
+              !sourceURL.isEmpty else {
+            throw XCTSkip("Set LEGADO_LIVE_BATCH_SOURCE_TEST_URL to run the live batch source test")
+        }
+        continueAfterFailure = false
+        app.launchArguments = ["-uiDemoTab", "sources", "-themeMode", "1"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["书源"].waitForExistence(timeout: 30))
+
+        app.buttons["更多"].firstMatch.tap()
+        app.buttons["URL 或粘贴 JSON"].tap()
+        let urlField = app.textFields["https://example.com/sources.json"]
+        XCTAssertTrue(urlField.waitForExistence(timeout: 10))
+        urlField.tap()
+        urlField.typeText(sourceURL)
+        app.navigationBars["导入书源"].buttons["导入"].tap()
+        XCTAssertTrue(app.navigationBars["书源导入预检"].waitForExistence(timeout: 120))
+        let selectMenu = app.navigationBars["书源导入预检"].buttons["选择"]
+        if selectMenu.exists {
+            selectMenu.tap()
+            if app.buttons["全选"].waitForExistence(timeout: 3) {
+                app.buttons["全选"].tap()
+            }
+        }
+        let commitImport = app.navigationBars["书源导入预检"].buttons["导入"]
+        XCTAssertTrue(commitImport.isEnabled)
+        commitImport.tap()
+        XCTAssertTrue(app.alerts["书源导入完成"].waitForExistence(timeout: 90))
+        app.alerts.buttons["好"].tap()
+
+        app.buttons["更多"].firstMatch.tap()
+        app.buttons["测试书源"].tap()
+        XCTAssertTrue(app.navigationBars["书源测试"].waitForExistence(timeout: 10))
+        let startButton = app.navigationBars["书源测试"].buttons["开始"]
+        XCTAssertTrue(startButton.waitForExistence(timeout: 10))
+        startButton.tap()
+
+        let stopButton = app.navigationBars["书源测试"].buttons["停止"]
+        _ = stopButton.waitForExistence(timeout: 10)
+        // Exercise live scrolling and failure filtering while batch test runs past 100+.
+        app.swipeUp()
+        app.swipeDown()
+        waitUntil("Batch test completed without crash", timeout: 360) {
+            self.app.state == .runningForeground && startButton.exists && !stopButton.exists
+        }
+        XCTAssertEqual(app.state, .runningForeground)
+        let progressText = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "已完成 ")).firstMatch
+        XCTAssertTrue(progressText.waitForExistence(timeout: 5))
+        print("[LIVE_BATCH_TEST] \(progressText.label)")
+        attach("batch-test-finished")
+    }
+
     func testImportSearchDetailReadSwitchAndResume() throws {
         guard ProcessInfo.processInfo.environment["LEGADO_LIVE_UI_TESTS"] == "1" else {
             throw XCTSkip("Use the LegadoLiveReadingUITests scheme for real-server testing")

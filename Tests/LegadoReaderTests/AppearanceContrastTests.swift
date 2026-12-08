@@ -161,3 +161,137 @@ final class AppearanceContrastTests: XCTestCase {
         return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
     }
 }
+
+@MainActor
+final class LegacyTabBarRestorationTests: XCTestCase {
+    private func activeWindowScene() throws -> UIWindowScene {
+        try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    }
+
+    private func findTabBar(in controller: UIViewController) -> UITabBar? {
+        if let tabs = controller as? UITabBarController { return tabs.tabBar }
+        for child in controller.children {
+            if let found = findTabBar(in: child) { return found }
+        }
+        return nil
+    }
+
+    private func findNavigationController(in controller: UIViewController) -> UINavigationController? {
+        if let nav = controller as? UINavigationController { return nav }
+        for child in controller.children {
+            if let found = findNavigationController(in: child) { return found }
+        }
+        return nil
+    }
+
+    func testOverlappingHiddenTabBarHandoffRestoresTabBarOnPopAndRepeat() async throws {
+        struct HandoffView: View {
+            @State private var stage = 0
+            var body: some View {
+                ZStack {
+                    if stage == 0 {
+                        ProgressView("正在打开…")
+                            .background(ReadingHiddenTabBar())
+                    } else {
+                        ZStack {
+                            Text("Reader")
+                                .background(ReadingHiddenTabBar())
+                            if stage == 2 {
+                                Text("Nested EPUB")
+                                    .background(ReadingHiddenTabBar())
+                            }
+                        }
+                    }
+                }
+                .task {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    stage = 1
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    stage = 2
+                }
+            }
+        }
+
+        let scene = try activeWindowScene()
+        let rootVC = UIViewController()
+        let nav = UINavigationController(rootViewController: rootVC)
+        let tabs = UITabBarController()
+        tabs.viewControllers = [nav]
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = tabs
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertFalse(tabs.tabBar.isHidden)
+
+        for cycle in 0..<2 {
+            let pushed = UIHostingController(rootView: HandoffView())
+            nav.pushViewController(pushed, animated: false)
+            try await Task.sleep(nanoseconds: 450_000_000)
+            XCTAssertTrue(tabs.tabBar.isHidden, "Cycle \(cycle): tab bar should stay hidden across loading/reader/nested handoffs")
+
+            nav.popViewController(animated: false)
+            try await Task.sleep(nanoseconds: 250_000_000)
+            XCTAssertFalse(tabs.tabBar.isHidden, "Cycle \(cycle): tab bar must reappear after exiting reader")
+        }
+    }
+
+    func testLocalBookBookshelfReadViewHandoffRestoresTabBarAfterExit() async throws {
+        let previousOverride = ReadingCompatibility.legacyUIOverrideForTesting
+        ReadingCompatibility.legacyUIOverrideForTesting = true
+        defer { ReadingCompatibility.legacyUIOverrideForTesting = previousOverride }
+
+        let scene = try activeWindowScene()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let txtURL = tempDir.appendingPathComponent("本地回归测试书.txt")
+        let content = "前言\n测试书籍\n\n第一章 开始\n" + String(repeating: "正文内容段落。\n", count: 80)
+        try Data(content.utf8).write(to: txtURL)
+
+        let bookLibrary = BookLibraryModel.demo(books: [])
+        let sourceLibrary = SourceLibraryModel.demo(sources: [])
+        let replaceRules = ReplaceRuleLibraryModel.demo()
+        let readingActivity = ReadingActivityModel.demo(bookmarks: [], records: [])
+        let rssLibrary = RSSLibraryModel.live()
+        let ruleSubs = RuleSubscriptionModel()
+
+        await bookLibrary.importLocalFiles([txtURL])
+        let importedBook = try XCTUnwrap(bookLibrary.books.first)
+
+        let root = RootTabView()
+            .environmentObject(sourceLibrary)
+            .environmentObject(bookLibrary)
+            .environmentObject(replaceRules)
+            .environmentObject(readingActivity)
+            .environmentObject(rssLibrary)
+            .environmentObject(ruleSubs)
+
+        let host = UIHostingController(rootView: root)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let tabBar = try XCTUnwrap(findTabBar(in: host))
+        let nav = try XCTUnwrap(findNavigationController(in: host))
+        XCTAssertFalse(tabBar.isHidden)
+
+        let readerHost = UIHostingController(rootView:
+            BookshelfReadView(book: importedBook, source: nil, coordinator: bookLibrary.updateCoordinator)
+                .environmentObject(sourceLibrary)
+                .environmentObject(bookLibrary)
+                .environmentObject(replaceRules)
+                .environmentObject(readingActivity)
+        )
+        nav.pushViewController(readerHost, animated: true)
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        XCTAssertTrue(tabBar.isHidden, "Tab bar should be hidden while reading in legacy compatibility mode")
+
+        nav.popViewController(animated: true)
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertFalse(tabBar.isHidden, "Tab bar must be visible after exiting a local book")
+    }
+}

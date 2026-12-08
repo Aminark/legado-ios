@@ -206,10 +206,39 @@ private final class ReaderVectorPreview: NSObject, WKNavigationDelegate {
             view.loadHTMLString(html, baseURL: nil)
         }
         try Task.checkCancellation()
-        let ratio = try await view.evaluateJavaScript("document.images[0].naturalHeight / document.images[0].naturalWidth") as? Double
+        let ratio = try await measureImageAspectRatio()
         guard let ratio, ratio.isFinite, ratio > 0 else { throw ChapterImageError.emptyImage }
         view.frame.size = CGSize(width: 640, height: min(960, max(1, 640 * ratio)))
         return try await view.takeSnapshot(configuration: nil)
+    }
+
+    private func measureImageAspectRatio() async throws -> Double? {
+        let script = """
+        (() => {
+            const img = document.images[0];
+            if (!img || !img.naturalWidth || !img.naturalHeight) return null;
+            return img.naturalHeight / img.naturalWidth;
+        })()
+        """
+        return try await withCheckedThrowingContinuation { continuation in
+            view.evaluateJavaScript(script) { value, error in
+                if let error {
+                    let nsError = error as NSError
+                    if nsError.domain == WKError.errorDomain,
+                       nsError.code == WKError.javaScriptResultTypeIsUnsupported.rawValue {
+                        continuation.resume(returning: nil)
+                    } else {
+                        continuation.resume(throwing: error)
+                    }
+                    return
+                }
+                if let number = value as? NSNumber {
+                    continuation.resume(returning: number.doubleValue)
+                } else {
+                    continuation.resume(returning: value as? Double)
+                }
+            }
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished?.resume(); finished = nil }

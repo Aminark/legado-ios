@@ -100,7 +100,9 @@ public actor BookSearchHistory {
             if ($0.value.success != nil) != ($1.value.success != nil) { return $0.value.success != nil }
             return ($0.value.success ?? $0.value.failure ?? .distantPast) > ($1.value.success ?? $1.value.failure ?? .distantPast)
         }.prefix(512)
-        entries = Dictionary(uniqueKeysWithValues: retained.map { ($0.key, $0.value) })
+        entries = retained.reduce(into: [String: Entry](minimumCapacity: retained.count)) { table, pair in
+            table[pair.key] = pair.value
+        }
         if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: Self.key) }
     }
 }
@@ -257,14 +259,7 @@ public struct BookSearchService: Sendable {
                 await withTaskGroup(of: (SourceSearchOutcome, TimeInterval).self) { group in
                     var complexRunning = 0
                     let complexLimit = min(concurrency, complexCap)
-                    func isComplex(_ source: BookSource) -> Bool {
-                        let template = (source.searchUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if template.contains("@js:") || template.contains("<js>") || template.contains("webview") || template.contains("webjs") {
-                            return true
-                        }
-                        let header = (source.header ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        return header.hasPrefix("@js:") || header.hasPrefix("<js>")
-                    }
+                    func isComplex(_ source: BookSource) -> Bool { Self.isComplexSource(source) }
                     let complexIDs = Set(ordered.filter(isComplex).map(\.id))
                     let normal = ordered.enumerated().filter { !complexIDs.contains($0.element.id) }.map(\.offset)
                     let complex = ordered.enumerated().filter { complexIDs.contains($0.element.id) }.map(\.offset)
@@ -321,6 +316,57 @@ public struct BookSearchService: Sendable {
         }
     }
 
+    private static let inlineTemplateRegex = try? NSRegularExpression(pattern: #"\{\{([\s\S]*?)\}\}"#)
+
+    static func isComplexSource(_ source: BookSource) -> Bool {
+        if let jsLib = source.jsLib?.trimmingCharacters(in: .whitespacesAndNewlines), !jsLib.isEmpty {
+            return true
+        }
+        let template = (source.searchUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let loweredTemplate = template.lowercased()
+        if loweredTemplate.contains("@js:") || loweredTemplate.contains("<js>")
+            || loweredTemplate.contains("webview") || loweredTemplate.contains("webjs")
+            || containsComplexTemplateExpression(template) {
+            return true
+        }
+        let header = (source.header ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let loweredHeader = header.lowercased()
+        if loweredHeader.contains("@js:") || loweredHeader.contains("<js>") || header.contains("{{") {
+            return true
+        }
+        if let rules = source.ruleSearch {
+            let fields = [
+                rules.bookList, rules.name, rules.author, rules.kind,
+                rules.wordCount, rules.lastChapter, rules.intro, rules.coverUrl, rules.bookUrl
+            ]
+            for field in fields {
+                guard let field, !field.isEmpty else { continue }
+                let lowered = field.lowercased()
+                if lowered.contains("@js:") || lowered.contains("<js>")
+                    || containsComplexTemplateExpression(field) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func containsComplexTemplateExpression(_ text: String) -> Bool {
+        guard text.contains("{{"), let regex = inlineTemplateRegex else { return false }
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        for match in matches {
+            guard let range = Range(match.range(at: 1), in: text) else { continue }
+            let expr = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
+            switch expr {
+            case "key", "searchKey", "page", "searchPage":
+                continue
+            default:
+                return true
+            }
+        }
+        return false
+    }
+
     public func search(keyword: String, page: Int, source: BookSource) async -> SourceSearchOutcome {
         await search(keyword: keyword, page: page, source: source, timeoutLimit: 30)
     }
@@ -341,14 +387,17 @@ public struct BookSearchService: Sendable {
             let prepCancellation = RuleExecutionCancellation()
             var prepared = try await withTaskCancellationHandler {
                 try await RuleExecutionWorker.run {
+                    defer { RuleExecutionWorker.recycleVirtualMachineIfNeeded() }
                     let headers = try BookSourceHeaderResolver().resolve(
                         source,
                         cancellation: prepCancellation,
-                        requestTimeout: timeoutLimit
+                        requestTimeout: timeoutLimit,
+                        maximumResponseBytes: maximumResponseBytes
                     )
                     var templateContext = URLTemplateContext(key: keyword, page: page, source: source)
                     templateContext.cancellation = prepCancellation
                     templateContext.requestTimeout = timeoutLimit
+                    templateContext.maximumResponseBytes = maximumResponseBytes
                     return try urlBuilder.prepare(
                         template,
                         context: templateContext,
@@ -397,6 +446,7 @@ public struct BookSearchService: Sendable {
                 ) async -> SourceSearchOutcome {
                     var detailContext = RuleExecutionContext(variables: variables, key: keyword, page: page)
                     detailContext.requestTimeout = timeoutLimit
+                    detailContext.maximumResponseBytes = maximumResponseBytes
                     return await detailService.analyzeSearchDetail(
                         response: response,
                         bookURL: detailURL,
@@ -420,6 +470,7 @@ public struct BookSearchService: Sendable {
                     source: source
                 )
                 listContext.requestTimeout = timeoutLimit
+                listContext.maximumResponseBytes = maximumResponseBytes
                 let listEvaluation = if listRule.isEmpty {
                     RuleEvaluation(variables: response.requestVariables)
                 } else if let root {
@@ -503,6 +554,7 @@ public struct BookSearchService: Sendable {
                                     page: page,
                                     cancellation: cancellation,
                                     requestTimeout: timeoutLimit,
+                                    maximumResponseBytes: maximumResponseBytes,
                                     sanitizer: sanitizer
                                 )
                             }
@@ -559,6 +611,7 @@ public struct BookSearchService: Sendable {
         page: Int,
         cancellation: RuleExecutionCancellation,
         requestTimeout: TimeInterval,
+        maximumResponseBytes: Int,
         sanitizer: MetadataTextSanitizer
     ) -> FieldEvaluation {
         var result = FieldEvaluation()
@@ -577,6 +630,7 @@ public struct BookSearchService: Sendable {
         )
         context.cancellation = cancellation
         context.requestTimeout = requestTimeout
+        context.maximumResponseBytes = maximumResponseBytes
         let name = evaluateSynchronously(rules.name, item: item, baseURL: baseURL, context: context)
         context.variables = name.variables
         context.book?.name = name.joinedString ?? ""

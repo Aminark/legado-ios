@@ -119,9 +119,17 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
 
     /// Restore merges, preserving existing books when another URL has the same name/author.
     public func merging(_ incoming: Self) -> Self {
+        func firstIndexMap<T: Identifiable>(_ items: [T]) -> [T.ID: Int] {
+            var map: [T.ID: Int] = [:]
+            map.reserveCapacity(items.count)
+            for (offset, item) in items.enumerated() where map[item.id] == nil {
+                map[item.id] = offset
+            }
+            return map
+        }
         func union<T: Identifiable>(_ a: [T], _ b: [T]) -> [T] {
             var result = a
-            var indices = Dictionary(uniqueKeysWithValues: a.enumerated().map { ($1.id, $0) })
+            var indices = firstIndexMap(result)
             for value in b {
                 if let index = indices[value.id] {
                     result[index] = value
@@ -136,8 +144,14 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
             let existing = Set(a.map(\.id))
             return a + b.filter { !existing.contains($0.id) }
         }
+        func latestBooksByID(_ items: [Book]) -> [String: Book] {
+            items.reduce(into: [String: Book](minimumCapacity: items.count)) { table, book in
+                if let existing = table[book.id], existing.backupProgress > book.backupProgress { return }
+                table[book.id] = book
+            }
+        }
         var result = incoming
-        var positions = Dictionary(uniqueKeysWithValues: books.indices.map { (books[$0].id, $0) })
+        var positions = firstIndexMap(books)
         var works = Set(books.map { [$0.name, $0.author] })
         result.books = books
         for book in incoming.books {
@@ -162,18 +176,33 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
         result.sources = unionKeepingLocal(sources, incoming.sources)
         result.groups = unionKeepingLocal(groups, incoming.groups)
         result.bookmarks = unionKeepingLocal(bookmarks, incoming.bookmarks)
-        let localRecords = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
+        let localRecords = records.reduce(into: [ReadRecord.ID: ReadRecord](minimumCapacity: records.count)) { table, record in
+            table[record.id] = table[record.id].map { $0.mergingReadTime(record) } ?? record
+        }
         result.records = union(records, incoming.records).map { record in
             localRecords[record.id].map { $0.mergingReadTime(record) } ?? record
         }
-        let localKeywords = Dictionary(uniqueKeysWithValues: searchKeywords.map { ($0.id, $0) })
+        let localKeywords = searchKeywords.reduce(into: [SearchKeyword.ID: SearchKeyword](minimumCapacity: searchKeywords.count)) { table, keyword in
+            if let existing = table[keyword.id] {
+                table[keyword.id] = .init(
+                    word: keyword.word,
+                    usage: max(existing.usage, keyword.usage),
+                    lastUseTime: max(existing.lastUseTime, keyword.lastUseTime)
+                )
+            } else {
+                table[keyword.id] = keyword
+            }
+        }
         result.searchKeywords = union(searchKeywords, incoming.searchKeywords).map { keyword in
             guard let local = localKeywords[keyword.id] else { return keyword }
             return .init(word: keyword.word, usage: max(local.usage, keyword.usage), lastUseTime: max(local.lastUseTime, keyword.lastUseTime))
         }
         result.rssSources = unionKeepingLocal(rssSources, incoming.rssSources)
         result.rssStars = unionKeepingLocal(rssStars, incoming.rssStars)
-        let localRSS = Dictionary(uniqueKeysWithValues: rssReadRecords.map { ($0.id, $0) })
+        let localRSS = rssReadRecords.reduce(into: [RssReadRecord.ID: RssReadRecord](minimumCapacity: rssReadRecords.count)) { table, record in
+            if let existing = table[record.id], (existing.readTime ?? 0) > (record.readTime ?? 0) { return }
+            table[record.id] = record
+        }
         result.rssReadRecords = union(rssReadRecords, incoming.rssReadRecords).map { record in
             guard let local = localRSS[record.id], (local.readTime ?? 0) > (record.readTime ?? 0) else { return record }
             return local
@@ -183,8 +212,8 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
         result.subscriptions = unionKeepingLocal(subscriptions, incoming.subscriptions)
         result.keyboardAssists = unionKeepingLocal(keyboardAssists, incoming.keyboardAssists)
         result.replaceRules = unionKeepingLocal(replaceRules, incoming.replaceRules)
-        let localBooks = Dictionary(uniqueKeysWithValues: books.map { ($0.id, $0) })
-        let incomingBooks = Dictionary(uniqueKeysWithValues: incoming.books.map { ($0.id, $0) })
+        let localBooks = latestBooksByID(books)
+        let incomingBooks = latestBooksByID(incoming.books)
         result.chapters = chapters.merging(incoming.chapters) { old, _ in old }
         for index in result.books.indices {
             let book = result.books[index]

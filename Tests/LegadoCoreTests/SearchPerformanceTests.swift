@@ -210,6 +210,89 @@ struct SearchPerformanceTests {
         }
     }
 
+    @Test func complexSourceDetectionCoversJsLibSearchRulesAndInlineExpressions() {
+        let plain = source("plain")
+        #expect(!BookSearchService.isComplexSource(plain))
+
+        var withPage = source("paged")
+        withPage.searchUrl = "/search?q={{key}}&p={{page}}"
+        #expect(!BookSearchService.isComplexSource(withPage))
+
+        var withJsLib = source("jslib")
+        withJsLib.jsLib = "function helper() { return 'ok'; }"
+        #expect(BookSearchService.isComplexSource(withJsLib))
+
+        var withRuleJS = source("rulejs")
+        withRuleJS.ruleSearch?.bookList = "@js:JSON.parse(result).books"
+        #expect(BookSearchService.isComplexSource(withRuleJS))
+
+        var withInlineExpr = source("inline")
+        withInlineExpr.searchUrl = "/search?q={{java.put('k', key)}}"
+        #expect(BookSearchService.isComplexSource(withInlineExpr))
+
+        var withHeaderJS = source("headerjs")
+        withHeaderJS.header = #"{"X-Sign":"{{source.getKey()}}"}"#
+        #expect(BookSearchService.isComplexSource(withHeaderJS))
+    }
+
+    @Test func synchronousJavaScriptRequestsEnforceBatchMaximumResponseBytes() async throws {
+        let server = try OversizedResponseLoopbackServer(bodyBytes: 64 * 1_024)
+        let port = try await server.start()
+        defer { server.stop() }
+
+        var directSource = source("js-direct-large")
+        directSource.searchUrl = """
+        @js:
+        var resp = java.get('http://127.0.0.1:\(port)/large');
+        'https://unused.example/search?len=' + resp.body().length
+        """
+
+        var ajaxSource = source("js-ajax-large")
+        ajaxSource.searchUrl = """
+        @js:
+        var body = java.ajax('http://127.0.0.1:\(port)/large');
+        if (body.length > 4096) { throw new Error('unbounded:' + body.length); }
+        throw new Error('bounded:' + body)
+        """
+
+        let service = BookSearchService(transport: PerformanceSearchTransport(), history: .init())
+        var outcomes: [String: SourceSearchOutcome] = [:]
+        for await outcome in service.searchOutcomes(
+            keyword: "书",
+            sources: [directSource, ajaxSource],
+            maximumConcurrentSources: 2,
+            includeDisabled: true,
+            maximumConcurrentComplexSources: 1,
+            maximumResponseBytes: 4 * 1_024,
+            recordHistory: false
+        ) {
+            outcomes[outcome.sourceID] = outcome
+        }
+
+        let directError = try #require(outcomes[directSource.id]?.diagnostics.first(where: { $0.severity == .error }))
+        #expect(directError.message.contains("JavaScript"))
+
+        let ajaxError = try #require(outcomes[ajaxSource.id]?.diagnostics.first(where: { $0.severity == .error }))
+        #expect(ajaxError.message.contains("bounded:"))
+        #expect(!ajaxError.message.contains("unbounded:"))
+    }
+
+    @Test func oversizedJavaScriptLibraryDiagnosticRuleIsClamped() throws {
+        var large = source("large-lib")
+        large.jsLib = String(repeating: "a", count: 200_000)
+        do {
+            _ = try JavaScriptRuleEvaluator().evaluate(
+                script: "1",
+                result: .null,
+                executionContext: .init(source: large)
+            )
+            Issue.record("超过上限的 jsLib 应抛出资源限制错误")
+        } catch let error as RuleEngineError {
+            #expect(error.diagnostic.rule.count <= RuleDiagnostic.maximumRuleLength + 1)
+            #expect(error.diagnostic.rule.hasSuffix("…"))
+        }
+    }
+
     private func source(_ name: String) -> BookSource {
         var value = BookSource(bookSourceUrl: "https://\(name).example", bookSourceName: name)
         value.searchUrl = "/search?q={{key}}"

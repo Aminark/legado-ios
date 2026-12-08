@@ -50,7 +50,11 @@ public struct RSSSourceImporter: Sendable {
         addGroup: String? = nil
     ) throws -> [RssSource] {
         var result = existing
-        var indexes = Dictionary(uniqueKeysWithValues: result.enumerated().map { ($0.element.sourceUrl, $0.offset) })
+        var indexes: [String: Int] = [:]
+        indexes.reserveCapacity(result.count)
+        for (offset, source) in result.enumerated() where indexes[source.sourceUrl] == nil {
+            indexes[source.sourceUrl] = offset
+        }
         for original in incoming where !original.sourceUrl.isEmpty {
             var source = original
             if let addGroup, !addGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { source.addGroups(addGroup) }
@@ -69,9 +73,11 @@ public struct RSSSourceImporter: Sendable {
     }
 
     public func defaultSelection(incoming: [RssSource], existing: [RssSource]) -> [Bool] {
-        let current = Dictionary(uniqueKeysWithValues: existing.map { ($0.sourceUrl, $0.lastUpdateTime) })
+        let latestByURL = existing.reduce(into: [String: Int64](minimumCapacity: existing.count)) { table, source in
+            table[source.sourceUrl] = max(table[source.sourceUrl] ?? .min, source.lastUpdateTime)
+        }
         return incoming.map { source in
-            guard let oldTime = current[source.sourceUrl] else { return true }
+            guard let oldTime = latestByURL[source.sourceUrl] else { return true }
             return oldTime < source.lastUpdateTime
         }
     }

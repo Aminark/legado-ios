@@ -139,4 +139,44 @@ struct RuleEditingCompatibilityTests {
         #expect(throws: RuleEngineError.self) { try regex.replacingStrict(pattern: "a", in: "aaa", with: "b") }
         #expect(try regex.replacingStrict(pattern: "a", in: "aa", with: "b") == "bb")
     }
+
+    @Test func editorPreservesPlainStringRuleFieldsAndSupportsEmptyFallback() throws {
+        let json = #"{"bookSourceUrl":"https://plain.example","bookSourceName":"普通规则","ruleSearch":"@css:.item","ruleExplore":"{\"bookList\":\".card\"}"}"#
+        let document = try BookSourceEditorDocument(json: json)
+        #expect(document.value(at: "ruleSearch")?.stringValue == "@css:.item")
+        #expect(document.value(at: "ruleExplore.bookList")?.stringValue == ".card")
+
+        let empty = BookSourceEditorDocument()
+        #expect(empty.fields.isEmpty)
+        #expect(try empty.json() == "{\n\n}")
+    }
+
+    @Test func importersHandleDuplicateKeysInExistingCollections() throws {
+        let first = BookSource(bookSourceUrl: "https://dup.example", bookSourceName: "旧一")
+        let second = BookSource(bookSourceUrl: "https://dup.example", bookSourceName: "旧二")
+        let incoming = BookSource(bookSourceUrl: "https://dup.example", bookSourceName: "新源")
+        let prepared = try BookSourceImporter().prepare(
+            data: JSONEncoder().encode([incoming]),
+            existing: [first, second],
+            duplicatePolicy: .replace
+        )
+        #expect(prepared.replaced == 1)
+        #expect(prepared.sources.first?.bookSourceName == "新源")
+
+        var rssOlder = RssSource(sourceUrl: "https://rss.example", sourceName: "旧")
+        rssOlder.lastUpdateTime = 100
+        var rssNewer = RssSource(sourceUrl: "https://rss.example", sourceName: "新")
+        rssNewer.lastUpdateTime = 300
+        var rssCandidate = RssSource(sourceUrl: "https://rss.example", sourceName: "候选")
+        rssCandidate.lastUpdateTime = 200
+        let selection = RSSSourceImporter().defaultSelection(incoming: [rssCandidate], existing: [rssOlder, rssNewer])
+        #expect(selection == [false])
+        let mergedRSS = try RSSSourceImporter().merge([rssCandidate], into: [rssOlder, rssNewer], duplicatePolicy: .replace)
+        #expect(mergedRSS.first?.sourceName == "候选")
+
+        let ruleA = ReplaceRule(id: 7, name: "甲", pattern: "a", replacement: "b")
+        let ruleB = ReplaceRule(id: 7, name: "乙", pattern: "c", replacement: "d")
+        let mergedRules = ReplaceRuleImporter().merge([ruleB], into: [ruleA, ruleA])
+        #expect(mergedRules.first?.name == "乙")
+    }
 }

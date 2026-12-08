@@ -61,7 +61,9 @@ final class HttpTTSLibraryModel: ObservableObject {
                 errorMessage = "Next 引擎已停用。"
                 return
             }
-            var byID = Dictionary(uniqueKeysWithValues: engines.map { ($0.id, $0) })
+            var byID: [Int64: HttpTTS] = [:]
+            byID.reserveCapacity(engines.count + available.count)
+            for engine in engines { byID[engine.id] = engine }
             for value in available { byID[value.id] = value }
             await persist(Array(byID.values))
         } catch {

@@ -554,4 +554,29 @@ import Testing
         #expect(prepared.manifest.snapshot.books.map(\.name).sorted() == ["合成测试书", "旧容器书"])
         #expect(prepared.manifest.attachments.map(\.path) == ["local/recovered.txt"])
     }
+
+    @Test func snapshotMergingHandlesDuplicateIdentitiesWithoutCrashing() {
+        var local = snapshot()
+        var duplicateBook = local.books[0]
+        duplicateBook.durChapterIndex = 9
+        duplicateBook.durChapterTime = 900
+        local.books.append(duplicateBook)
+
+        let recordA = ReadRecord(deviceId: "d1", bookName: "书", readTime: 60, lastRead: 100)
+        let recordB = ReadRecord(deviceId: "d1", bookName: "书", readTime: 120, lastRead: 200)
+        local.records = [recordA, recordB]
+
+        let keywordA = SearchKeyword(word: "测试", usage: 2, lastUseTime: 100)
+        let keywordB = SearchKeyword(word: "测试", usage: 5, lastUseTime: 300)
+        local.searchKeywords = [keywordA, keywordB]
+
+        let rssA = RssReadRecord(record: "https://rss.example/1", title: "一", readTime: 100)
+        let rssB = RssReadRecord(record: "https://rss.example/1", title: "一", readTime: 400)
+        local.rssReadRecords = [rssA, rssB]
+
+        let merged = local.merging(snapshot())
+        #expect(merged.records.first?.readTime == 120)
+        #expect(merged.searchKeywords.first?.usage == 5)
+        #expect(merged.rssReadRecords.first?.readTime == 400)
+    }
 }
