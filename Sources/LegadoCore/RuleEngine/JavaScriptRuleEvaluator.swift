@@ -602,6 +602,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
         context.setObject(executionContext.baseURL, forKeyedSubscript: "baseUrl" as NSString)
         context.setObject(executionContext.key ?? "", forKeyedSubscript: "key" as NSString)
         context.setObject(executionContext.page ?? 0, forKeyedSubscript: "page" as NSString)
+        if let text = executionContext.variables["speakText"] {
+            context.setObject(text, forKeyedSubscript: "speakText" as NSString)
+        }
+        // Android exposes a numeric rate in expressions, while java.get reads the original string.
+        if let rate = executionContext.variables["speakSpeed"].flatMap(Int.init) {
+            context.setObject(rate, forKeyedSubscript: "speakSpeed" as NSString)
+        }
         installJava(in: context, variables: box, result: result, executionContext: executionContext)
         installCookie(in: context)
         if let source = executionContext.source { installCache(in: context, sourceID: source.id) }

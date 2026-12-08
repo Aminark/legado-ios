@@ -504,17 +504,48 @@ struct SourceNetworkPolicyTests {
         #expect(requests.count == 1)
     }
 
+    @Test(arguments: [10, 15])
+    func httpTTSEvaluatesSpeechExpressionsInJSONRequests(rate: Int) async throws {
+        let url = try #require(URL(string: "https://tts.example/synthesize"))
+        let transport = RecordingPolicyTransport(results: [.success(.init(
+            data: Data([1, 2, 3]), statusCode: 200, headers: ["Content-Type": "audio/mpeg"], finalURL: url
+        ))])
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = HttpTTSService(networkPolicy: .init(), transport: transport, cache: .init(directory: directory))
+        let engine = HttpTTS(id: 13, name: "语速表达式", url: #"""
+        https://tts.example/synthesize,{"method":"POST","body":{
+            "text":{{JSON.stringify(speakText)}},
+            "rate":{{speakSpeed}},
+            "scale":{{speakSpeed / 10}},
+            "legacy":{{java.get('speakSpeed') / 10}},
+            "next":{{speakSpeed + 1}}
+        }}
+        """#)
+        let text = "他说：\"继续。\"\n第二段\\结尾"
+        _ = try await service.audio(engine: engine, text: text, speechRate: rate)
+        let requests = await transport.requests()
+        let data = try #require(requests.first?.httpBody)
+        let body = try JSONValue.decode(data: data)
+        #expect(body["text"] == .string(text))
+        #expect(body["rate"] == .number(Double(rate)))
+        #expect(body["scale"] == .number(Double(rate) / 10))
+        #expect(body["legacy"] == body["scale"])
+        #expect(body["next"] == .number(Double(rate + 1)))
+    }
+
     @Test func httpTTSStreamsChunksAndStoresCompletedResponseInCache() async throws {
         let url = try #require(URL(string: "https://tts.example/stream"))
         let first = Data(repeating: 0x41, count: 4)
         let second = Data(repeating: 0x42, count: 3)
         let transport = RecordingStreamingTransport(url: url, chunks: [first, second])
-        var engine = HttpTTS(id: 12, name: "流式", url: url.absoluteString)
+        var engine = HttpTTS(id: 12, name: "流式", url: url.absoluteString + "?rate={{speakSpeed / 10}}&length={{speakText.length}}")
         engine.contentType = #"audio/.*"#
         let cache = HttpTTSAudioCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
         let service = HttpTTSService(networkPolicy: .init(), transport: transport, cache: cache)
 
         let streamed = try await service.audioStream(engine: engine, text: "第一段", speechRate: 10)
+        #expect(await transport.streamURL?.query == "rate=1&length=3")
         #expect(streamed.isIncremental)
         #expect(streamed.expectedContentLength == 7)
         var received: [Data] = []
@@ -634,6 +665,7 @@ private actor RecordingPolicyTransport: HTTPTransport {
 private actor RecordingStreamingTransport: StreamingHTTPTransport {
     let url: URL
     let values: [Data]
+    private(set) var streamURL: URL?
     private var count = 0
 
     init(url: URL, chunks: [Data]) {
@@ -652,6 +684,7 @@ private actor RecordingStreamingTransport: StreamingHTTPTransport {
     }
 
     func stream(for request: URLRequest) async throws -> HTTPStreamResponse {
+        streamURL = request.url
         count += 1
         let chunks = values
         return .init(
