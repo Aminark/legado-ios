@@ -95,12 +95,43 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, pages[pages.count - 2].offset, accuracy: 0.5)
     }
 
+    func testRepeatedPageTurnsKeepOverlayAcrossScrollRounding() throws {
+        let text = String(repeating: "连续翻页后，正文的屏幕位置应保持不变。\n", count: 300)
+        for style in 0...2 {
+            let reader = pagedReader(text: text, title: "连续翻页", animation: style, fontSize: 21)
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 440, height: 956))
+            let host = UIHostingController(rootView: reader.padding(.vertical, 30 + 1.0 / 3))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            host.view.layoutIfNeeded()
+
+            let view = try XCTUnwrap(findTextView(host.view))
+            let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+            defer { coordinator.invalidate() }
+            coordinator.scroll(to: 0, in: view)
+            for page in 1...8 {
+                let previousOffset = view.contentOffset.y
+                coordinator.turnPage(1)
+                XCTAssertGreaterThan(view.contentOffset.y, previousOffset)
+                // SwiftUI checks geometry again when the committed page number changes.
+                coordinator.cancelTurnIfGeometryChanged(in: view)
+                XCTAssertNotNil(findPageTurnView(in: window), "style=\(style), page=\(page)")
+                coordinator.cancelTurn()
+            }
+        }
+    }
+
     func testOnlyCoverAndCurlUseTheWholeReaderCanvasWithoutResizingTextView() throws {
         for size in [CGSize(width: 430, height: 850), CGSize(width: 850, height: 430), CGSize(width: 1024, height: 1366)] {
             for style in [0, 1, 2] {
                 let text = String(repeating: "全屏翻页保留正文原有分页，但动画纸张延伸到阅读窗口边缘。\n", count: 180)
                 let reader = pagedReader(text: text, title: "全屏动画", animation: style)
                 let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+                // The synthetic iPad viewport otherwise inherits the test phone's 3x scale.
+                if #available(iOS 17.0, *), size.width == 1024 {
+                    window.traitOverrides.displayScale = 2
+                }
                 let host = UIHostingController(rootView: reader.frame(maxWidth: 760).padding(.vertical, 30))
                 window.rootViewController = host
                 window.makeKeyAndVisible()
@@ -111,15 +142,16 @@ final class ReaderPagingGeometryTests: XCTestCase {
                 let originalBounds = view.bounds
                 let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
                 defer { coordinator.invalidate() }
+                coordinator.scroll(to: 0, in: view)
                 XCTAssertGreaterThan(ReaderTextPage.layout(in: view, height: originalBounds.height - 32).count, 1)
 
+                let expectedHost = try XCTUnwrap(style == 1 ? view.superview : host.view)
+                let expectedFrame = style == 1 ? view.convert(view.bounds, to: expectedHost) : expectedHost.bounds
                 coordinator.turnPage(1)
 
                 let overlay = try XCTUnwrap(findPageTurnView(in: window))
-                let expectedHost = try XCTUnwrap(style == 1 ? view.superview : host.view)
                 XCTAssertTrue(overlay.superview === expectedHost)
                 XCTAssertFalse(overlay.superview === window, "Animation must stay below unrelated window siblings and presented UI")
-                let expectedFrame = style == 1 ? view.convert(view.bounds, to: expectedHost) : expectedHost.bounds
                 XCTAssertEqual(overlay.frame, expectedFrame)
                 XCTAssertFalse(overlay.isUserInteractionEnabled)
                 XCTAssertEqual(view.bounds.size, originalBounds.size, "Full-screen animation must not reflow or resize the text view")
@@ -135,7 +167,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
                 XCTAssertEqual(view.contentOffset, committedOffset, "Removing a committed turn must preserve the upstream handoff position")
 
                 if style != 1 {
-                    coordinator.turnPage(1)
+                    coordinator.turnPage(-1)
                     XCTAssertNotNil(findPageTurnView(in: window))
                     host.view.frame.size = CGSize(width: size.height, height: size.width)
                     coordinator.cancelTurnIfGeometryChanged(in: view)

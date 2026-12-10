@@ -1193,14 +1193,24 @@ struct ReaderTextView: UIViewRepresentable {
 
         func cancelTurnIfGeometryChanged(in view: UITextView) {
             guard let turnView else { return }
-            guard let host = parent.turnStyle == .slide ? view.superview : Self.pageTurnCanvas(for: view),
-                  turnView.superview === host,
-                  turnView.frame == (parent.turnStyle == .slide ? view.convert(view.bounds, to: host) : host.bounds),
-                  turnTextFrame == view.convert(view.bounds, to: host) else {
-                cancelTurn()
-                chapterTurn = nil
-                return
+            let host = parent.turnStyle == .slide ? view.superview : Self.pageTurnCanvas(for: view)
+            if let host, turnView.superview === host, let turnTextFrame {
+                let textFrame = view.convert(view.bounds, to: host)
+                let canvasFrame = parent.turnStyle == .slide ? textFrame : host.bounds
+                if Self.matchesFrame(turnView.frame, canvasFrame), Self.matchesFrame(turnTextFrame, textFrame) {
+                    return
+                }
             }
+            cancelTurn()
+            chapterTurn = nil
+        }
+
+        // Converting scrolled bounds to the host can introduce rounding noise
+        // even when the viewport hasn't moved.
+        private static func matchesFrame(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+            let tolerance: CGFloat = 0.001
+            return abs(lhs.minX - rhs.minX) < tolerance && abs(lhs.minY - rhs.minY) < tolerance
+                && abs(lhs.width - rhs.width) < tolerance && abs(lhs.height - rhs.height) < tolerance
         }
 
         private func navigateToAdjacentChapter(direction: Int, in view: UITextView) {
