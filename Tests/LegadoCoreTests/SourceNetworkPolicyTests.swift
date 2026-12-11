@@ -593,6 +593,70 @@ struct SourceNetworkPolicyTests {
         #expect(value.lastUpdateTime > 0)
     }
 
+    @Test func httpTTSImportsAndroidFieldTypesAndPreservesExactIdentifiers() throws {
+        let json = #"""
+        [
+            {"id":" 9007199254740993 ","name":"一","url":"https://tts.example","concurrentRate":2.5,
+             "header":{"Accept":"audio/mpeg","X-Voice":"一"},"enabledCookieJar":1,"lastUpdateTime":9007199254740995},
+            {"id":-100,"name":"二","url":"https://tts.example","concurrentRate":"3/1000",
+             "header":"@js:makeHeaders()","enabledCookieJar":" FALSE ","lastUpdateTime":"1700000000000"}
+        ]
+        """#
+        let values = try HttpTTSImporter.decode(Data(json.utf8))
+        #expect(values.map(\.id) == [9_007_199_254_740_993, -100])
+        #expect(values.map(\.lastUpdateTime) == [9_007_199_254_740_995, 1_700_000_000_000])
+        #expect(values.map(\.concurrentRate) == ["2.5", "3/1000"])
+        #expect(values.map(\.enabledCookieJar) == [true, false])
+        let header = try #require(values[0].header)
+        #expect(try JSONDecoder().decode([String: String].self, from: Data(header.utf8)) == ["Accept": "audio/mpeg", "X-Voice": "一"])
+        #expect(values[1].header == "@js:makeHeaders()")
+        #expect(try HttpTTSImporter.decode(JSONEncoder().encode(values)) == values)
+    }
+
+    @Test func httpTTSImportsSingleEngineInChineseTextEncodings() throws {
+        let json = " \r\n" + #"{"id":42,"name":"中文朗读","url":"https://tts.example","concurrentRate":3,"enabledCookieJar":"1"}"# + " \t\n"
+        let gb18030 = try #require(HTTPTextDecoder.encoding(named: "GB18030"))
+        let formats: [(String.Encoding, [UInt8])] = [
+            (.utf8, []), (.utf8, [0xEF, 0xBB, 0xBF]),
+            (.utf16LittleEndian, [0xFF, 0xFE]), (.utf16LittleEndian, []),
+            (.utf16BigEndian, [0xFE, 0xFF]), (.utf16BigEndian, []),
+            (.utf32LittleEndian, []), (.utf32BigEndian, []), (gb18030, [])
+        ]
+        for (encoding, bom) in formats {
+            let body = try #require(json.data(using: encoding))
+            let engines = try HttpTTSImporter.decode(Data(bom) + body)
+            #expect(engines.map(\.name) == ["中文朗读"])
+            #expect(engines[0].id == 42)
+            #expect(engines[0].concurrentRate == "3")
+            #expect(engines[0].enabledCookieJar == true)
+        }
+    }
+
+    @Test func httpTTSKeepsDistinctEnginesWithoutIDsAcrossRepeatedImports() throws {
+        let json = #"""
+        [{"name":"朗读","url":"https://tts.example","header":{"Voice":"一"}},
+         {"name":"朗读","url":"https://tts.example","header":{"Voice":"二"}}]
+        """#
+        let engines = try HttpTTSImporter.decode(Data(json.utf8))
+        #expect(Set(engines.map(\.id)).count == 2)
+        let reordered = #"{"url":"https://tts.example","header":{"Voice":"一"},"name":"朗读"}"#
+        #expect(try HttpTTSImporter.decode(Data(reordered.utf8)).first?.id == engines[0].id)
+    }
+
+    @Test func httpTTSRejectsEmptyMalformedAndNonEngineDocuments() {
+        let invalid: [(Data, HttpTTSImporter.Failure)] = [
+            (Data(), .empty), (Data("\u{FEFF} \n\t".utf8), .empty), (Data("[]".utf8), .empty),
+            (Data("{".utf8), .invalidJSON), (Data("null".utf8), .invalidJSON),
+            (Data(#"[{"name":"错","url":"ok","header":[]}]"#.utf8), .invalidJSON),
+            (Data(#"{"bookSourceName":"书源"}"#.utf8), .missingFields(1)),
+            (Data(#"[{"name":"一","url":"ok"},{"name":"二","url":" "}]"#.utf8), .missingFields(2)),
+            (Data([0xEF, 0xBB, 0xBF, 0xFF]), .encoding)
+        ]
+        for (data, failure) in invalid {
+            #expect(throws: failure) { try HttpTTSImporter.decode(data) }
+        }
+    }
+
     @Test func httpTTSRejectsTextErrorResponse() async throws {
         let url = try #require(URL(string: "https://tts.example/error"))
         let response = HTTPResponse(

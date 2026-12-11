@@ -565,6 +565,62 @@ final class RuleEditorUITests: XCTestCase {
         app.navigationBars["阅读设置"].buttons.element(boundBy: 0).tap()
     }
 
+    func testEdgeVoiceSelectionFromProfile() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-edgeTtsVoice", "zh-CN-XiaoxiaoNeural"]
+        app.launch()
+        let profile = app.tabBars.buttons["我的"]
+        XCTAssertTrue(profile.waitForExistence(timeout: 15))
+        profile.tap()
+        let settings = app.buttons["profile.waveform"]
+        for _ in 0..<6 where !settings.isHittable { app.swipeUp() }
+        settings.tap()
+
+        let picker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Edge 音色")).firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        picker.tap()
+        XCTAssertTrue(app.navigationBars["Edge 音色"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["云扬（普通话男声）"].exists)
+        let cantonese = app.buttons["晓曼（粤语女声）"]
+        for _ in 0..<4 where !cantonese.isHittable { app.swipeUp() }
+        XCTAssertTrue(cantonese.isHittable)
+        cantonese.tap()
+        XCTAssertTrue(app.navigationBars["在线朗读引擎"].waitForExistence(timeout: 5))
+        XCTAssertTrue(picker.label.contains("晓曼"))
+    }
+
+    func testSpeechEngineToolbarImportsJSONAndPlainTextFiles() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings"]
+        app.launch()
+        let settings = app.buttons["profile.waveform"]
+        XCTAssertTrue(app.tabBars.buttons["我的"].waitForExistence(timeout: 15))
+        for _ in 0..<6 where !settings.isHittable { app.swipeUp() }
+        settings.tap()
+
+        let more = app.navigationBars["在线朗读引擎"].buttons["更多"]
+        for ext in ["json", "txt"] {
+            XCTAssertTrue(more.waitForExistence(timeout: 10))
+            more.tap()
+            app.buttons["导入"].firstMatch.tap()
+            openImportFixtureFolder(in: app)
+            let file = app.collectionViews["File View"].cells.matching(
+                NSPredicate(format: "label BEGINSWITH %@", "TTS-\(ext)")
+            ).firstMatch
+            XCTAssertTrue(file.waitForExistence(timeout: 10))
+            XCTAssertTrue(file.isEnabled)
+            file.tap()
+            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "文件导入语音（\(ext)）")).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+        }
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "文件导入语音（json）")).firstMatch.exists)
+        let imported = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "文件导入语音（txt）")).firstMatch
+        imported.swipeLeft()
+        app.buttons.matching(NSPredicate(format: "label IN %@", ["删除", "Delete"])).firstMatch.tap()
+    }
+
     func testJSONFilePickerOffersOpenAndImportsSelectedFiles() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

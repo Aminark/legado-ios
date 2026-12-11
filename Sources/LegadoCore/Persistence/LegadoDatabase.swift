@@ -684,6 +684,26 @@ public actor LegadoDatabase {
         }
     }
 
+    public func importHttpTTS(_ engines: [HttpTTS]) throws -> [HttpTTS] {
+        var result: [HttpTTS] = []
+        try transaction {
+            let statement = try prepare("""
+                INSERT INTO httpTTS(id, name, payload) VALUES(?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET name = excluded.name, payload = excluded.payload
+                """)
+            defer { sqlite3_finalize(statement) }
+            for engine in engines {
+                sqlite3_reset(statement)
+                sqlite3_bind_int64(statement, 1, engine.id)
+                try bind(engine.name, to: statement, at: 2)
+                try bind(try encoder.encode(engine), to: statement, at: 3)
+                try stepDone(statement)
+            }
+            result = try loadHttpTTS(retiring: [])
+        }
+        return result
+    }
+
     public func loadRuleSubs() throws -> [RuleSub] {
         try load("SELECT payload FROM ruleSubs ORDER BY custom_order, id", as: RuleSub.self)
     }

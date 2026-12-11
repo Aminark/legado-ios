@@ -220,8 +220,8 @@ public extension BookSource {
     }
 }
 
-private extension KeyedDecodingContainer {
-    func decodeFlexible<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T? {
+extension KeyedDecodingContainer {
+    fileprivate func decodeFlexible<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T? {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
         if let value = try? decode(T.self, forKey: key) {
             return value
@@ -238,13 +238,13 @@ private extension KeyedDecodingContainer {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
         if let value = try? decode(Bool.self, forKey: key) { return value }
         if let value = try? decode(Int.self, forKey: key) { return value != 0 }
-        let value = try decode(String.self, forKey: key).lowercased()
+        let value = try decode(String.self, forKey: key).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if ["true", "1", "yes"].contains(value) { return true }
         if ["false", "0", "no"].contains(value) { return false }
         return nil
     }
 
-    func decodeLossyInt(forKey key: Key) throws -> Int? {
+    fileprivate func decodeLossyInt(forKey key: Key) throws -> Int? {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
         if let value = try? decode(Int.self, forKey: key) { return value }
         return Int(try decode(String.self, forKey: key))
@@ -253,7 +253,7 @@ private extension KeyedDecodingContainer {
     func decodeLossyInt64(forKey key: Key) throws -> Int64? {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
         if let value = try? decode(Int64.self, forKey: key) { return value }
-        return Int64(try decode(String.self, forKey: key))
+        return Int64(try decode(String.self, forKey: key).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
 

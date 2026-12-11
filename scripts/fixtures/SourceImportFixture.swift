@@ -47,6 +47,10 @@ final class FixtureAppDelegate: UIResponder, UIApplicationDelegate {
                 try? writeFixture(data, to: documents.appendingPathComponent(name))
             }
         }
+        for ext in ["json", "txt"] {
+            let engine = #"{"id":"-39000039","name":"文件导入语音（\#(ext)）","url":"https://tts.example/test","concurrentRate":2}"#
+            try? writeFixture(Data(engine.utf8), to: documents.appendingPathComponent("TTS-\(ext).\(ext)"))
+        }
         for name in ["TXT-Book.txt", "TXT-Uppercase.TXT"] {
             try? writeFixture(Data("第一章 开始\n这是用于验证本地 TXT 导入的小说正文。\n第二章 后续\n正文继续。".utf8),
                               to: documents.appendingPathComponent(name))

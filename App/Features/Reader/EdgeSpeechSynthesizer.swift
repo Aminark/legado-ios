@@ -5,9 +5,40 @@ import JavaScriptCore
 enum EdgeSpeechVoice: String, CaseIterable, Identifiable {
     case xiaoxiao = "zh-CN-XiaoxiaoNeural"
     case yunxi = "zh-CN-YunxiNeural"
+    case yunyang = "zh-CN-YunyangNeural"
+    case xiaoyi = "zh-CN-XiaoyiNeural"
+    case yunjian = "zh-CN-YunjianNeural"
+    case yunxia = "zh-CN-YunxiaNeural"
+    case xiaobei = "zh-CN-liaoning-XiaobeiNeural"
+    case xiaoni = "zh-CN-shaanxi-XiaoniNeural"
+    case hiuMaan = "zh-HK-HiuMaanNeural"
+    case hiuGaai = "zh-HK-HiuGaaiNeural"
+    case wanLung = "zh-HK-WanLungNeural"
+    case hsiaoChen = "zh-TW-HsiaoChenNeural"
+    case hsiaoYu = "zh-TW-HsiaoYuNeural"
+    case yunJhe = "zh-TW-YunJheNeural"
 
     var id: String { rawValue }
-    var name: String { self == .xiaoxiao ? "晓晓（普通话女声）" : "云希（普通话男声）" }
+    var locale: String { rawValue.split(separator: "-").dropLast().joined(separator: "-") }
+
+    var name: String {
+        switch self {
+        case .xiaoxiao: "晓晓（普通话女声）"
+        case .yunxi: "云希（普通话男声）"
+        case .yunyang: "云扬（普通话男声）"
+        case .xiaoyi: "晓伊（普通话女声）"
+        case .yunjian: "云健（普通话男声）"
+        case .yunxia: "云夏（普通话男声）"
+        case .xiaobei: "晓北（东北话女声）"
+        case .xiaoni: "晓妮（陕西话女声）"
+        case .hiuMaan: "晓曼（粤语女声）"
+        case .hiuGaai: "晓佳（粤语女声）"
+        case .wanLung: "云龙（粤语男声）"
+        case .hsiaoChen: "晓臻（台湾国语女声）"
+        case .hsiaoYu: "晓雨（台湾国语女声）"
+        case .yunJhe: "云哲（台湾国语男声）"
+        }
+    }
 }
 
 actor EdgeSpeechSynthesizer {
@@ -34,23 +65,32 @@ actor EdgeSpeechSynthesizer {
     func audio(text: String, voice: EdgeSpeechVoice, rate: Int, followsSystemRate: Bool) async throws -> Data {
         let percentage = followsSystemRate ? 0 : min(max((rate - 5) * 10, -50), 150)
         var audio = Data()
-        for part in Self.parts(of: Self.escape(text)) {
+        for ssml in Self.ssmlParts(text: text, voice: voice, rate: percentage) {
             try Task.checkCancellation()
             do {
-                audio.append(try await synthesize(part, voice: voice, rate: percentage))
+                audio.append(try await synthesize(ssml))
             } catch let error as URLError where error.code == .networkConnectionLost || error.code == .timedOut {
                 try Task.checkCancellation()
-                audio.append(try await synthesize(part, voice: voice, rate: percentage))
+                audio.append(try await synthesize(ssml))
             } catch Failure.emptyAudio {
                 try Task.checkCancellation()
-                audio.append(try await synthesize(part, voice: voice, rate: percentage))
+                audio.append(try await synthesize(ssml))
             }
         }
         guard !audio.isEmpty else { throw Failure.emptyAudio }
         return audio
     }
 
-    private func synthesize(_ escapedText: String, voice: EdgeSpeechVoice, rate: Int) async throws -> Data {
+    static func ssmlParts(text: String, voice: EdgeSpeechVoice, rate: Int) -> [String] {
+        let speed = rate >= 0 ? "+\(rate)%" : "\(rate)%"
+        return parts(of: escape(text)).map { escapedText in
+            """
+            <speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='\(voice.locale)'><voice name='\(voice.rawValue)'><prosody pitch='+0Hz' rate='\(speed)' volume='+0%'>\(escapedText)</prosody></voice></speak>
+            """
+        }
+    }
+
+    private func synthesize(_ ssml: String) async throws -> Data {
         let connectionID = Self.identifier()
         var components = URLComponents(string: Self.endpoint)!
         components.queryItems = [
@@ -88,10 +128,6 @@ actor EdgeSpeechSynthesizer {
                     {"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"\(Self.format)"}}}}
                     """
                 try await socket.send(.string("X-Timestamp:\(timestamp)\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n\(configuration)\r\n"))
-                let speed = rate >= 0 ? "+\(rate)%" : "\(rate)%"
-                let ssml = """
-                    <speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'><voice name='\(voice.rawValue)'><prosody pitch='+0Hz' rate='\(speed)' volume='+0%'>\(escapedText)</prosody></voice></speak>
-                    """
                 try await socket.send(.string("X-RequestId:\(Self.identifier())\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:\(timestamp)Z\r\nPath:ssml\r\n\r\n\(ssml)"))
 
                 var audio = Data()

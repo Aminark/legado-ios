@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -105,14 +106,25 @@ public struct HttpTTS: Codable, Hashable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        let now = Int64(Date().timeIntervalSince1970 * 1_000)
-        id = (try? values.decode(Int64.self, forKey: .id))
-            ?? Int64((try? values.decode(String.self, forKey: .id)) ?? "")
-            ?? now
+        if let importedID = try? values.decodeLossyInt64(forKey: .id) {
+            id = importedID
+        } else {
+            // Android exports can omit the ID. A clock-based default collapses
+            // several voices decoded in the same millisecond into one engine.
+            let fields = try [String: JSONValue](from: decoder)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let digest = SHA256.hash(data: try encoder.encode(fields))
+            id = digest.prefix(6).reduce(Int64(0)) { ($0 << 8) | Int64($1) }
+        }
         name = try values.decodeIfPresent(String.self, forKey: .name) ?? ""
         url = try values.decodeIfPresent(String.self, forKey: .url) ?? ""
         contentType = try values.decodeIfPresent(String.self, forKey: .contentType)
-        concurrentRate = try values.decodeIfPresent(String.self, forKey: .concurrentRate)
+        if let rate = try? values.decode(String.self, forKey: .concurrentRate) {
+            concurrentRate = rate
+        } else {
+            concurrentRate = try values.decodeIfPresent(Decimal.self, forKey: .concurrentRate).map { String(describing: $0) }
+        }
         loginUrl = try values.decodeIfPresent(String.self, forKey: .loginUrl)
         if let text = try? values.decodeIfPresent(String.self, forKey: .loginUi) {
             loginUi = text
@@ -121,13 +133,17 @@ public struct HttpTTS: Codable, Hashable, Identifiable, Sendable {
         } else {
             loginUi = nil
         }
-        header = try values.decodeIfPresent(String.self, forKey: .header)
+        if let fields = try? values.decode([String: JSONValue].self, forKey: .header) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            header = String(decoding: try encoder.encode(fields), as: UTF8.self)
+        } else {
+            header = try values.decodeIfPresent(String.self, forKey: .header)
+        }
         jsLib = try values.decodeIfPresent(String.self, forKey: .jsLib)
-        enabledCookieJar = try values.decodeIfPresent(Bool.self, forKey: .enabledCookieJar) ?? false
+        enabledCookieJar = try values.decodeLossyBool(forKey: .enabledCookieJar) ?? false
         loginCheckJs = try values.decodeIfPresent(String.self, forKey: .loginCheckJs)
-        lastUpdateTime = (try? values.decode(Int64.self, forKey: .lastUpdateTime))
-            ?? Int64((try? values.decode(String.self, forKey: .lastUpdateTime)) ?? "")
-            ?? now
+        lastUpdateTime = (try? values.decodeLossyInt64(forKey: .lastUpdateTime)) ?? Int64(Date().timeIntervalSince1970 * 1_000)
     }
 }
 

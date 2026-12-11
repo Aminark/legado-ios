@@ -3,23 +3,28 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class HttpTTSLibraryModel: ObservableObject {
+    static let importContentTypes: [UTType] = [.item]
     @Published private(set) var engines: [HttpTTS] = []
     @Published var errorMessage: String?
 
-    private func repository() throws -> SQLiteConfigurationRepository {
-        SQLiteConfigurationRepository(database: try LegadoDatabase.shared())
+    private let openDatabase: @Sendable () throws -> LegadoDatabase
+
+    init(openDatabase: @escaping @Sendable () throws -> LegadoDatabase = { try .shared() }) {
+        self.openDatabase = openDatabase
     }
 
     func load() async {
         do {
-            engines = try await Self.loadStoredEngines()
+            engines = try await Self.loadStoredEngines(openDatabase: openDatabase)
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    nonisolated static func loadStoredEngines() async throws -> [HttpTTS] {
-        let database = try LegadoDatabase.shared()
+    nonisolated static func loadStoredEngines(
+        openDatabase: @Sendable () throws -> LegadoDatabase = { try .shared() }
+    ) async throws -> [HttpTTS] {
+        let database = try openDatabase()
         let file = Bundle.main.url(forResource: "retiredHttpTTS", withExtension: "json")
         let retired = try file.map { try JSONDecoder().decode([HttpTTS].self, from: Data(contentsOf: $0)) } ?? []
         let unconfigured = retired.filter { engine in
@@ -47,25 +52,24 @@ final class HttpTTSLibraryModel: ObservableObject {
         await persist(values)
     }
 
+    func importFile(_ file: SecurityScopedImportURL) async {
+        guard !file.isDirectory else {
+            errorMessage = "所选项目是文件夹，请选择朗读引擎 JSON 文件。"
+            return
+        }
+        do {
+            let data = try await Task.detached(priority: .userInitiated) { try file.readData() }.value
+            await importData(data)
+        } catch {
+            errorMessage = "无法读取朗读引擎文件“\(file.url.lastPathComponent)”：\(error.localizedDescription)"
+        }
+    }
+
     func importData(_ data: Data) async {
         do {
-            let decoder = JSONDecoder()
-            let imported: [HttpTTS]
-            if let array = try? decoder.decode([HttpTTS].self, from: data) {
-                imported = array
-            } else {
-                imported = [try decoder.decode(HttpTTS.self, from: data)]
-            }
-            let available = imported.filter { !$0.isRetiredNextEngine }
-            if !imported.isEmpty, available.isEmpty {
-                errorMessage = "Next 引擎已停用。"
-                return
-            }
-            var byID: [Int64: HttpTTS] = [:]
-            byID.reserveCapacity(engines.count + available.count)
-            for engine in engines { byID[engine.id] = engine }
-            for value in available { byID[value.id] = value }
-            await persist(Array(byID.values))
+            let imported = try await Task.detached(priority: .userInitiated) { try HttpTTSImporter.decode(data) }.value
+            engines = sorted(try await openDatabase().importHttpTTS(imported))
+            errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -80,7 +84,7 @@ final class HttpTTSLibraryModel: ObservableObject {
     private func persist(_ values: [HttpTTS]) async {
         do {
             let values = sorted(values)
-            try await repository().saveHttpTTS(values)
+            try await openDatabase().replaceHttpTTS(values)
             engines = values
         } catch {
             errorMessage = error.localizedDescription
@@ -98,7 +102,6 @@ struct HttpTTSManagementView: View {
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
     @AppStorage("edgeTtsVoice") private var edgeSpeechVoice = EdgeSpeechVoice.xiaoxiao
     @State private var editing: HttpTTS?
-    @State private var importsFile = false
     @State private var exportsFile = false
     @State private var exportDocument = HttpTTSJSONDocument(data: Data("[]".utf8))
     @State private var offlineInstallation = OfflineSpeechSynthesizer.InstallationState.checking
@@ -157,7 +160,15 @@ struct HttpTTSManagementView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("新建", systemImage: "plus") { editing = HttpTTS() }
                 Menu("更多", systemImage: "ellipsis.circle") {
-                    Button("导入", systemImage: "square.and.arrow.down") { importsFile = true }
+                    Button("导入", systemImage: "square.and.arrow.down") {
+                        ReadingDocumentPickerPresenter.present(
+                            contentTypes: HttpTTSLibraryModel.importContentTypes,
+                            allowsMultipleSelection: false
+                        ) { files in
+                            guard let file = files.first else { return }
+                            Task { await model.importFile(file) }
+                        }
+                    }
                     Button("导出", systemImage: "square.and.arrow.up") {
                         do {
                             exportDocument = .init(data: try model.exportData())
@@ -185,15 +196,6 @@ struct HttpTTSManagementView: View {
                 }
             }
         }
-        .fileImporter(isPresented: $importsFile, allowedContentTypes: [.json, .data]) { result in
-            do {
-                let url = try result.get()
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                let data = try Data(contentsOf: url)
-                Task { await model.importData(data) }
-            } catch { model.errorMessage = error.localizedDescription }
-        }
         .fileExporter(
             isPresented: $exportsFile,
             document: exportDocument,
@@ -217,11 +219,42 @@ struct EdgeSpeechVoicePicker: View {
     @Binding var selection: EdgeSpeechVoice
 
     var body: some View {
-        Picker("Edge 音色", selection: $selection) {
-            ForEach(EdgeSpeechVoice.allCases) { voice in
-                Text(voice.name).tag(voice)
+        NavigationLink {
+            EdgeSpeechVoiceList(selection: $selection)
+        } label: {
+            HStack {
+                Text("Edge 音色")
+                Spacer()
+                Text(selection.name).foregroundStyle(.secondary)
             }
+            .contentShape(Rectangle())
         }
+    }
+}
+
+private struct EdgeSpeechVoiceList: View {
+    @Binding var selection: EdgeSpeechVoice
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        List(EdgeSpeechVoice.allCases) { voice in
+            Button {
+                selection = voice
+                dismiss()
+            } label: {
+                HStack {
+                    Text(voice.name).foregroundStyle(.primary)
+                    Spacer()
+                    if voice == selection {
+                        Image(systemName: "checkmark").accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .accessibilityAddTraits(voice == selection ? .isSelected : [])
+        }
+        .navigationTitle("Edge 音色")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
