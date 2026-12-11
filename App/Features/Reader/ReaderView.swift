@@ -52,9 +52,9 @@ struct ReaderView: View {
     @State private var editedContent = ""
     @State private var contentEditError: String?
     @State private var readerSettingSaveError: String?
-    @State private var backgroundImage: UIImage?
     @State private var backgroundError: String?
     @State private var showsBackgroundPicker = false
+    @State private var backgroundPickerTarget: ReaderBackgroundTarget?
     @State private var isInstallingFont = false
     @State private var fontError: String?
     @State private var readerJumpPosition: Int?
@@ -149,7 +149,6 @@ struct ReaderView: View {
     @AppStorage("readerHideStatusBar") private var hideStatusBar = false
     @AppStorage("readerShowBrightness") private var showBrightness = true
     @AppStorage("readerBrightness") private var storedReaderBrightness = 0.0
-    @AppStorage("readerUseBackgroundImage") private var useBackgroundImage = false
     @AppStorage("themeMode") private var themeMode = "0"
     @AppStorage("enableReadRecord") private var enableReadRecord = true
     @State private var pageAnimation: Int
@@ -316,7 +315,7 @@ struct ReaderView: View {
         readerCanvas
             .readerStageBoundary()
             .modifier(ReaderSystemChromeStage(
-                colorScheme: palette.linked ? nil : (resolvedStyle.id == "night" ? .dark : .light),
+                colorScheme: palette.linked ? nil : (isNightChrome ? .dark : .light),
                 hidesStatusBar: hideStatusBar,
                 hidesHomeIndicator: hideHomeIndicator
             ))
@@ -498,6 +497,7 @@ struct ReaderView: View {
 
     private var readerLoadingTasks: some View {
         let generation = model.chapterLoadGeneration
+        let imageFile = palette.resolved.imageFile
         return Color.clear
         .onChange(of: replaceRules.rules) { rules in model.replaceReadingRules(rules, at: readerPosition) }
         .task(id: generation) {
@@ -527,10 +527,7 @@ struct ReaderView: View {
                 offlineInstallation = state
             }
         }
-        .task {
-            let storedImage = await Task.detached(priority: .utility) { ReaderBackgroundStore.load() }.value
-            if !Task.isCancelled, backgroundImage == nil { backgroundImage = storedImage }
-        }
+        .task(id: imageFile) { await palette.loadBackground(imageFile) }
     }
 
     private func loadReaderChapter(generation: Int, continuingSpeech: Bool = false) async {
@@ -669,16 +666,8 @@ struct ReaderView: View {
             readerMenuDismissOverlay
         }
         .background {
-            ZStack {
-                backgroundColor
-                if let backgroundImage = activeBackgroundImage {
-                    Image(uiImage: backgroundImage)
-                        .resizable()
-                        .scaledToFill()
-                }
-            }
-            .clipped()
-            .ignoresSafeArea()
+            ReaderPaperBackground(color: palette.resolved.base.background, image: palette.backgroundImage)
+                .ignoresSafeArea()
         }
     }
 
@@ -701,7 +690,6 @@ struct ReaderView: View {
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .foregroundStyle(foregroundColor)
-            .background(backgroundColor.ignoresSafeArea())
         } else {
             VStack(spacing: 0) {
                 if headerVisible {
@@ -823,8 +811,8 @@ struct ReaderView: View {
         if model.hasImageContent, let chapter = model.currentChapter {
             VStack(spacing: 0) {
                 ReaderComicView(blocks: model.imageBlocks, source: model.imageSource, book: model.book, chapter: chapter,
-                    background: activeBackgroundImage == nil ? resolvedStyle.background : .clear,
-                    foreground: resolvedStyle.foreground, fontSize: CGFloat(fontSize),
+                    background: readerSurfaceColor,
+                    foreground: palette.resolved.foreground, fontSize: CGFloat(fontSize),
                     requestedPosition: model.requestedPosition, jumpPosition: readerJumpPosition,
                     onPosition: { position, page, count in
                         readerPosition = position
@@ -939,8 +927,8 @@ struct ReaderView: View {
             pageAnimation: pageAnimation,
             isEInkMode: themeMode == "3",
             clickActions: clickActions,
-            backgroundColor: activeBackgroundImage == nil ? resolvedStyle.background : .clear,
-            foregroundColor: resolvedStyle.foreground,
+            backgroundColor: readerSurfaceColor,
+            foregroundColor: palette.resolved.foreground,
             requestedPosition: pageAnimation == 3 ? readerPosition : model.requestedPosition,
             jumpPosition: readerJumpPosition,
             renderRevision: readerRenderRevision,
@@ -1003,7 +991,7 @@ struct ReaderView: View {
             holdsDisplayedPage: waitingForChapter,
             chapterGeneration: model.displayedChapterGeneration,
             media: inlineImages.presentation(activate: activateCard), chapterIndex: model.currentIndex, hardwareInput: hardwareInput,
-            paperColor: resolvedStyle.background, paperImage: activeBackgroundImage, adjacentChapterIndex: model.navigationIndex,
+            paperColor: palette.resolved.base.background, paperImage: palette.backgroundImage, adjacentChapterIndex: model.navigationIndex,
             chapterPreview: model.pageTurnPreview
         )
     }
@@ -1011,7 +999,7 @@ struct ReaderView: View {
     @ViewBuilder private var readerMenuDismissOverlay: some View {
         if showsReaderMenu {
             Color.black
-                .opacity(resolvedStyle.id == "night" ? 0.08 : 0.03)
+                .opacity(isNightChrome ? 0.08 : 0.03)
                 .ignoresSafeArea()
                 .contentShape(ReaderMenuDismissShape())
                 .onTapGesture { showsReaderMenu = false }
@@ -1044,20 +1032,16 @@ struct ReaderView: View {
         return min(max(position, 0), max(length - 1, 0))
     }
 
-    private var activeBackgroundImage: UIImage? {
-        themeMode != "3" && useBackgroundImage ? backgroundImage : nil
+    private var readerSurfaceColor: UIColor {
+        palette.backgroundImage == nil ? palette.resolved.base.background : .clear
     }
 
     private var backgroundColor: Color {
-        Color(uiColor: resolvedStyle.background)
+        Color(uiColor: palette.resolved.base.background)
     }
 
     private var foregroundColor: Color {
-        Color(uiColor: resolvedStyle.foreground)
-    }
-
-    private var resolvedStyle: ReaderStylePreset {
-        palette.resolved
+        Color(uiColor: palette.resolved.foreground)
     }
 
     private var headerVisible: Bool {
@@ -1169,7 +1153,7 @@ struct ReaderView: View {
     }
 
     private var isNightChrome: Bool {
-        resolvedStyle.id == "night"
+        palette.resolved.base.id == "night"
     }
 
     private var isEInkChrome: Bool {
@@ -1322,8 +1306,8 @@ struct ReaderView: View {
                 .disabled(model.hasImageContent)
             }
             Divider()
-            Button(resolvedStyle.id == "night" ? "切换为日间" : "切换为夜间", systemImage: resolvedStyle.id == "night" ? "sun.max" : "moon") {
-                toggleNightTheme()
+            Button(isNightChrome ? "切换为日间" : "切换为夜间", systemImage: isNightChrome ? "sun.max" : "moon") {
+                palette.toggleNight()
             }
             .disabled(themeMode == "3")
         } label: {
@@ -1451,10 +1435,6 @@ struct ReaderView: View {
                 UIScreen.main.brightness = CGFloat(value)
             }
         )
-    }
-
-    private func toggleNightTheme() {
-        palette.choose(resolvedStyle.id == "night" ? palette.day : "night")
     }
 
     private func moveChapter(_ direction: Int) {
@@ -1930,14 +1910,15 @@ struct ReaderView: View {
             }
         }
         .readingPhotoPicker(isPresented: $showsBackgroundPicker) { data in
-            backgroundError = nil
-            do {
-                backgroundImage = try ReaderBackgroundStore.save(data)
-                useBackgroundImage = true
-            } catch {
-                backgroundError = error.localizedDescription
+            guard let target = backgroundPickerTarget else { return }
+            backgroundPickerTarget = nil
+            Task {
+                do { try await palette.backgrounds.saveImage(data, for: target) }
+                catch is CancellationError { }
+                catch { backgroundError = error.localizedDescription }
             }
         } onError: { error in
+            backgroundPickerTarget = nil
             backgroundError = error.localizedDescription
         }
         .readingPresentationDetents([.medium, .large])
@@ -2050,113 +2031,63 @@ struct ReaderView: View {
     }
 
     private var styleBackgroundCard: some View {
-        ReaderStyleCard(
-            title: "阅读背景",
-            detail: activeBackgroundImage != nil ? "自定义图片" : resolvedStyle.name,
-            isEInk: isEInkChrome
-        ) {
+        let appearance = palette.resolved
+        let preset = appearance.preset
+        let status = isEInkChrome ? "E-Ink 黑白" : "\(appearance.slot.title) · \(palette.linked ? "已联动" : "未联动")"
+        let enabled = Binding(
+            get: { palette.backgrounds.isEnabled(for: preset) },
+            set: { palette.backgrounds.setEnabled($0, for: preset) }
+        )
+        return ReaderStyleCard(title: "阅读背景", detail: "\(preset.name) · \(status)", isEInk: isEInkChrome) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
-                        ForEach(ReaderStylePreset.legadoDefaults) { preset in
-                            let isSelected = resolvedStyle.id == preset.id && activeBackgroundImage == nil
+                        ForEach(ReaderStylePreset.legadoDefaults) { swatch in
                             ReaderStylePresetSwatch(
-                                preset: preset,
-                                isSelected: isSelected,
+                                preset: swatch,
+                                isSelected: preset.id == swatch.id,
+                                hasImages: palette.backgrounds.hasImages(for: swatch),
                                 isEInk: isEInkChrome
                             ) {
-                                useBackgroundImage = false
-                                palette.choose(preset.id)
+                                backgroundError = nil
+                                palette.choose(swatch.id)
                             }
-                            .id(preset.id)
+                            .id(swatch.id)
                         }
                     }
                     .padding(.horizontal, 14)
                     .padding(.top, 12)
                     .padding(.bottom, 10)
                 }
-                .onAppear {
-                    if activeBackgroundImage == nil {
-                        proxy.scrollTo(resolvedStyle.id, anchor: .center)
-                    }
-                }
+                .onAppear { proxy.scrollTo(preset.id, anchor: .center) }
+                .onChange(of: preset.id) { proxy.scrollTo($0, anchor: .center) }
             }
 
             ReaderStyleDivider(isEInk: isEInkChrome)
-
-            Button {
-                backgroundError = nil
-                showsBackgroundPicker = true
-            } label: {
-                HStack(spacing: 12) {
-                    ReaderStyleIconBadge(systemName: "photo", isEInk: isEInkChrome)
-                    Text("选择背景图片")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 8)
-                    if let backgroundImage {
-                        Image(uiImage: backgroundImage)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 26, height: 26)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(ReaderChromePalette.hairline, lineWidth: 0.5)
-                            }
-                            .accessibilityHidden(true)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ReaderTactileButtonStyle())
-            .accessibilityLabel("选择背景图片")
-
-            if backgroundImage != nil {
-                ReaderStyleDivider(isEInk: isEInkChrome)
-                HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Button { enabled.wrappedValue.toggle() } label: {
                     HStack(spacing: 12) {
                         ReaderStyleIconBadge(systemName: "photo.fill", isEInk: isEInkChrome)
-                        Text("使用背景图片")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.primary)
+                        Text("使用自定义背景").font(.system(size: 14, weight: .medium))
                     }
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
-                    .onTapGesture { useBackgroundImage.toggle() }
-                    .accessibilityHidden(true)
-
-                    Toggle("使用背景图片", isOn: $useBackgroundImage)
-                        .labelsHidden()
-                        .fixedSize()
-                }
-                .padding(.horizontal, 14)
-
-                ReaderStyleDivider(isEInk: isEInkChrome)
-                Button(role: .destructive) {
-                    ReaderBackgroundStore.remove()
-                    backgroundImage = nil
-                    useBackgroundImage = false
-                } label: {
-                    HStack(spacing: 12) {
-                        ReaderStyleIconBadge(systemName: "trash", isDestructive: true, isEInk: isEInkChrome)
-                        Text("删除背景图片")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.red)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
                 }
                 .buttonStyle(ReaderTactileButtonStyle())
-                .accessibilityLabel("删除背景图片")
+                .accessibilityHidden(true)
+
+                Toggle("使用自定义背景", isOn: enabled)
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityIdentifier("使用背景图片")
+            }
+            .padding(.horizontal, 14)
+
+            ForEach(ReaderBackgroundSlot.allCases, id: \.self) { slot in
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                backgroundImageRow(for: preset, slot: slot)
+                ReaderStyleDivider(isEInk: isEInkChrome)
+                backgroundTextColorRow(for: preset, slot: slot)
             }
 
             if let backgroundError {
@@ -2169,6 +2100,67 @@ struct ReaderView: View {
                     .padding(.vertical, 10)
             }
         }
+    }
+
+    private func backgroundImageRow(for preset: ReaderStylePreset, slot: ReaderBackgroundSlot) -> some View {
+        let target = ReaderBackgroundTarget(preset, slot)
+        let configured = palette.backgrounds.file(for: target) != nil
+        return HStack(spacing: 12) {
+            Button {
+                backgroundError = nil
+                backgroundPickerTarget = target
+                showsBackgroundPicker = true
+            } label: {
+                HStack(spacing: 12) {
+                    ReaderStyleIconBadge(systemName: "photo", isEInk: isEInkChrome)
+                    Text("\(slot.title)背景图片").font(.system(size: 14, weight: .medium))
+                    Spacer(minLength: 0)
+                    Text(configured ? "已设置" : "选择").font(.subheadline).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(ReaderTactileButtonStyle())
+            .accessibilityLabel("\(configured ? "更换" : "选择")\(slot.title)背景图片")
+            .accessibilityIdentifier(slot == .day ? "选择背景图片" : "选择夜间背景图片")
+
+            if configured {
+                Button(role: .destructive) {
+                    do {
+                        try palette.backgrounds.removeImage(for: target)
+                        backgroundError = nil
+                    } catch { backgroundError = error.localizedDescription }
+                } label: {
+                    Image(systemName: "trash").frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("删除\(slot.title)背景图片")
+                .accessibilityIdentifier(slot == .day ? "删除背景图片" : "删除夜间背景图片")
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private func backgroundTextColorRow(for preset: ReaderStylePreset, slot: ReaderBackgroundSlot) -> some View {
+        let target = ReaderBackgroundTarget(preset, slot)
+        let backgrounds = palette.backgrounds
+        let defaultColor = slot.defaultStyle(for: palette.defaultDayPreset).foreground
+        return HStack(spacing: 12) {
+            ReaderStyleIconBadge(systemName: "textformat", isEInk: isEInkChrome)
+            ColorPicker("\(slot.title)文字颜色", selection: Binding(
+                get: { Color(uiColor: backgrounds.textColor(for: target) ?? defaultColor) },
+                set: { backgrounds.setTextColor(UIColor($0), for: target) }
+            ), supportsOpacity: false)
+            .font(.system(size: 14, weight: .medium))
+
+            if backgrounds.textColor(for: target) != nil {
+                Button("重置") { backgrounds.setTextColor(nil, for: target) }
+                    .font(.subheadline)
+                    .accessibilityLabel("重置\(slot.title)文字颜色")
+            }
+        }
+        .frame(minHeight: 44)
+        .padding(.horizontal, 14)
     }
 
     private var styleBrightnessCard: some View {

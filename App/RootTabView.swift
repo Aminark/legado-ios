@@ -2272,6 +2272,7 @@ private struct ReadingPreferencesView: View {
     @AppStorage("readerHideHomeIndicator") private var hideHomeIndicator = false
 
     var body: some View {
+        let appearance = palette.resolved
         Form {
             Section("EPUB") {
                 Picker("默认 EPUB 阅读模式", selection: $defaultEPUBMode) {
@@ -2349,7 +2350,10 @@ private struct ReadingPreferencesView: View {
                                 }
                             Text(preset.name).foregroundStyle(.primary)
                             Spacer()
-                            if palette.resolved.id == preset.id {
+                            if palette.backgrounds.hasImages(for: preset) {
+                                Image(systemName: "photo").accessibilityLabel("已设置背景图片")
+                            }
+                            if appearance.preset.id == preset.id {
                                 Image(systemName: "checkmark").foregroundStyle(ReadingTheme.accent)
                             }
                         }
@@ -2361,12 +2365,13 @@ private struct ReadingPreferencesView: View {
                     .tracking(letterSpacing * fontSize)
                     .font(.system(size: fontSize, design: .serif))
                     .lineSpacing(lineSpacing)
-                    .foregroundStyle(Color(uiColor: palette.resolved.foreground))
+                    .foregroundStyle(Color(uiColor: appearance.foreground))
                     .padding(.vertical, 12)
-                    .listRowBackground(Color(uiColor: palette.resolved.background))
+                    .listRowBackground(ReaderPaperBackground(color: appearance.base.background, image: palette.backgroundImage))
             }
         }
         .navigationTitle("阅读设置")
+        .task(id: appearance.imageFile) { await palette.loadBackground(appearance.imageFile) }
     }
 
     private func paddingSlider(_ title: String, value: Binding<Double>) -> some View {

@@ -16,6 +16,13 @@ struct ReaderStylePreset: Identifiable {
     let background: UIColor
     let foreground: UIColor
 
+    private init(id: String, name: String, background: UIColor, foreground: UIColor) {
+        self.id = id
+        self.name = name
+        self.background = background
+        self.foreground = foreground
+    }
+
     static let legadoDefaults: [ReaderStylePreset] = [
         .init(id: "wechat", name: "微信读书", background: UIColor(hex: 0xC0EDC6), foreground: UIColor(hex: 0x0B0B0B)),
         .init(id: "preset1", name: "预设1", background: UIColor(hex: 0xFFFFFF), foreground: UIColor(hex: 0x000000)),
@@ -52,32 +59,107 @@ private extension UIColor {
             alpha: 1
         )
     }
+
+    var readerRGB: UInt32? {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
+        func byte(_ value: CGFloat) -> UInt32 { UInt32((min(max(value, 0), 1) * 255).rounded()) }
+        return byte(r) << 16 | byte(g) << 8 | byte(b)
+    }
 }
 
-enum ReaderBackgroundStore {
-    static let maximumPixelSize = 2560
+enum ReaderBackgroundSlot: String, CaseIterable {
+    case day, night
 
-    static var url: URL {
+    var title: String { self == .day ? "日间" : "夜间" }
+
+    func defaultStyle(for dayPreset: ReaderStylePreset) -> ReaderStylePreset {
+        self == .night ? .resolve("night") : dayPreset
+    }
+}
+
+struct ReaderBackgroundTarget: Hashable {
+    let presetID: String
+    let slot: ReaderBackgroundSlot
+
+    // Only built-in preset IDs and slot names can become path components.
+    init(_ preset: ReaderStylePreset, _ slot: ReaderBackgroundSlot) {
+        self.presetID = preset.id
+        self.slot = slot
+    }
+}
+
+struct ReaderBackgroundFile: Equatable {
+    let url: URL
+    // Replacing a photo at the same path must also invalidate in-flight loads.
+    let revision = UUID()
+}
+
+@MainActor
+final class ReaderBackgroundStore: ObservableObject {
+    static let shared = ReaderBackgroundStore()
+    nonisolated static let maximumPixelSize = 2560
+    private let defaults: UserDefaults
+    private let directory: URL
+    private static let settingsKey = "readerPresetBackgrounds"
+
+    private struct Settings: Codable {
+        var enabled = false
+        var textRGB: [String: UInt32] = [:]
+    }
+
+    @Published private var settings: [String: Settings]
+    @Published private var files: [ReaderBackgroundTarget: ReaderBackgroundFile] = [:]
+    private var pendingImports: [ReaderBackgroundTarget: UUID] = [:]
+
+    init(defaults: UserDefaults = .standard, directory: URL = url.deletingLastPathComponent()) {
+        self.defaults = defaults
+        self.directory = directory
+        settings = defaults.data(forKey: Self.settingsKey).flatMap {
+            try? JSONDecoder().decode([String: Settings].self, from: $0)
+        } ?? [:]
+        for preset in ReaderStylePreset.legadoDefaults {
+            for slot in ReaderBackgroundSlot.allCases {
+                let target = ReaderBackgroundTarget(preset, slot)
+                let url = fileURL(for: target)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    files[target] = ReaderBackgroundFile(url: url)
+                }
+            }
+        }
+        migrateLegacyImage()
+    }
+
+    nonisolated static var url: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Legado/reader-background.jpg")
     }
 
-    static func load(from source: URL = url) -> UIImage? {
+    nonisolated static func load(from source: URL = url) -> UIImage? {
         guard let data = try? Data(contentsOf: source, options: .mappedIfSafe) else { return nil }
         return try? downsample(data)
     }
 
-    static func save(_ data: Data, to target: URL = url) throws -> UIImage {
+    nonisolated static func save(_ data: Data, to target: URL = url) throws -> UIImage {
+        let (image, jpeg) = try prepare(data)
+        try write(jpeg, to: target)
+        return image
+    }
+
+    private nonisolated static func prepare(_ data: Data) throws -> (image: UIImage, jpeg: Data) {
         let image = try downsample(data)
         guard let encoded = image.jpegData(compressionQuality: 0.9) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try encoded.write(to: target, options: .atomic)
-        return image
+        return (image, encoded)
     }
 
-    private static func downsample(_ data: Data) throws -> UIImage {
+    private nonisolated static func write(_ jpeg: Data, to target: URL) throws {
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try jpeg.write(to: target, options: .atomic)
+    }
+
+    private nonisolated static func downsample(_ data: Data) throws -> UIImage {
         // Decode only the size used by the reader, including backgrounds saved
         // by older versions. Full-resolution camera photos can exhaust memory.
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -92,7 +174,83 @@ enum ReaderBackgroundStore {
         return UIImage(cgImage: image)
     }
 
-    static func remove() { try? FileManager.default.removeItem(at: url) }
+    func file(for target: ReaderBackgroundTarget) -> ReaderBackgroundFile? { files[target] }
+
+    func hasImages(for preset: ReaderStylePreset) -> Bool {
+        ReaderBackgroundSlot.allCases.contains { files[ReaderBackgroundTarget(preset, $0)] != nil }
+    }
+
+    func isEnabled(for preset: ReaderStylePreset) -> Bool { settings[preset.id]?.enabled == true }
+
+    func setEnabled(_ enabled: Bool, for preset: ReaderStylePreset) {
+        settings[preset.id, default: Settings()].enabled = enabled
+        persistSettings()
+    }
+
+    func textColor(for target: ReaderBackgroundTarget) -> UIColor? {
+        settings[target.presetID]?.textRGB[target.slot.rawValue].map(UIColor.init(hex:))
+    }
+
+    func setTextColor(_ color: UIColor?, for target: ReaderBackgroundTarget) {
+        settings[target.presetID, default: Settings()].textRGB[target.slot.rawValue] = color?.readerRGB
+        persistSettings()
+    }
+
+    func saveImage(_ data: Data, for target: ReaderBackgroundTarget) async throws {
+        let request = UUID()
+        pendingImports[target] = request
+        defer { if pendingImports[target] == request { pendingImports[target] = nil } }
+        let jpeg = try await Task.detached(priority: .userInitiated) { try Self.prepare(data).jpeg }.value
+        try Task.checkCancellation()
+        guard pendingImports[target] == request else { throw CancellationError() }
+        let url = fileURL(for: target)
+        try Self.write(jpeg, to: url)
+        files[target] = ReaderBackgroundFile(url: url)
+        settings[target.presetID, default: Settings()].enabled = true
+        persistSettings()
+    }
+
+    func removeImage(for target: ReaderBackgroundTarget) throws {
+        pendingImports[target] = nil
+        guard let file = files[target] else { return }
+        do { try FileManager.default.removeItem(at: file.url) }
+        catch CocoaError.fileNoSuchFile { /* Already removed from disk. */ }
+        files[target] = nil
+    }
+
+    private func fileURL(for target: ReaderBackgroundTarget) -> URL {
+        directory.appendingPathComponent("reader-backgrounds", isDirectory: true)
+            .appendingPathComponent("\(target.presetID)-\(target.slot.rawValue).jpg")
+    }
+
+    private func persistSettings() {
+        if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: Self.settingsKey) }
+    }
+
+    private func migrateLegacyImage() {
+        let legacy = directory.appendingPathComponent("reader-background.jpg")
+        guard FileManager.default.fileExists(atPath: legacy.path) else { return }
+        // Pin the destination in case the import needs to retry after a preset change.
+        let ownerKey = "readerLegacyBackgroundPreset"
+        let preset = ReaderStylePreset.resolve(defaults.string(forKey: ownerKey) ?? defaults.string(forKey: "readerTheme") ?? "wechat")
+        defaults.set(preset.id, forKey: ownerKey)
+        let target = ReaderBackgroundTarget(preset, preset.id == "night" ? .night : .day)
+        do {
+            if files[target] == nil {
+                let url = fileURL(for: target)
+                _ = try Self.save(Data(contentsOf: legacy, options: .mappedIfSafe), to: url)
+                files[target] = ReaderBackgroundFile(url: url)
+            }
+            if settings[preset.id] == nil {
+                setEnabled(defaults.bool(forKey: "readerUseBackgroundImage"), for: preset)
+            }
+            try FileManager.default.removeItem(at: legacy)
+            defaults.removeObject(forKey: "readerUseBackgroundImage")
+            defaults.removeObject(forKey: ownerKey)
+        } catch {
+            // Keep the original available for another attempt on the next launch.
+        }
+    }
 }
 
 enum ReaderFontError: LocalizedError, Equatable {
@@ -177,30 +335,140 @@ enum ReaderFontStore {
     }
 }
 
+struct ResolvedReadingPalette {
+    let preset: ReaderStylePreset
+    let slot: ReaderBackgroundSlot
+    let base: ReaderStylePreset
+    let foreground: UIColor
+    let imageFile: ReaderBackgroundFile?
+}
+
+struct ReadingPaletteSelection {
+    var presetID: String
+    var previousDayID: String
+    var manualSlot: ReaderBackgroundSlot?
+    var linked: Bool
+    var applicationMode: String
+
+    private var preset: ReaderStylePreset { .resolve(presetID) }
+
+    var defaultDayPreset: ReaderStylePreset {
+        if preset.id != "night" { return preset }
+        let previous = ReaderStylePreset.resolve(previousDayID)
+        return previous.id == "night" ? .resolve("wechat") : previous
+    }
+
+    private func activeSlot(in scheme: ColorScheme) -> ReaderBackgroundSlot {
+        if linked && applicationMode != "3" {
+            return applicationMode == "2" || (applicationMode == "0" && scheme == .dark) ? .night : .day
+        }
+        return manualSlot ?? (preset.id == "night" ? .night : .day)
+    }
+
+    @MainActor
+    private func owner(for slot: ReaderBackgroundSlot, backgrounds: ReaderBackgroundStore) -> ReaderStylePreset {
+        guard preset.id == "night", slot == .day else { return preset }
+        // An explicit night preset can supply its own day slot. Otherwise restore
+        // the remembered day preset, including that preset's custom settings.
+        let day = ReaderBackgroundTarget(preset, .day)
+        if backgrounds.isEnabled(for: preset), backgrounds.file(for: day) != nil || backgrounds.textColor(for: day) != nil {
+            return preset
+        }
+        return defaultDayPreset
+    }
+
+    @MainActor
+    func resolve(in scheme: ColorScheme, backgrounds: ReaderBackgroundStore) -> ResolvedReadingPalette {
+        let slot = activeSlot(in: scheme)
+        let activePreset = owner(for: slot, backgrounds: backgrounds)
+        let base = applicationMode == "3" ? ReaderStylePreset.eInk : slot.defaultStyle(for: defaultDayPreset)
+        let target = ReaderBackgroundTarget(activePreset, slot)
+        let customized = applicationMode != "3" && backgrounds.isEnabled(for: activePreset)
+        return ResolvedReadingPalette(
+            preset: activePreset, slot: slot, base: base,
+            foreground: customized ? (backgrounds.textColor(for: target) ?? base.foreground) : base.foreground,
+            imageFile: customized ? backgrounds.file(for: target) : nil
+        )
+    }
+
+    mutating func choose(_ id: String, in scheme: ColorScheme) {
+        let chosen = ReaderStylePreset.resolve(id)
+        select(chosen)
+        manualSlot = nil
+        // Day swatches select a pair and continue following the linked appearance.
+        if chosen.id == "night" { requestNight(true, in: scheme) }
+    }
+
+    @MainActor
+    mutating func toggleNight(in scheme: ColorScheme, backgrounds: ReaderBackgroundStore) {
+        guard applicationMode != "3" else { return }
+        let next: ReaderBackgroundSlot = activeSlot(in: scheme) == .day ? .night : .day
+        select(owner(for: .day, backgrounds: backgrounds))
+        manualSlot = next
+        requestNight(next == .night, in: scheme)
+    }
+
+    private mutating func select(_ chosen: ReaderStylePreset) {
+        if chosen.id != "night" { previousDayID = chosen.id }
+        else if preset.id != "night" { previousDayID = preset.id }
+        presetID = chosen.id
+    }
+
+    private mutating func requestNight(_ night: Bool, in scheme: ColorScheme) {
+        guard linked else { return }
+        if applicationMode == "0" {
+            if night != (scheme == .dark) { linked = false }
+        } else if applicationMode != "3" {
+            applicationMode = night ? "2" : "1"
+        }
+    }
+}
+
+@MainActor
 struct ReadingPalettePreference: DynamicProperty {
     @Environment(\.colorScheme) private var systemAppearance
     @AppStorage("themeMode") private var applicationMode = "0"
     @AppStorage("readerTheme") private var preset = "wechat"
     @AppStorage("readerPreviousDayTheme") private var savedDay = "wechat"
+    @AppStorage("readerManualAppearance") private var manualSlot = ""
     @AppStorage("linkReadingAppearance") var linked = false
+    @ObservedObject var backgrounds: ReaderBackgroundStore
+    @State private var loaded: (file: ReaderBackgroundFile, image: UIImage)?
 
-    var day: String { savedDay == "night" ? "wechat" : savedDay }
-    var resolved: ReaderStylePreset {
-        if applicationMode == "3" { return .eInk }
-        guard linked else { return .resolve(preset) }
-        let dark = applicationMode == "2" || (applicationMode == "0" && systemAppearance == .dark)
-        return .resolve(dark ? "night" : (preset == "night" ? day : preset))
+    init(backgrounds: ReaderBackgroundStore = .shared) {
+        self.backgrounds = backgrounds
     }
 
-    func choose(_ id: String) {
-        if id != "night" { savedDay = id }
-        else if resolved.id != "night" && resolved.id != "eink" { savedDay = resolved.id }
-        preset = id
-        guard linked else { return }
-        if applicationMode == "0" {
-            if (id == "night") != (systemAppearance == .dark) { linked = false }
-        } else if applicationMode != "3" {
-            applicationMode = id == "night" ? "2" : "1"
+    private var selection: ReadingPaletteSelection {
+        get {
+            ReadingPaletteSelection(presetID: preset, previousDayID: savedDay, manualSlot: ReaderBackgroundSlot(rawValue: manualSlot),
+                                    linked: linked, applicationMode: applicationMode)
         }
+        nonmutating set {
+            preset = newValue.presetID
+            savedDay = newValue.previousDayID
+            manualSlot = newValue.manualSlot?.rawValue ?? ""
+            linked = newValue.linked
+            applicationMode = newValue.applicationMode
+        }
+    }
+
+    var resolved: ResolvedReadingPalette { selection.resolve(in: systemAppearance, backgrounds: backgrounds) }
+    var defaultDayPreset: ReaderStylePreset { selection.defaultDayPreset }
+    func choose(_ id: String) { selection.choose(id, in: systemAppearance) }
+    func toggleNight() { selection.toggleNight(in: systemAppearance, backgrounds: backgrounds) }
+
+    var backgroundImage: UIImage? {
+        guard let loaded, loaded.file == resolved.imageFile else { return nil }
+        return loaded.image
+    }
+
+    func loadBackground(_ file: ReaderBackgroundFile?) async {
+        guard !Task.isCancelled else { return }
+        guard let file else { loaded = nil; return }
+        guard loaded?.file != file else { return }
+        let image = await Task.detached(priority: .userInitiated) { ReaderBackgroundStore.load(from: file.url) }.value
+        guard !Task.isCancelled else { return }
+        loaded = image.map { (file, $0) }
     }
 }

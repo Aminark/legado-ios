@@ -83,6 +83,331 @@ final class ReaderFontStoreTests: XCTestCase {
 
 @MainActor
 final class AppearanceContrastTests: XCTestCase {
+    private func backgroundFixture() throws -> (defaults: UserDefaults, directory: URL) {
+        let suite = "AppearanceContrastTests." + UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try FileManager.default.removeItem(at: directory)
+        }
+        return (try XCTUnwrap(UserDefaults(suiteName: suite)), directory)
+    }
+
+    private func photo(width: Int = 20) -> Data {
+        let size = CGSize(width: width, height: 10)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            UIColor.orange.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+    }
+
+    private var linkedSelection: ReadingPaletteSelection {
+        .init(presetID: "preset2", previousDayID: "wechat", manualSlot: nil, linked: true, applicationMode: "0")
+    }
+
+    func testBackgroundFilesAreIsolatedByPresetAndSlotAcrossReplacementRemovalAndRelaunch() async throws {
+        let (defaults, directory) = try backgroundFixture()
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let targets = ["preset2", "wechat"].flatMap { id in
+            ReaderBackgroundSlot.allCases.map { ReaderBackgroundTarget(.resolve(id), $0) }
+        }
+        for (index, target) in targets.enumerated() {
+            try await store.saveImage(photo(width: 12 + index), for: target)
+        }
+        let files = try targets.map { try XCTUnwrap(store.file(for: $0)) }
+        XCTAssertEqual(Set(files.map(\.url)).count, targets.count)
+        for (index, file) in files.enumerated() {
+            XCTAssertEqual(ReaderBackgroundStore.load(from: file.url)?.size.width, CGFloat(12 + index))
+            XCTAssertEqual(file.url.deletingLastPathComponent().deletingLastPathComponent().path, directory.path)
+        }
+
+        try await store.saveImage(photo(width: 25), for: targets[0])
+        let replacement = try XCTUnwrap(store.file(for: targets[0]))
+        XCTAssertNotEqual(replacement, files[0])
+        XCTAssertEqual(replacement.url, files[0].url)
+        do {
+            try await store.saveImage(Data("invalid image".utf8), for: targets[0])
+            XCTFail("Corrupt replacement succeeded")
+        } catch {
+            XCTAssertEqual(store.file(for: targets[0]), replacement)
+        }
+        try store.removeImage(for: targets[1])
+        try store.removeImage(for: targets[1])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files[1].url.path))
+
+        let restored = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        XCTAssertNil(restored.file(for: targets[1]))
+        for index in [0, 2, 3] {
+            let file = try XCTUnwrap(restored.file(for: targets[index]))
+            XCTAssertEqual(ReaderBackgroundStore.load(from: file.url)?.size.width, CGFloat(index == 0 ? 25 : 12 + index))
+        }
+    }
+
+    func testIndependentTextColorsPersistResolveAndResetWithoutImages() throws {
+        let (defaults, directory) = try backgroundFixture()
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let preset = ReaderStylePreset.resolve("preset2")
+        let day = ReaderBackgroundTarget(preset, .day)
+        let night = ReaderBackgroundTarget(preset, .night)
+        store.setTextColor(.red, for: day)
+        store.setTextColor(.blue, for: night)
+        store.setEnabled(true, for: preset)
+
+        let restored = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let selection = linkedSelection
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: restored).foreground, .red)
+        XCTAssertEqual(selection.resolve(in: .dark, backgrounds: restored).foreground, .blue)
+        XCTAssertNil(restored.textColor(for: .init(.resolve("wechat"), .day)))
+        XCTAssertFalse(restored.isEnabled(for: .resolve("wechat")))
+
+        restored.setEnabled(false, for: preset)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: restored).foreground, preset.foreground)
+        restored.setEnabled(true, for: preset)
+        restored.setTextColor(nil, for: night)
+        let reset = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: reset).foreground, .red)
+        XCTAssertEqual(selection.resolve(in: .dark, backgrounds: reset).foreground, ReaderStylePreset.resolve("night").foreground)
+        reset.setTextColor(nil, for: day)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: reset).foreground, preset.foreground)
+    }
+
+    func testLinkedSystemForcedLightForcedDarkAndEInkResolveImagesAndColorsTogether() async throws {
+        let (defaults, directory) = try backgroundFixture()
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let preset = ReaderStylePreset.resolve("preset2")
+        for slot in ReaderBackgroundSlot.allCases {
+            let target = ReaderBackgroundTarget(preset, slot)
+            try await store.saveImage(photo(), for: target)
+            store.setTextColor(slot == .day ? .green : .blue, for: target)
+        }
+        var selection = linkedSelection
+        for mode in ["0", "1", "2", "3"] {
+            selection.applicationMode = mode
+            for scheme in [ColorScheme.light, .dark] {
+                let result = selection.resolve(in: scheme, backgrounds: store)
+                XCTAssertEqual(result.preset.id, preset.id)
+                if mode == "3" {
+                    XCTAssertNil(result.imageFile)
+                    XCTAssertEqual(result.base.id, "eink")
+                    XCTAssertEqual(result.base.background, ReaderStylePreset.eInk.background)
+                    XCTAssertEqual(result.foreground, ReaderStylePreset.eInk.foreground)
+                } else {
+                    let night = mode == "2" || (mode == "0" && scheme == .dark)
+                    let expected = night ? ReaderStylePreset.resolve("night") : preset
+                    XCTAssertEqual(result.slot, night ? .night : .day)
+                    XCTAssertEqual(result.base.id, expected.id)
+                    XCTAssertEqual(result.base.background, expected.background)
+                    XCTAssertEqual(result.foreground, night ? .blue : .green)
+                    let file = try XCTUnwrap(store.file(for: .init(preset, night ? .night : .day)))
+                    XCTAssertEqual(result.imageFile, file)
+                }
+            }
+        }
+    }
+
+    func testNightFallsBackToSolidEvenWithADayPhotoAndAnotherPresetsNightPhoto() async throws {
+        let (defaults, directory) = try backgroundFixture()
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let preset = ReaderStylePreset.resolve("preset2")
+        try await store.saveImage(photo(), for: .init(preset, .day))
+        try await store.saveImage(photo(), for: .init(.resolve("night"), .night))
+        let selection = linkedSelection
+        XCTAssertNotNil(selection.resolve(in: .light, backgrounds: store).imageFile)
+        let dark = selection.resolve(in: .dark, backgrounds: store)
+        XCTAssertNil(dark.imageFile)
+        XCTAssertEqual(dark.base.background, ReaderStylePreset.resolve("night").background)
+        XCTAssertEqual(dark.foreground, ReaderStylePreset.resolve("night").foreground)
+
+        store.setEnabled(false, for: preset)
+        XCTAssertNil(selection.resolve(in: .light, backgrounds: store).imageFile)
+        XCTAssertTrue(store.hasImages(for: preset))
+        store.setEnabled(true, for: preset)
+        XCTAssertNotNil(selection.resolve(in: .light, backgrounds: store).imageFile)
+    }
+
+    func testSwatchesAndManualNightSwitchPreservePresetOwnershipAndLinkage() async throws {
+        let (defaults, directory) = try backgroundFixture()
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let dayPreset = ReaderStylePreset.resolve("preset3")
+        let pairedNight = ReaderBackgroundTarget(dayPreset, .night)
+        let explicitNight = ReaderBackgroundTarget(.resolve("night"), .night)
+        try await store.saveImage(photo(), for: pairedNight)
+        try await store.saveImage(photo(), for: explicitNight)
+        var selection = linkedSelection
+        selection.choose(dayPreset.id, in: .dark)
+        XCTAssertTrue(selection.linked)
+        XCTAssertEqual(selection.resolve(in: .dark, backgrounds: store).imageFile, store.file(for: pairedNight))
+        selection.toggleNight(in: .dark, backgrounds: store)
+        XCTAssertFalse(selection.linked)
+        XCTAssertEqual(selection.resolve(in: .dark, backgrounds: store).base.id, dayPreset.id)
+        selection.toggleNight(in: .light, backgrounds: store)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: store).imageFile, store.file(for: pairedNight))
+
+        selection.choose("night", in: .light)
+        XCTAssertEqual(selection.previousDayID, dayPreset.id)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: store).imageFile, store.file(for: explicitNight))
+        selection.linked = true
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: store).preset.id, dayPreset.id)
+        XCTAssertEqual(selection.resolve(in: .dark, backgrounds: store).preset.id, "night")
+        selection.applicationMode = "2"
+        selection.toggleNight(in: .dark, backgrounds: store)
+        XCTAssertEqual(selection.applicationMode, "1")
+        XCTAssertTrue(selection.linked)
+        XCTAssertEqual(selection.resolve(in: .dark, backgrounds: store).base.id, dayPreset.id)
+        selection.toggleNight(in: .light, backgrounds: store)
+        XCTAssertEqual(selection.applicationMode, "2")
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: store).imageFile, store.file(for: pairedNight))
+        selection.choose("preset1", in: .dark)
+        XCTAssertNil(selection.resolve(in: .dark, backgrounds: store).imageFile)
+        selection.choose(dayPreset.id, in: .dark)
+        XCTAssertEqual(selection.resolve(in: .dark, backgrounds: store).imageFile, store.file(for: pairedNight))
+    }
+
+    func testExplicitNightPresetCanUseItsOwnDaySlotOrRestoreThePreviousDayPreset() async throws {
+        let (defaults, directory) = try backgroundFixture()
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let previous = ReaderStylePreset.resolve("preset2")
+        let night = ReaderStylePreset.resolve("night")
+        let previousDay = ReaderBackgroundTarget(previous, .day)
+        let customDay = ReaderBackgroundTarget(night, .day)
+        try await store.saveImage(photo(), for: previousDay)
+        var selection = linkedSelection
+        selection.choose("night", in: .dark)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: store).imageFile, store.file(for: previousDay))
+
+        try await store.saveImage(photo(width: 30), for: customDay)
+        store.setTextColor(.green, for: customDay)
+        let light = selection.resolve(in: .light, backgrounds: store)
+        XCTAssertEqual(light.preset.id, night.id)
+        XCTAssertEqual(light.base.id, previous.id)
+        XCTAssertEqual(light.foreground, .green)
+        XCTAssertEqual(light.imageFile, store.file(for: customDay))
+        XCTAssertNil(selection.resolve(in: .dark, backgrounds: store).imageFile)
+
+        selection.toggleNight(in: .dark, backgrounds: store)
+        XCTAssertFalse(selection.linked)
+        XCTAssertEqual(selection.resolve(in: .dark, backgrounds: store).imageFile, light.imageFile)
+        selection.toggleNight(in: .light, backgrounds: store)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: store).base.id, night.id)
+        selection.linked = true
+        try store.removeImage(for: customDay)
+        XCTAssertNil(selection.resolve(in: .light, backgrounds: store).imageFile)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: store).foreground, .green)
+        store.setTextColor(nil, for: customDay)
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: store).imageFile, store.file(for: previousDay))
+    }
+
+    func testLegacyDayPhotoMigratesOnceToItsPresetAndNeverBecomesANightPhoto() throws {
+        let (defaults, directory) = try backgroundFixture()
+        let legacy = directory.appendingPathComponent("reader-background.jpg")
+        try photo().write(to: legacy)
+        defaults.set("paper", forKey: "readerTheme")
+        defaults.set(true, forKey: "readerUseBackgroundImage")
+
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let selection = linkedSelection
+        let migrated = try XCTUnwrap(selection.resolve(in: .light, backgrounds: store).imageFile)
+        XCTAssertEqual(ReaderBackgroundStore.load(from: migrated.url)?.size.width, 20)
+        XCTAssertNil(selection.resolve(in: .dark, backgrounds: store).imageFile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        defaults.set("wechat", forKey: "readerTheme")
+        let restored = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        XCTAssertFalse(restored.hasImages(for: .resolve("wechat")))
+        XCTAssertEqual(selection.resolve(in: .light, backgrounds: restored).imageFile?.url, migrated.url)
+        try restored.removeImage(for: .init(.resolve("preset2"), .day))
+        XCTAssertFalse(ReaderBackgroundStore(defaults: defaults, directory: directory).hasImages(for: .resolve("preset2")))
+    }
+
+    func testLegacyNightPhotoKeepsItsNightSlotAndDisabledPreference() throws {
+        let (defaults, directory) = try backgroundFixture()
+        try photo().write(to: directory.appendingPathComponent("reader-background.jpg"))
+        defaults.set("dark", forKey: "readerTheme")
+        defaults.set(false, forKey: "readerUseBackgroundImage")
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        let night = ReaderStylePreset.resolve("night")
+        XCTAssertNotNil(store.file(for: .init(night, .night)))
+        XCTAssertNil(store.file(for: .init(night, .day)))
+        XCTAssertFalse(store.isEnabled(for: night))
+        XCTAssertFalse(store.hasImages(for: .resolve("wechat")))
+    }
+
+    func testInterruptedMigrationRetriesForTheOriginalPreset() throws {
+        let (defaults, directory) = try backgroundFixture()
+        let legacy = directory.appendingPathComponent("reader-background.jpg")
+        try photo().write(to: legacy)
+        defaults.set("preset3", forKey: "readerTheme")
+        defaults.set(true, forKey: "readerUseBackgroundImage")
+        let blockedDirectory = directory.appendingPathComponent("reader-backgrounds")
+        try Data().write(to: blockedDirectory)
+        let first = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        XCTAssertFalse(first.hasImages(for: .resolve("preset3")))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.path))
+
+        try FileManager.default.removeItem(at: blockedDirectory)
+        defaults.set("night", forKey: "readerTheme")
+        let retry = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        XCTAssertNotNil(retry.file(for: .init(.resolve("preset3"), .day)))
+        XCTAssertTrue(retry.isEnabled(for: .resolve("preset3")))
+        XCTAssertFalse(retry.hasImages(for: .resolve("night")))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
+    func testHostedPaletteDropsTheDayPhotoAndLoadsOnlyTheNightSlotInADarkWindow() async throws {
+        struct Frame: Equatable {
+            let slot: ReaderBackgroundSlot
+            let width: CGFloat?
+        }
+        struct Probe: View {
+            var palette: ReadingPalettePreference
+            let observe: (Frame) -> Void
+
+            var body: some View {
+                let appearance = palette.resolved
+                let image = palette.backgroundImage
+                let frame = Frame(slot: appearance.slot, width: image?.size.width)
+                ReaderPaperBackground(color: appearance.base.background, image: image)
+                    .onAppear { observe(frame) }
+                    .onChange(of: frame, perform: observe)
+                    .task(id: appearance.imageFile) { await palette.loadBackground(appearance.imageFile) }
+            }
+        }
+
+        let (defaults, directory) = try backgroundFixture()
+        defaults.set("preset3", forKey: "readerTheme")
+        defaults.set(true, forKey: "linkReadingAppearance")
+        defaults.set("0", forKey: "themeMode")
+        let store = ReaderBackgroundStore(defaults: defaults, directory: directory)
+        try await store.saveImage(photo(), for: .init(.resolve("preset3"), .day))
+        let dayLoaded = expectation(description: "Day photo displayed")
+        let nightRendered = expectation(description: "Night fallback displayed")
+        let nightLoaded = expectation(description: "Night photo displayed")
+        let probe = Probe(palette: ReadingPalettePreference(backgrounds: store)) { frame in
+            if frame.slot == .day, frame.width == 20 { dayLoaded.fulfill() }
+            if frame.slot == .night {
+                switch frame.width {
+                case nil: nightRendered.fulfill()
+                case 30: nightLoaded.fulfill()
+                default: XCTFail("The previous day's decoded photo was still visible")
+                }
+            }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = .light
+        window.rootViewController = UIHostingController(rootView: probe.defaultAppStorage(defaults))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        await fulfillment(of: [dayLoaded], timeout: 5)
+        window.overrideUserInterfaceStyle = .dark
+        window.layoutIfNeeded()
+        await fulfillment(of: [nightRendered], timeout: 5)
+        try await store.saveImage(photo(width: 30), for: .init(.resolve("preset3"), .night))
+        await fulfillment(of: [nightLoaded], timeout: 5)
+    }
+
     func testLoginWebViewUsesAdaptiveBackgroundBeforeContentArrives() async throws {
         var source = BookSource(bookSourceUrl: "https://appearance.invalid", bookSourceName: "外观测试")
         source.loginUrl = "about:blank"

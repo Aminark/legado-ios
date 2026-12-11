@@ -827,9 +827,24 @@ struct ReaderStyleSegmentedPill<Value: Hashable>: View {
     }
 }
 
+struct ReaderPaperBackground: View {
+    let color: UIColor
+    let image: UIImage?
+
+    var body: some View {
+        Color(uiColor: color)
+            .overlay {
+                if let image { Image(uiImage: image).resizable().scaledToFill() }
+            }
+            .clipped()
+            .accessibilityHidden(true)
+    }
+}
+
 struct ReaderStylePresetSwatch: View {
     let preset: ReaderStylePreset
     let isSelected: Bool
+    let hasImages: Bool
     var isEInk: Bool = false
     let action: () -> Void
 
@@ -877,6 +892,14 @@ struct ReaderStylePresetSwatch: View {
                                     .padding(5)
                             }
                         }
+                        .overlay(alignment: .bottomLeading) {
+                            if hasImages {
+                                Image(systemName: "photo.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(fg)
+                                    .padding(5)
+                            }
+                        }
                 }
                 .padding(3)
                 .overlay {
@@ -894,6 +917,7 @@ struct ReaderStylePresetSwatch: View {
         }
         .buttonStyle(ReaderTactileButtonStyle())
         .accessibilityLabel(preset.name)
+        .accessibilityValue(hasImages ? "已设置背景图片" : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

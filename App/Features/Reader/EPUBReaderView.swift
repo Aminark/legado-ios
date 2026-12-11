@@ -313,7 +313,7 @@ struct EPUBReaderView: View {
     private var resolvedReadiumTheme: ReadiumNavigator.Theme {
         switch theme {
         case "reader":
-            let style = readingPalette.resolved
+            let style = readingPalette.resolved.base
             if style.id == "night" { return .dark }
             if style.id == "preset2" { return .sepia }
             return .light
@@ -338,13 +338,16 @@ struct EPUBReaderView: View {
     }
 
     private var pageCanvasBackground: SwiftUI.Color {
+        if theme == "reader", !publisherStyles {
+            return SwiftUI.Color(uiColor: readingPalette.resolved.base.background)
+        }
         switch resolvedReadiumTheme {
         case .dark:
             return SwiftUI.Color(uiColor: ReaderStylePreset.resolve("night").background)
         case .sepia:
             return SwiftUI.Color(red: 0.96, green: 0.93, blue: 0.86)
         default:
-            return SwiftUI.Color(uiColor: theme == "reader" ? readingPalette.resolved.background : .systemBackground)
+            return SwiftUI.Color(uiColor: theme == "reader" ? readingPalette.resolved.base.background : .systemBackground)
         }
     }
 
@@ -353,7 +356,7 @@ struct EPUBReaderView: View {
         if theme == "reader", !publisherStyles {
             let preset = readingPalette.resolved
             return EPUBPreferences(
-                backgroundColor: ReadiumNavigator.Color(uiColor: preset.background),
+                backgroundColor: ReadiumNavigator.Color(uiColor: preset.base.background),
                 fontSize: fontScale,
                 publisherStyles: publisherStyles,
                 scroll: scroll,
