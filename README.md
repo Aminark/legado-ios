@@ -1,167 +1,172 @@
 <div align="center">
 
-<img src="App/Assets.xcassets/BrandIcon.imageset/BrandIcon.png" width="128" height="128" alt="小浣熊阅读" />
+<img src="App/Assets.xcassets/BrandIcon.imageset/BrandIcon.png" width="112" height="112" alt="小浣熊阅读" />
 
 # 小浣熊阅读
 
 **搜书快一点，读书舒服一点。**
 
-一款优先兼容阅读书源的 iOS 阅读器
+免费开源的 iOS / iPadOS 小说与电子书阅读器，兼容安卓「阅读（Legado）」书源
 
-![iOS 15+](https://img.shields.io/badge/iOS-15%2B-315C50)
-![Swift](https://img.shields.io/badge/Swift-F05138?logo=swift&logoColor=white)
-[![GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue)](LICENSE)
-[![TestFlight 公测](https://img.shields.io/badge/TestFlight-Beta-0D96F6?logo=apple&logoColor=white)](https://testflight.apple.com/join/RSmhQ9Xn)
+![iOS / iPadOS 15+](https://img.shields.io/badge/iOS%20%2F%20iPadOS-15%2B-315C50?style=flat-square)
+![Swift / SwiftUI](https://img.shields.io/badge/Swift%20%2F%20SwiftUI-F05138?style=flat-square&logo=swift&logoColor=white)
+[![TestFlight 公测安装](https://img.shields.io/badge/TestFlight-%E5%85%AC%E6%B5%8B%E5%AE%89%E8%A3%85-0D96F6?style=flat-square&logo=apple&logoColor=white)](https://testflight.apple.com/join/RSmhQ9Xn)
+[![GPL v3](https://img.shields.io/badge/License-GPL%20v3-434d59?style=flat-square)](LICENSE)
 
-[下载安装](#下载安装) · [主要功能](#主要功能) · [应用截图](#应用截图) · [书源说明](#书源说明) · [问题反馈](https://github.com/Aminark/legado-ios/issues)
+[安装方法](#怎么安装到-iphone-和-ipad) · [主要功能](#平时拿它看什么) · [界面预览](#界面预览) · [常见问题](#常见问题) · [更新记录](CHANGELOG.md) · [English](README.en.md)
 
 </div>
 
-小浣熊阅读是一款 iOS 阅读器，由 [Aminark](https://github.com/Aminark) 维护，优先兼容阅读书源。希望从导入书源、搜索书籍到打开阅读，都能方便、顺手一些。
+小浣熊阅读是给 iPhone 和 iPad 写的免费开源阅读器，无广告、没会员，基于原生 Swift / SwiftUI 开发。平时用来导书源看小说、读本地 TXT / EPUB 电子书、听书和播有声书、看漫画或者追 RSS 都很顺手。如果你之前在安卓上用「阅读（Legado / 开源阅读）」，或者在 iOS 上用过香色闺阁，换过来基本不用重新适应。
 
-项目仍在边用边改，书源兼容和阅读体验会继续完善。
+> **先说清楚**：小浣熊阅读只是一个阅读工具，**本身不提供、也不内置任何网络书源或在线书库**。看网文需要自己导入公开分享或自写的书源；如果只看本地 TXT / EPUB，装好就能直接导入阅读。
 
-**小浣熊阅读不提供书源或在线书库。** 书源需由用户自行从网络公开分享获取，或自行编写后导入；也可以直接阅读本地 TXT / EPUB。
-
-## 下载安装
-
-支持 **iOS / iPadOS 15.0 及以上**。
-
-### TestFlight 公测（推荐）
-
-**[点击加入小浣熊阅读 TestFlight 公测](https://testflight.apple.com/join/RSmhQ9Xn)**
-
-1. 在 iPhone 或 iPad 上安装 Apple 官方的 [TestFlight](https://apps.apple.com/app/testflight/id899247664)。
-2. 使用同一台设备打开上方公测链接，按页面提示接受邀请并安装「小浣熊阅读」。
-3. 后续可在 TestFlight 中获取测试版更新，也欢迎通过 TestFlight 或 [GitHub Issues](https://github.com/Aminark/legado-ios/issues) 反馈问题。
-
-通过 TestFlight 安装无需自行签名。
-
-### SideStore 与 AltStore Classic
-
-在客户端的「Sources（源）」中添加[小浣熊阅读应用源](https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json)，即可安装应用并在发布新版后刷新更新。也可以复制 [Release 的固定订阅地址](https://github.com/Aminark/legado-ios/releases/latest/download/source.json) 添加。
-
-### IPA 与源码安装
-
-**IPA 下载见 [GitHub Releases](https://github.com/Aminark/legado-ios/releases)，需要自行签名安装。** 请下载附件中的 `.ipa` 文件；`Source code` 是源码压缩包。
-
-- **自行签名安装**：使用自己的签名工具安装 IPA。免费 Apple 账号自签的描述文件有效期通常为 7 天，到期需要重新签名安装，见 [Apple 说明](https://developer.apple.com/help/account/basics/about-your-developer-account#enable-a-personal-team-in-xcode)。
-- **巨魔安装**：已支持 [TrollStore](https://github.com/opa334/TrollStore) 的设备可自行尝试安装，具体系统兼容范围以 TrollStore 项目说明为准。
-- **源码构建**：有 macOS 和 Xcode 的朋友也可以自行编译，见 [开发指南](docs/DEVELOPMENT.md)。
-
-这个项目主要是自己使用和分享，没有盈利计划。
-
-## 主要功能
-
-| 功能 | 说明 |
-| --- | --- |
-| 阅读书源 | 支持 JSON、文件、URL 和二维码导入，以及书源分组、编辑、调试和自定义登录表单。批量测源优先使用书源测试词，可选中书源继续检查目录和正文 |
-| 快速搜书 | 多书源并发搜索，结果陆续展示；重复搜索可先显示有效缓存，同书多源合并 |
-| 书库备份 | 在「我的 → 其他设置 → 本机书库备份」导出或合并恢复，可携带本地 TXT / EPUB。安卓阅读 ZIP 使用同页的「导入阅读备份」。 |
-| 书架管理 | 列表、网格、分组、并发追更和换源。已入架的在线文字书可用 WebDAV 与安卓阅读同步单本进度 |
-| 阅读排版 | 字号、间距、边距、日夜主题、滚动与分页阅读、目录和书签 |
-| 本章评论 | 点击章末或阅读菜单中的「本章评论」查看书源提供的评论。支持分页和重试，有评论网页的书源可直接在应用内打开。支持段评卡片的书源还可以在正文中点按卡片查看讨论 |
-| 本地 TXT / EPUB | TXT 自定义目录规则；EPUB 2/3 原书排版、封面、内嵌图表、目录与续读 |
-| 语音朗读 | 系统朗读、微软 Edge 在线语音、MeloTTS 离线中文语音、自定义 HTTP TTS，支持分角色朗读和断流重连 |
-| 阅读工具 | 跳回查阅前的阅读位置、查看本章净化改动、按书停用规则、阅读记录和时长统计 |
-| 离线阅读 | 在线文字书和漫画可下载接下来 10 章或全书，缺失的图片可单独补齐 |
-| RSS 订阅 | 订阅源管理与内容阅读 |
-
-搜书速度是我比较在意的部分，目前做了并发调度、有效书源优先和结果缓存等优化。实际体验仍会受到网络和书源网站响应的影响。
-
-兼容阅读书源不代表所有书源都能直接使用。复杂 JavaScript、登录、验证码和 WebView 规则仍可能存在平台差异，遇到问题欢迎反馈。
-
-起点和番茄的书源可以通过 `ruleReview` 提供当前章的评论。如果书源只提供可识别的官方章节地址，评论面板会给出该章的官方入口。番茄的「章末讨论」需在番茄 App 的对应章节查看。书源配置示例见[开发指南](docs/DEVELOPMENT.md#本章评论)。
-
-## 应用截图
+## 界面预览
 
 <table>
   <tr>
-    <td align="center"><strong>书架</strong><br /><a href="docs/images/bookshelf.png"><img src="docs/images/bookshelf.png" width="230" alt="小浣熊阅读书架" /></a></td>
-    <td align="center"><strong>搜书</strong><br /><a href="docs/images/search.png"><img src="docs/images/search.png" width="230" alt="小浣熊阅读搜索结果与缓存展示" /></a></td>
-    <td align="center"><strong>书源管理</strong><br /><a href="docs/images/sources.png"><img src="docs/images/sources.png" width="230" alt="小浣熊阅读书源管理" /></a></td>
-  </tr>
-  <tr>
-    <td align="center"><strong>日间阅读</strong><br /><a href="docs/images/reader.png"><img src="docs/images/reader.png" width="230" alt="小浣熊阅读纸色主题" /></a></td>
-    <td align="center"><strong>夜间阅读</strong><br /><a href="docs/images/reader-dark.png"><img src="docs/images/reader-dark.png" width="230" alt="小浣熊阅读夜间主题" /></a></td>
-    <td align="center"><strong>我的</strong><br /><a href="docs/images/profile.png"><img src="docs/images/profile.png" width="230" alt="小浣熊阅读个人中心" /></a></td>
+    <td align="center"><a href="docs/images/bookshelf.png"><img src="docs/images/bookshelf.png" width="195" alt="小浣熊阅读书架界面" /></a><br /><sub>书架</sub></td>
+    <td align="center"><a href="docs/images/search.png"><img src="docs/images/search.png" width="195" alt="小浣熊阅读多源搜书界面" /></a><br /><sub>多源搜书</sub></td>
+    <td align="center"><a href="docs/images/reader.png"><img src="docs/images/reader.png" width="195" alt="小浣熊阅读日间纸色排版" /></a><br /><sub>日间阅读</sub></td>
+    <td align="center"><a href="docs/images/reader-dark.png"><img src="docs/images/reader-dark.png" width="195" alt="小浣熊阅读夜间模式" /></a><br /><sub>夜间阅读</sub></td>
   </tr>
 </table>
 
 <details>
-<summary>查看更多截图：发现、阅读统计、关于</summary>
+<summary>查看更多截图：书源管理、发现、阅读统计、我的、关于</summary>
 
 <table>
   <tr>
-    <td align="center"><strong>发现</strong><br /><a href="docs/images/explore.png"><img src="docs/images/explore.png" width="230" alt="小浣熊阅读发现页面" /></a></td>
-    <td align="center"><strong>阅读统计</strong><br /><a href="docs/images/statistics.png"><img src="docs/images/statistics.png" width="230" alt="小浣熊阅读统计页面" /></a></td>
-    <td align="center"><strong>关于</strong><br /><a href="docs/images/about.png"><img src="docs/images/about.png" width="230" alt="小浣熊阅读关于页面" /></a></td>
+    <td align="center"><a href="docs/images/sources.png"><img src="docs/images/sources.png" width="195" alt="小浣熊阅读书源管理" /></a><br /><sub>书源管理</sub></td>
+    <td align="center"><a href="docs/images/explore.png"><img src="docs/images/explore.png" width="195" alt="小浣熊阅读发现页" /></a><br /><sub>发现</sub></td>
+    <td align="center"><a href="docs/images/statistics.png"><img src="docs/images/statistics.png" width="195" alt="小浣熊阅读时长统计" /></a><br /><sub>阅读统计</sub></td>
+    <td align="center"><a href="docs/images/profile.png"><img src="docs/images/profile.png" width="195" alt="小浣熊阅读我的页面" /></a><br /><sub>我的</sub></td>
   </tr>
 </table>
 
+点击任意截图可查看大图，演示书籍与正文均为自造示例数据。另附：[关于页面截图](docs/images/about.png)。
+
 </details>
 
-截图使用演示书籍、书源和正文，点击可查看大图。
+## 怎么安装到 iPhone 和 iPad
 
-## 开始使用
+支持 **iOS / iPadOS 15.0 及以上**。没折腾过签名的话，直接用第一种方式最省事。
 
-1. 自行准备你有权使用的阅读书源，安装后进入「我的 → 书源管理」导入。
-2. 在书架点击搜索，输入书名或作者，打开书籍详情后开始阅读。
-3. 将书籍加入书架，方便下次继续阅读；也可以从书架直接导入本地 TXT 或 EPUB。
+### 方式一：TestFlight 公测（推荐，不用自己签名）
 
-4. 在阅读页调整排版、主题、书签和朗读设置。文字阅读设置里可开启音量键翻页，减音量向后读，加音量回到上一页。开启「阅读配色与应用联动」可让阅读页跟随应用切换日夜配色。
+**[点这里加入 TestFlight 公测安装](https://testflight.apple.com/join/RSmhQ9Xn)**
 
-EPUB 导入入口：书架 → 更多 → 本地书，或「我的 → 文件管理 → 导入 TXT / EPUB」。自 v0.1.13 起使用 Readium 显示无 DRM EPUB 2/3，保留原书 XHTML、CSS、SVG 封面、内嵌插图和表格，支持目录、书签、翻页／滚动、主题与字号设置，并保存原排版阅读位置。已导入但缺封面的书会自动尝试补回封面。
+1. 先在 App Store 装上苹果官方的 [TestFlight](https://apps.apple.com/app/testflight/id899247664)。
+2. 用同一台 iPhone 或 iPad 打开上面的公测链接，接受邀请并安装「小浣熊阅读」。
+3. 以后有新版可以直接在 TestFlight 里一键更新。
 
-EPUB 默认使用原书排版。习惯朗读的读者可以在「我的 → 阅读设置 → 默认 EPUB 阅读模式」选择「文字阅读与朗读」。阅读时也可以在「更多」菜单切换模式，这次选择只对当前阅读生效。
+### 方式二：SideStore / AltStore Classic（适合长期使用、自动收更新）
 
-在阅读页的朗读设置中下载 MeloTTS 语音模型（约 75 MB）。下载并校验完成后，可在全局或本书朗读引擎中选择「离线中文语音（MeloTTS）」，朗读在设备上合成。
+已经在用 SideStore 或 AltStore 的朋友，在客户端的 **Sources（源）** 里添加下面任意一个地址，就能直接安装并在发新版后刷新更新：
 
-应用支持 `legado://` 规则导入链接。来源网站改版或停止服务时，书源规则可能需要更新。
+- 仓库应用源：`https://raw.githubusercontent.com/Aminark/legado-ios/main/docs/altstore.json`
+- Release 固定源：`https://github.com/Aminark/legado-ios/releases/latest/download/source.json`
 
-### 多人朗读
+### 方式三：下载 IPA 自签 / 巨魔（TrollStore）安装
 
-在文字阅读页打开「设置 → 朗读 → 多人朗读」，可先听一段示例，再打开书名旁的开关，回到正文点「朗读」。默认在本机识别整章，按旁白、人物和未识别对白分别配音。同一句对白跨页时会保持说话人。
+打开 [GitHub Releases](https://github.com/Aminark/legado-ios/releases)，展开最新版本的 **Assets**，下载 `.ipa` 结尾的文件（**注意别下成 `Source code`，那是源码包**），同页也附带了 `SHA256SUMS` 供校验。
 
-- 在「角色与音色」里点人名，选择音源并试听。试听不会改变已选音色。角色较多时，可以按姓名或别名搜索。例如把「阿秋」设为「林秋」的别名，两种称呼就会共用一个声音。系统中文声音较少时，可以调节音调来区分角色。
-- 在「本章台词」点播放键可试听单句，点角色名可纠正归属，也可以只看未识别的对白。朗读中点播放器上的角色名，可以直接修改刚才读到的台词。角色设置按书保存在本机，单句修改保留最近编辑过的 100 章，正文变化后不套用旧位置。
-- 当设备支持中文本机模型且模型可用时，可在「本章台词」请求建议。每次最多分析 24 句有角色线索的未识别对白，逐句采纳后生效。
-- 使用 Edge 或自定义在线语音时，相应台词会发送到所选服务。自定义 HTTP 引擎可用 `{{speakVoice}}` 读取角色的声音 ID。临时断流最多重试 3 次，恢复时尽量接着上次的位置播放。多人模式下，某个音色不可用时会临时用系统声音读完该句。
+- **巨魔安装**：支持 [TrollStore](https://github.com/opa334/TrollStore) 的设备可直接安装，系统要求以 TrollStore 说明为准。
+- **自签安装**：可用自己常用的签名工具安装；免费 Apple ID 自签的有效期通常为 7 天，到期重新签名即可（见 [Apple 说明](https://developer.apple.com/help/account/basics/about-your-developer-account#enable-a-personal-team-in-xcode)）。
+- **自己编译**：有 Mac 和 Xcode 的话也可以直接拉源码构建，步骤见[开发指南](docs/DEVELOPMENT.md)。
 
-### 追更和换源
+## 平时拿它看什么
 
-书架追更最多同时检查 4 本，遵守各书源的并发限制，检查过程中可以看进度或停止。在线书籍加载正文失败时，默认用书名搜索已启用的同类型书源。找到可读的同章后，先预览再确认换源。可在阅读设置中关闭「本章加载失败时自动查找其他书源」。
+### 导书源、搜小说、追更新
 
-## 书源说明
+- **优先兼容安卓「阅读（Legado）」书源**：支持 JSON、本地文件、网址、二维码、`legado://` 链接和阅读口令导入，也能给书源分组、编辑、调试、填自定义登录表单以及批量测源。
+- **搜书不干等**：多书源并发搜索，有结果就陆续显示；同一本书会自动合并多源，也能按来源数排序，重复搜过的词先出缓存。
+- **追更和换源省心**：书架支持列表/网格布局、分组、智能筛选、书籍备注和长按换封面，也支持并发检查更新。正文加载失败时会自动帮你搜其他可用书源，先预览正文再决定换不换。
+- **支持本章评论与段评**：兼容提供评论规则的书源，看书时可以在章末或阅读菜单打开本章评论，支持段评卡片的书源也能直接在正文里点开看讨论。
 
-小浣熊阅读仅提供书源解析、书籍管理和阅读功能，**不提供、内置或分发网络书源**。用户使用的书源来自网络公开分享，或由用户自行编写、导入。
+> 实话实说：书源生态很杂，搜书快慢仍会受网络和目标站点本身影响。带复杂 JavaScript、登录态、验证码或 WebView 的规则在 iOS 上也难免有兼容差异，遇到不好用的书源欢迎带最小规则来提 Issue。
 
-在线书籍正文、封面、简介及订阅内容由书源对应的第三方网站提供，版权归原作者或合法权利人所有。网络公开分享、书源可导入或内容可访问，不代表已获得内容授权。
+### 本地 TXT / EPUB 电子书、排版与划线笔记
 
-请自行核实书源和内容的来源，在获得授权或法律允许的范围内使用，遵守来源网站的使用规则，支持正版阅读。第三方网站或书源失效时，需要更新规则或更换来源。
+- **纯本地也能当主力阅读器**：不导书源同样能用。TXT 支持自定义目录规则；EPUB 2/3 默认使用 Readium 引擎保留原书排版、插图、表格、多级目录和封面，想用来听书时也能随时切回纯文字模式。
+- **顺手的阅读细节**：支持简繁转换（繁转简 / 简转繁）、本地自定义字体、分别给日间和夜间换背景图、配色随系统联动；提供仿真、覆盖、滑动翻页和上下滚动，支持音量键、外接键盘与蓝牙手柄翻页，也适配了 iPad 和双页、折叠分屏阅读。
+- **正文划线、批注与一键净化**：长按正文可以多色划线、写批注、查词、搜本书、选段朗读或生成金句图；看到烦人的广告段落，划选一下就能直接新建净化规则。所有书签和划线笔记支持搜索，也能导出为 Markdown 或 JSON。
+- **阅读热力图与时间轴**：自动记录每天的阅读时长，在统计页里可以看到阅读热力图、连续阅读天数和阅读时间轴。
 
-## 为什么做这个
+### 听书、离线语音、多人朗读与有声书
 
-我之前一直用香色闺阁看书，也用得挺习惯。不过在自己的使用过程中，搜书等待时间一直让我比较难受。后来能用的书源越来越少，就想着干脆自己折腾一个。
+- **四种文字听书方式**：系统自带语音、微软 Edge 在线朗读（内置 14 种中文音色）、**MeloTTS 离线中文语音**（下载约 75 MB 语音包后断网也能在手机本地合成，后台自动连播下一章），以及自定义 HTTP TTS 引擎。
+- **多人朗读（按角色分音色）**：看对话多的小说时，可以自动区分旁白和书中不同人物，分别配不同声音，听起来没那么催眠；哪句角色认错了也能直接点一下纠正。
+- **有声书源直接播放**：兼容有声书源，支持顺序播放、列表循环、单章循环、随机播放、倍速调节、跳过片头片尾和 LRC 字幕显示，锁屏后在后台自动切下一章。
 
-最开始只是打算自己用：搜书快一点，导入书源方便一点，找到书以后能舒舒服服地看下去。
+### 漫画、离线缓存与 RSS
 
-后来就这样边写边用、缺什么补什么，慢慢成了现在的小浣熊阅读。既然可能还有朋友有同样的需求，就把它开源出来，欢迎一起折腾。
+- **看漫画**：兼容阅读漫画书源，支持条漫滚动、左右翻页和日漫（从右到左）三种阅读模式，支持自动翻页和键盘/手柄翻页，单张图加载失败可以单独点重试，详细兼容说明见[漫画阅读文档](docs/COMIC_READER.md)。
+- **离线看**：在线文字书和漫画都支持下载接下来 10 章或整本缓存，缺图可以单独补齐。
+- **RSS 订阅**：内置 RSS 订阅源管理与文章阅读，想看资讯或博客也能放在一起。
 
-## 反馈与贡献
+### 从安卓「阅读」迁过来 / 换机备份
 
-遇到问题或有功能建议，欢迎提交 [Issue](https://github.com/Aminark/legado-ios/issues)。反馈时请附上应用版本、系统版本、设备和复现步骤；书源问题尽量提供最小规则。
+- **直接导入安卓阅读备份**：在「我的 → 其他设置 → 导入阅读备份」里直接导入安卓「阅读」导出的 ZIP 备份。
+- **WebDAV 云同步**：支持 WebDAV 自动云备份、查看历史版本与合并恢复，还能和安卓「阅读」同步书架里在线书的单本阅读进度。
+- **本机完整打包备份**：在「我的 → 其他设置 → 本机书库备份」导出整套书库，连本地 TXT / EPUB 文件也能一并带走。
 
-请先去掉日志和规则中的账号、Cookie、Token 等个人信息。欢迎提交代码、兼容用例和文档改进，具体见 [贡献指南](CONTRIBUTING.md)。
+<details>
+<summary>进阶玩法：常用入口、离线语音包、多人朗读与书评规则说明</summary>
 
-## 开源许可
+- **导入本地书**：书架右上角「更多 → 本地书」，或「我的 → 文件管理 → 导入 TXT / EPUB」，也可以直接从其他 App 把 TXT 或书源 JSON 分享给小浣熊阅读。
+- **EPUB 切换排版 / 听书模式**：默认走原书排版；如果想默认用文字模式方便听书，去「我的 → 阅读设置 → 默认 EPUB 阅读模式」改一下，阅读页的「更多」菜单里也可以临时切换。
+- **下载 MeloTTS 离线语音**：在阅读页「设置 → 朗读」里下载约 75 MB 的语音模型，校验完成后切到「离线中文语音（MeloTTS）」就能断网朗读。
+- **开启多人朗读**：在文字阅读页打开「设置 → 朗读 → 多人朗读」，可先听示例再打开开关。在「角色与音色」里可以给角色设别名（合并同一人的不同称呼）、调音调区分角色；在「本章台词」里可以试听和纠正单句归属，支持的设备上还可以用本机模型给未识别对白提供建议。使用自定义 HTTP TTS 时可用 `{{speakVoice}}` 传入角色声音 ID。
+- **关闭自动找源**：如果不想在正文加载失败时自动搜源，可以在阅读设置中关闭「本章加载失败时自动查找其他书源」。
+- **音量键翻页与配色联动**：文字阅读设置里可开「音量键翻页」（减音量向后翻，加音量回上一页）和「阅读配色与应用联动」。
+- **评论规则适配**：支持通过 `ruleReview` 解析当前章评论，配置示例见[开发指南 · 本章评论](docs/DEVELOPMENT.md#本章评论)。
 
-本项目采用 **GNU GPL v3**，详见 [LICENSE](LICENSE)。
+</details>
 
-第三方材料的版权与许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+## 常见问题
 
-请遵守书源网站的使用规则和内容授权，支持正版阅读。
+**装好以后书架是空的，书源去哪里找？**
 
-## 友情链接
+软件本身不自带书源和书城，需要自己去网上搜公开分享的「阅读（Legado）书源」（一般是一个网址、JSON 文本、文件、二维码或阅读口令），然后在 App 里进「我的 → 书源管理」导入。导入后回到书架点右上角放大镜就能搜书了。
 
-[LINUX DO](https://linux.do/) —— 真诚分享、友好讨论的技术社区，本项目的交流与反馈也发布于此
+**我之前一直用安卓「阅读（Legado）」，书源和进度能迁过来吗？**
+
+可以。先在安卓「阅读」里做一次备份（ZIP），传到 iPhone 后进「我的 → 其他设置 → 导入阅读备份」导入就行；如果你平时用坚果云之类的 WebDAV 同步，在小浣熊阅读里填好同样的 WebDAV 配置，也能同步书架里在线书的阅读进度。
+
+**我只想看自己下载的 TXT / EPUB 电子书，一定要找书源吗？**
+
+不需要。不导入任何书源也能直接当本地电子书阅读器用，在「文件」App 里把 TXT 或 EPUB 分享给小浣熊阅读，或者在书架右上角直接导入就行。
+
+**离线听书费流量吗？锁屏后能一直放吗？**
+
+用系统语音或者下载好 MeloTTS 离线语音包之后，朗读完全在手机本地合成，不走流量、断网也能听，读完一章会在后台自动接下一章。如果用的是微软 Edge 在线声音或自定义 HTTP 语音，则会把正文发给对应服务来合成。
+
+**TestFlight 满了或者想长期稳定用怎么办？**
+
+可以在 GitHub Releases 下载未签名 `.ipa`，配合 SideStore / AltStore 添加应用源，或者在支持巨魔（TrollStore）的设备上直接安装。SideStore / AltStore 添加一次应用源后，以后发新版点刷新就能直接升级。
+
+**这个软件收费吗？以后会加广告吗？**
+
+不收费、没广告、没会员，也没有盈利计划。本身就是给自己日常看书顺手写的，开源出来给有同样需求的朋友一起用。
+
+## 为什么写这个软件
+
+我之前在 iPhone 上一直用香色闺阁看书，用得也挺习惯。但时间一长，搜书时转圈等待一直让我挺难受的，后来能用的书源也越来越少，就干脆自己动手折腾一个。
+
+最开始的想法很简单：搜书快一点，导书源方便一点，找到书以后能舒舒服服看下去。
+
+后来就这样边写边用、缺什么补什么，慢慢长成了现在的小浣熊阅读。想着可能还有不少朋友有同样的需求，就把它开源出来了，欢迎一起用、一起折腾。
+
+## 书源与内容说明
+
+小浣熊阅读仅提供书源解析、书籍管理与阅读功能，不提供、内置或分发任何网络书源。在线书籍正文、封面、简介与订阅内容均来自书源对应的第三方站点，版权归原作者及合法权利人所有。
+
+请自行核实书源和内容来源，在获得授权或法律允许的范围内使用，遵守来源网站规则，支持正版阅读。
+
+## 反馈、参与与许可
+
+- **问题反馈与建议**：欢迎提交 [GitHub Issues](https://github.com/Aminark/legado-ios/issues)。反馈时顺手带上 App 版本、iOS 版本、机型和复现步骤；如果是书源兼容问题，尽量提供脱敏后的最小规则（记得去掉账号、Cookie 和 Token）。
+- **参与贡献**：欢迎提 PR 修 Bug、补书源兼容用例或改文档，详见[贡献指南](CONTRIBUTING.md)与[开发指南](docs/DEVELOPMENT.md)。
+- **开源许可**：采用 **GNU GPL v3** 许可（详见 [LICENSE](LICENSE)），第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **社区交流**：[LINUX DO](https://linux.do/) —— 本项目的日常交流与反馈也常发布在这里，欢迎来聊。

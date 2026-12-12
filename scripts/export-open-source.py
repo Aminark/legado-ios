@@ -9,7 +9,8 @@ from pathlib import Path
 ROOT_ENTRIES = {
     "App", "Sources", "Tests", "Vendor", "scripts", "docs", "Legado.xcodeproj",
     ".github", ".gitignore", "Package.swift", "Package.resolved", "README.md",
-    "LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md", "CHANGELOG.md",
+    "README.en.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md",
+    "CHANGELOG.md",
 }
 SKIP_DIRECTORIES = {
     "DerivedData", "artifacts", "build", "node_modules", "xcuserdata", "__pycache__",
