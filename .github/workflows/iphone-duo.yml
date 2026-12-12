@@ -3,7 +3,7 @@ name: iPhone Duo
 on:
   workflow_dispatch:
   push:
-    branches: [codex/iphone-duo]
+    branches: [feat/iphone-duo]
 
 permissions:
   contents: read

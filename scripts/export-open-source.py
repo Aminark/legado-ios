@@ -12,9 +12,7 @@ ROOT_ENTRIES = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md", "CHANGELOG.md",
 }
 SKIP_DIRECTORIES = {
-    ".git", ".build", ".swiftpm", "DerivedData", "artifacts", "build", "node_modules",
-    ".gradle", ".idea", ".vscode", ".sisyphus", "xcuserdata", "__pycache__",
-    ".codex", ".agents", ".aws",
+    "DerivedData", "artifacts", "build", "node_modules", "xcuserdata", "__pycache__",
 }
 SKIP_SUFFIXES = {
     ".ipa", ".apk", ".aab", ".log", ".pyc", ".pyo", ".p12", ".p8", ".pem",
@@ -26,9 +24,7 @@ def excluded(path: Path) -> bool:
     return (
         path.is_symlink()
         or path.name in SKIP_DIRECTORIES
-        or path.name == ".DS_Store"
-        or path.name == ".env"
-        or (path.name.startswith(".env.") and path.name != ".env.example")
+        or (path.name.startswith(".") and path.name not in {".github", ".gitignore", ".env.example"})
         or path.suffix in SKIP_SUFFIXES
         or path.name.endswith((".xcresult", ".dSYM"))
     )
