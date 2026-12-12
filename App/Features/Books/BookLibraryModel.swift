@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import SwiftUI
 #if SWIFT_PACKAGE
@@ -53,6 +54,48 @@ enum BookshelfSort: Int, CaseIterable, Identifiable {
         case .custom: "自定义顺序"
         case .recentReadOrUpdate: "阅读或更新"
         case .author: "作者"
+        }
+    }
+}
+
+extension Book {
+    var hasStartedReading: Bool {
+        durChapterIndex > 0 || durChapterPos > 0 || durChapterTime > 0
+    }
+
+    fileprivate var readingStatus: BookshelfSmartFilter {
+        guard hasStartedReading else { return .unread }
+        return totalChapterNum > 0 && durChapterIndex >= totalChapterNum - 1 ? .finished : .reading
+    }
+}
+
+extension BookReadConfig {
+    mutating func applyAudioSettings(from config: BookReadConfig) {
+        playSpeed = config.playSpeed
+        playMode = config.playMode
+        openCredits = config.openCredits
+        closeCredits = config.closeCredits
+    }
+}
+
+enum BookshelfSmartFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "全部"
+    case reading = "在读"
+    case unread = "未读"
+    case finished = "已读完"
+    case updated = "有更新"
+    case local = "本地"
+    case remarked = "有备注"
+
+    var id: String { rawValue }
+
+    fileprivate func matches(_ book: Book) -> Bool {
+        switch self {
+        case .all: true
+        case .reading, .unread, .finished: book.readingStatus == self
+        case .updated: book.origin != "local" && book.lastCheckCount > 0
+        case .local: book.origin == "local"
+        case .remarked: book.displayRemark != nil
         }
     }
 }
@@ -153,6 +196,8 @@ final class BookLibraryModel: ObservableObject {
     private var deletingGroupIDs: Set<Int64> = []
     private var sourceSwitchSaveTask: Task<Bool, Never>?
     private var loadGeneration = 0
+    private var hasLoadedShelf = false
+    private var initialLoad: Task<Void, Never>?
 
     init(
         repository: any BookRepository,
@@ -216,6 +261,17 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func load() async {
+        guard !Task.isCancelled else { return }
+        if hasLoadedShelf { await reloadShelf(); return }
+        // Startup and incoming files may request the first snapshot together.
+        if let initialLoad { await initialLoad.value; return }
+        let first = Task { await reloadShelf() }
+        initialLoad = first
+        await first.value
+        initialLoad = nil
+    }
+
+    private func reloadShelf() async {
         loadGeneration &+= 1
         let generation = loadGeneration
         let booksGeneration = bookSaveGeneration
@@ -234,6 +290,7 @@ final class BookLibraryModel: ObservableObject {
                 cancelShelfUpdate()
                 books = loadedBooks
                 persistedBooks = loadedBooks
+                hasLoadedShelf = true
             }
             if groupsGeneration == groupSaveGeneration {
                 groups = loadedGroups
@@ -258,12 +315,54 @@ final class BookLibraryModel: ObservableObject {
         }
     }
 
+    // A full-shelf save prunes books and their chapters. Never use the empty
+    // startup state as a snapshot if the first read is pending or failed.
+    private func ensureShelfLoaded() async -> Bool {
+        if !hasLoadedShelf { await load() }
+        if !hasLoadedShelf, errorMessage == nil { errorMessage = "书架尚未加载完成，请稍后重试。" }
+        return hasLoadedShelf
+    }
+
     func contains(_ book: Book) -> Bool {
         books.contains { $0.bookUrl == book.bookUrl }
     }
 
     func pendingReadingProgress(for book: Book) -> BookProgress? {
         pendingProgress[book.bookUrl]
+    }
+
+    // Like preview progress, listening preferences can precede adding the book
+    // to the shelf. Keep only the four audio fields and scope them to the edition.
+    private func previewAudioKey(_ book: Book) -> String {
+        let edition = Data((book.origin + "\u{0}" + book.bookUrl).utf8)
+        return "pendingAudioConfig." + Data(SHA256.hash(data: edition)).base64EncodedString()
+    }
+
+    private func previewAudioConfig(_ book: Book) -> BookReadConfig? {
+        guard let data = progressDefaults.data(forKey: previewAudioKey(book)) else { return nil }
+        return try? JSONDecoder().decode(BookReadConfig.self, from: data)
+    }
+
+    func audioConfig(for book: Book) -> BookReadConfig {
+        if let stored = books.first(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) {
+            return stored.readConfig ?? BookReadConfig()
+        }
+        var config = book.readConfig ?? BookReadConfig()
+        if let preview = previewAudioConfig(book) { config.applyAudioSettings(from: preview) }
+        return config
+    }
+
+    @discardableResult
+    func saveAudioConfig(_ config: BookReadConfig, for book: Book) async -> Bool {
+        await waitForSourceSwitch()
+        if contains(book) {
+            return await updateReadConfig(for: book) { $0.applyAudioSettings(from: config) }
+        }
+        var preview = BookReadConfig()
+        preview.applyAudioSettings(from: config)
+        guard let data = try? JSONEncoder().encode(preview) else { return false }
+        progressDefaults.set(data, forKey: previewAudioKey(book))
+        return true
     }
 
     func toggleCanUpdate(for book: Book) async {
@@ -289,12 +388,21 @@ final class BookLibraryModel: ObservableObject {
 
     @discardableResult
     func addOrUpdate(_ book: Book, chapters: [BookChapter] = []) async -> Bool {
+        guard await ensureShelfLoaded() else { return false }
+        if chapters.isEmpty {
+            await waitForSourceSwitch()
+            return await saveBook(book, chapters: [])
+        }
+        return await commitShelfChange { [self] in await saveBook(book, chapters: chapters) }
+    }
+
+    // Keep other mutations from carrying a failed optimistic change into their snapshots.
+    private func commitShelfChange(_ change: @escaping @MainActor () async -> Bool) async -> Bool {
         await waitForSourceSwitch()
-        if chapters.isEmpty { return await saveBook(book, chapters: []) }
         let save = Task { @MainActor in
             defer { sourceSwitchSaveTask = nil }
             _ = await bookSaveTask?.value
-            return await saveBook(book, chapters: chapters)
+            return await change()
         }
         sourceSwitchSaveTask = save
         return await save.value
@@ -302,9 +410,21 @@ final class BookLibraryModel: ObservableObject {
 
     private func saveBook(_ book: Book, chapters: [BookChapter]) async -> Bool {
         var book = book
-        if let existing = books.first(where: { $0.bookUrl == book.bookUrl }),
-           existing.durChapterTime > book.durChapterTime {
-            applyProgress(BookProgress(book: existing), to: &book)
+        let preview = previewAudioConfig(book)
+        if let existing = books.first(where: { $0.bookUrl == book.bookUrl }) {
+            // The detail snapshot may predate the latest edit, including a deliberate clear.
+            book.remark = existing.remark
+            if existing.durChapterTime > book.durChapterTime {
+                applyProgress(BookProgress(book: existing), to: &book)
+            }
+            if existing.origin == book.origin, let config = existing.readConfig,
+               existing.type == 1 || config.playMode != 0 || config.playSpeed != 1 || config.openCredits != 0 || config.closeCredits != 0 {
+                if book.readConfig == nil { book.readConfig = BookReadConfig() }
+                book.readConfig?.applyAudioSettings(from: config)
+            }
+        } else if let preview {
+            if book.readConfig == nil { book.readConfig = BookReadConfig() }
+            book.readConfig?.applyAudioSettings(from: preview)
         }
         let pending = pendingProgress[book.bookUrl]
         if let pending {
@@ -329,6 +449,9 @@ final class BookLibraryModel: ObservableObject {
                                                      repository: repository, chapterRepository: chapterRepository)
             }
         }
+        if succeeded, let preview, previewAudioConfig(book) == preview {
+            progressDefaults.removeObject(forKey: previewAudioKey(book))
+        }
         if succeeded, isCheckingUpdates { discardedUpdateURLs.insert(book.bookUrl) }
         if succeeded, let pending, pendingProgress[book.bookUrl] == pending {
             pendingProgress[book.bookUrl] = nil
@@ -339,13 +462,16 @@ final class BookLibraryModel: ObservableObject {
 
     @discardableResult
     func replace(oldBookURL: String, with book: Book) async -> Bool {
+        guard await ensureShelfLoaded() else { return false }
         await waitForSourceSwitch()
         guard books.contains(where: { $0.bookUrl == oldBookURL }) else {
             return await addOrUpdate(book)
         }
         var updated = books.filter { $0.bookUrl == oldBookURL || $0.bookUrl != book.bookUrl }
         guard let index = updated.firstIndex(where: { $0.bookUrl == oldBookURL }) else { return false }
-        updated[index] = book
+        var replacement = book
+        replacement.remark = updated[index].remark
+        updated[index] = replacement
         let succeeded = await persist(updated)
         if succeeded, isCheckingUpdates { discardedUpdateURLs.formUnion([oldBookURL, book.bookUrl]) }
         if succeeded, oldBookURL != book.bookUrl {
@@ -378,6 +504,7 @@ final class BookLibraryModel: ObservableObject {
             let customCover = updated[index].customCoverUrl
             updated[index] = report.book
             updated[index].customCoverUrl = customCover
+            updated[index].remark = books[index].remark
             let snapshot = updated
             let succeeded = await persist(snapshot) {
                 try await Self.writeBooksAndChapters(snapshot, chapters: report.chapters, bookURL: report.book.bookUrl,
@@ -468,6 +595,20 @@ final class BookLibraryModel: ObservableObject {
         var updated = books
         updated[index].customCoverUrl = dataURL
         return await persist(updated, progressBook: updated[index])
+    }
+
+    @discardableResult
+    func updateRemark(_ remark: String?, for book: Book) async -> Bool {
+        guard await ensureShelfLoaded() else { return false }
+        return await commitShelfChange { [self] in
+            guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else {
+                return false
+            }
+            let trimmed = (remark ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var updated = books
+            updated[index].remark = trimmed.isEmpty ? nil : trimmed
+            return await persist(updated, progressBook: updated[index])
+        }
     }
 
     func restoreLocalCover(for book: Book, dataURL: String) async {
@@ -644,6 +785,7 @@ final class BookLibraryModel: ObservableObject {
 
     func remove(at offsets: IndexSet) async {
         await waitForSourceSwitch()
+        guard !offsets.isEmpty, offsets.allSatisfy(books.indices.contains) else { return }
         var updated = books
         updated.remove(atOffsets: offsets)
         let removed = Set(books.map(\.bookUrl)).subtracting(updated.map(\.bookUrl))
@@ -656,19 +798,35 @@ final class BookLibraryModel: ObservableObject {
         }
     }
 
-    func books(in group: BookGroup, defaultSort: Int = BookshelfSort.recentRead.rawValue) -> [Book] {
-        let filtered: [Book]
+    private func members(of group: BookGroup) -> [Book] {
         let customMask = groups.filter { $0.groupId > 0 }.reduce(Int64(0)) { $0 | $1.groupId }
         switch group.groupId {
-        case BookGroup.idAll: filtered = books
-        case BookGroup.idLocal: filtered = books.filter { $0.origin == "local" }
-        case BookGroup.idNetNone: filtered = books.filter { $0.origin != "local" && $0.group & customMask == 0 }
-        case BookGroup.idLocalNone: filtered = books.filter { $0.origin == "local" && $0.group & customMask == 0 }
+        case BookGroup.idAll: return books
+        case BookGroup.idLocal: return books.filter { $0.origin == "local" }
+        case BookGroup.idNetNone: return books.filter { $0.origin != "local" && $0.group & customMask == 0 }
+        case BookGroup.idLocalNone: return books.filter { $0.origin == "local" && $0.group & customMask == 0 }
         default:
-            filtered = group.groupId > 0
-                ? books.filter { ($0.group & group.groupId) != 0 }
-                : books
+            return group.groupId > 0 ? books.filter { ($0.group & group.groupId) != 0 } : books
         }
+    }
+
+    func smartFilterCounts(in group: BookGroup) -> [BookshelfSmartFilter: Int] {
+        let filters = BookshelfSmartFilter.allCases
+        var counts = Dictionary(uniqueKeysWithValues: filters.map { ($0, 0) })
+        for book in members(of: group) {
+            for filter in filters where filter.matches(book) {
+                counts[filter, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
+    func books(
+        in group: BookGroup, smartFilter: BookshelfSmartFilter = .all,
+        defaultSort: Int = BookshelfSort.recentRead.rawValue
+    ) -> [Book] {
+        let groupBooks = members(of: group)
+        let filtered = smartFilter == .all ? groupBooks : groupBooks.filter(smartFilter.matches)
         let sort = BookshelfSort(rawValue: group.bookSort < 0 ? defaultSort : group.bookSort) ?? .recentRead
         return filtered.sorted { lhs, rhs in
             switch sort {
@@ -710,7 +868,7 @@ final class BookLibraryModel: ObservableObject {
         let memberIDs = Set(books(in: group).map(\.id))
         var ordered = books.sorted { $0.order < $1.order }
         let slots = ordered.indices.filter { memberIDs.contains(ordered[$0].id) }
-        guard offsets.allSatisfy({ slots.indices.contains($0) }), (0...slots.count).contains(destination) else { return }
+        guard !offsets.isEmpty, offsets.allSatisfy(slots.indices.contains), (0...slots.count).contains(destination) else { return }
         var members = slots.map { ordered[$0] }
         members.move(fromOffsets: offsets, toOffset: destination)
         for (index, slot) in slots.enumerated() { ordered[slot] = members[index] }
@@ -719,6 +877,7 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func createGroup(name: String) async {
+        guard await ensureShelfLoaded() else { return }
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !groups.contains(where: { $0.groupName == name }) else { return }
         let used = groups.filter { $0.groupId > 0 }.reduce(Int64(0)) { $0 | $1.groupId }
@@ -748,6 +907,7 @@ final class BookLibraryModel: ObservableObject {
 
     func moveGroups(from offsets: IndexSet, to destination: Int) async {
         var editable = groups.filter { $0.groupId > 0 }.sorted { $0.order < $1.order }
+        guard !offsets.isEmpty, offsets.allSatisfy(editable.indices.contains), (0...editable.count).contains(destination) else { return }
         editable.move(fromOffsets: offsets, toOffset: destination)
         var updated = groups
         for (order, group) in editable.enumerated() {
@@ -796,6 +956,7 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func remove(bookURL: String) async {
+        guard await ensureShelfLoaded() else { return }
         await waitForSourceSwitch()
         if await persist(books.filter { $0.bookUrl != bookURL }) {
             await cleanupRemovedBooks([bookURL])
@@ -815,14 +976,25 @@ final class BookLibraryModel: ObservableObject {
         await importPickedLocalFiles(urls.map { LocalBookImportFile(url: $0) })
     }
 
+    // Missing files still own their names, including paths from an earlier
+    // app container that the reader resolves by filename.
+    private var localBookFilenames: Set<String> {
+        Set(books.compactMap { book in
+            guard book.origin == "local", let url = URL(string: book.bookUrl), url.isFileURL else { return nil }
+            return url.lastPathComponent
+        })
+    }
+
     func importPickedLocalFiles(_ files: [LocalBookImportFile]) async {
         // Keep the picker grants alive through the review and asynchronous copy.
         defer { withExtendedLifetime(files) {} }
+        guard await ensureShelfLoaded() else { return }
         var failures: [String] = []
         for file in files {
             let url = file.url
             do {
-                let stored = try await localFiles.importFile(from: url)
+                await waitForSourceSwitch()
+                let stored = try await localFiles.importFile(from: url, reserving: localBookFilenames)
                 do {
                     try await addLocalFile(at: stored)
                 } catch {
@@ -839,16 +1011,19 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func addLocalFile(at url: URL) async throws {
+        guard await ensureShelfLoaded() else { throw LocalFileError.saveFailed(errorMessage ?? "无法读取书架") }
         guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
         let service: LocalBookService
         if let txtTocRuleRepository {
             service = try await localService.usingStoredTocRules(from: txtTocRuleRepository)
         } else { service = localService }
         let report = try await Task.detached { try service.openFile(at: url) }.value
-        await waitForSourceSwitch()
-        guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
-        guard await persist(books + [report.book]) else {
-            throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
+        try await commitLocalFileChange { [self] in
+            guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
+            guard FileManager.default.fileExists(atPath: url.path) else { throw LocalFileError.missingFile }
+            guard await persist(books + [report.book]) else {
+                throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
+            }
         }
     }
 
@@ -912,11 +1087,27 @@ final class BookLibraryModel: ObservableObject {
         return await withTaskCancellationHandler { await save.value } onCancel: { save.cancel() }
     }
 
+    // Keep the file and shelf rollback together. A concurrent shelf write
+    // must not persist a temporary path or removal after its own save failed.
+    private func commitLocalFileChange(_ change: @escaping @MainActor () async throws -> Void) async throws {
+        await waitForSourceSwitch()
+        let write = Task { @MainActor in
+            defer { sourceSwitchSaveTask = nil }
+            _ = await bookSaveTask?.value
+            try await change()
+        }
+        sourceSwitchSaveTask = Task { (try? await write.value) != nil }
+        try await write.value
+    }
+
     func renameLocalFile(at url: URL, to name: String) async throws {
-        await waitForSourceSwitch()
-        let target = try await localFiles.rename(url, to: name)
+        guard await ensureShelfLoaded() else { throw LocalFileError.saveFailed(errorMessage ?? "无法读取书架") }
+        try await commitLocalFileChange { [self] in try await renameFileAndBook(at: url, to: name) }
+    }
+
+    private func renameFileAndBook(at url: URL, to name: String) async throws {
+        let target = try await localFiles.rename(url, to: name, reserving: localBookFilenames)
         guard target != url else { return }
-        await waitForSourceSwitch()
         var updated = books
         for index in updated.indices where updated[index].origin == "local" && updated[index].bookUrl == url.absoluteString {
             updated[index].bookUrl = target.absoluteString
@@ -935,7 +1126,11 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func deleteLocalFile(at url: URL) async throws {
-        await waitForSourceSwitch()
+        guard await ensureShelfLoaded() else { throw LocalFileError.saveFailed(errorMessage ?? "无法读取书架") }
+        try await commitLocalFileChange { [self] in try await deleteFileAndBook(at: url) }
+    }
+
+    private func deleteFileAndBook(at url: URL) async throws {
         let staged: StagedLocalFile?
         if url.isFileURL,
            books.contains(where: { $0.origin == "local" && $0.bookUrl == url.absoluteString }),
@@ -946,7 +1141,6 @@ final class BookLibraryModel: ObservableObject {
         } else {
             staged = try await localFiles.stageRemoval(url)
         }
-        await waitForSourceSwitch()
         guard await persist(books.filter { $0.bookUrl != url.absoluteString }) else {
             if let staged { try await localFiles.restore(staged) }
             throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")

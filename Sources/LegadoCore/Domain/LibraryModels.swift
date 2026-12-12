@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct Book: Codable, Hashable, Identifiable, Sendable {
@@ -13,6 +14,7 @@ public struct Book: Codable, Hashable, Identifiable, Sendable {
     public var customCoverUrl: String?
     public var intro: String?
     public var customIntro: String?
+    public var remark: String?
     public var charset: String?
     public var type: Int
     public var group: Int64
@@ -42,6 +44,11 @@ public struct Book: Codable, Hashable, Identifiable, Sendable {
         return coverUrl
     }
 
+    public var displayRemark: String? {
+        guard let text = remark?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
+    }
+
     public init(bookUrl: String, name: String, author: String = "", origin: String = "local") {
         self.bookUrl = bookUrl
         tocUrl = ""
@@ -55,6 +62,7 @@ public struct Book: Codable, Hashable, Identifiable, Sendable {
         customCoverUrl = nil
         intro = nil
         customIntro = nil
+        remark = nil
         charset = nil
         type = 0
         group = 0
@@ -80,7 +88,7 @@ public struct Book: Codable, Hashable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case bookUrl, tocUrl, origin, originName, name, author, kind, customTag, coverUrl, customCoverUrl
-        case intro, customIntro, charset, type, group, latestChapterTitle, latestChapterTime, lastCheckTime
+        case intro, customIntro, remark, charset, type, group, latestChapterTitle, latestChapterTime, lastCheckTime
         case lastCheckCount, totalChapterNum, durChapterTitle, durChapterIndex, durVolumeIndex
         case chapterInVolumeIndex, durChapterPos, durChapterTime, wordCount, canUpdate, order, originOrder
         case variable, readConfig, syncTime
@@ -100,6 +108,7 @@ public struct Book: Codable, Hashable, Identifiable, Sendable {
         customCoverUrl = try value.decodeIfPresent(String.self, forKey: .customCoverUrl)
         intro = try value.decodeIfPresent(String.self, forKey: .intro)
         customIntro = try value.decodeIfPresent(String.self, forKey: .customIntro)
+        remark = try value.decodeIfPresent(String.self, forKey: .remark)
         charset = try value.decodeIfPresent(String.self, forKey: .charset)
         type = try value.decodeIfPresent(Int.self, forKey: .type) ?? 0
         group = try value.decodeIfPresent(Int64.self, forKey: .group) ?? 0
@@ -357,6 +366,21 @@ public struct OfficialCommentChapter: Hashable, Sendable {
     }
 }
 
+public enum BookmarkHighlightColor: String, Codable, CaseIterable, Identifiable, Sendable {
+    case amber, mint, sky, rose, lavender
+
+    public var id: String { rawValue }
+    public var name: String {
+        switch self {
+        case .amber: "暖黄"
+        case .mint: "青绿"
+        case .sky: "天蓝"
+        case .rose: "粉红"
+        case .lavender: "淡紫"
+        }
+    }
+}
+
 public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
     public var epubLocation: String?
     public var time: Int64
@@ -367,8 +391,12 @@ public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
     public var chapterName: String
     public var bookText: String
     public var content: String
+    public var highlightColor: BookmarkHighlightColor?
+    /// UTF-16 length in the source chapter, including any inline image markup.
+    public var selectionLength: Int?
 
     public var id: Int64 { time }
+    public var isHighlight: Bool { highlightColor != nil && (selectionLength ?? 0) > 0 }
 
     public init(time: Int64, bookName: String, bookAuthor: String = "") {
         self.time = time
@@ -383,7 +411,7 @@ public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case time, bookName, bookAuthor, chapterIndex, chapterPos, chapterPosition
-        case chapterName, bookText, content, epubLocation
+        case chapterName, bookText, content, epubLocation, highlightColor, selectionLength
     }
 
     public func resolvedChapterIndex(in chapters: [BookChapter]) -> Int? {
@@ -407,6 +435,8 @@ public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
         chapterName = try values.decodeIfPresent(String.self, forKey: .chapterName) ?? ""
         bookText = try values.decodeIfPresent(String.self, forKey: .bookText) ?? ""
         content = try values.decodeIfPresent(String.self, forKey: .content) ?? ""
+        highlightColor = try values.decodeIfPresent(BookmarkHighlightColor.self, forKey: .highlightColor)
+        selectionLength = try values.decodeIfPresent(Int.self, forKey: .selectionLength)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -420,6 +450,33 @@ public struct Bookmark: Codable, Hashable, Identifiable, Sendable {
         try values.encode(chapterName, forKey: .chapterName)
         try values.encode(bookText, forKey: .bookText)
         try values.encode(content, forKey: .content)
+        try values.encodeIfPresent(highlightColor, forKey: .highlightColor)
+        try values.encodeIfPresent(selectionLength, forKey: .selectionLength)
+    }
+}
+
+public struct ReadChapterEvent: Codable, Hashable, Identifiable, Sendable {
+    public var dayKey: String
+    /// A title-only event uses -1 because chapter indices start at zero.
+    public var chapterIndex: Int
+    public var chapterTitle: String
+    public var readTime: Int64
+    public var lastRead: Int64
+
+    public var id: String { "\(dayKey)|\(chapterIndex)|\(chapterTitle)" }
+
+    public init(dayKey: String, chapterIndex: Int, chapterTitle: String, readTime: Int64, lastRead: Int64) {
+        self.dayKey = dayKey
+        self.chapterIndex = chapterIndex
+        self.chapterTitle = chapterTitle
+        self.readTime = readTime
+        self.lastRead = lastRead
+    }
+
+    static let limit = 300
+
+    static func newestFirst(_ lhs: Self, _ rhs: Self) -> Bool {
+        lhs.lastRead == rhs.lastRead ? lhs.id < rhs.id : lhs.lastRead > rhs.lastRead
     }
 }
 
@@ -429,6 +486,7 @@ public struct ReadRecord: Codable, Hashable, Identifiable, Sendable {
     public var readTime: Int64
     public var lastRead: Int64
     public var dailyReadTimes: [String: Int64]
+    public var chapterEvents: [ReadChapterEvent]
 
     public var id: String { "\(deviceId)\u{0}\(bookName)" }
 
@@ -437,17 +495,19 @@ public struct ReadRecord: Codable, Hashable, Identifiable, Sendable {
         bookName: String,
         readTime: Int64 = 0,
         lastRead: Int64? = nil,
-        dailyReadTimes: [String: Int64] = [:]
+        dailyReadTimes: [String: Int64] = [:],
+        chapterEvents: [ReadChapterEvent] = []
     ) {
         self.deviceId = deviceId
         self.bookName = bookName
         self.readTime = readTime
         self.lastRead = lastRead ?? Int64(Date().timeIntervalSince1970 * 1_000)
         self.dailyReadTimes = dailyReadTimes
+        self.chapterEvents = chapterEvents
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deviceId, bookName, readTime, lastRead, dailyReadTimes
+        case deviceId, bookName, readTime, lastRead, dailyReadTimes, chapterEvents
     }
 
     public init(from decoder: Decoder) throws {
@@ -457,6 +517,7 @@ public struct ReadRecord: Codable, Hashable, Identifiable, Sendable {
         readTime = try values.decodeIfPresent(Int64.self, forKey: .readTime) ?? 0
         lastRead = try values.decodeIfPresent(Int64.self, forKey: .lastRead) ?? 0
         dailyReadTimes = try values.decodeIfPresent([String: Int64].self, forKey: .dailyReadTimes) ?? [:]
+        chapterEvents = try values.decodeIfPresent([ReadChapterEvent].self, forKey: .chapterEvents) ?? []
     }
 }
 
@@ -502,6 +563,19 @@ public struct ReplaceRule: Codable, Hashable, Identifiable, Sendable {
         sortOrder = Int.min
     }
 
+    public static func quickPurify(selectedText: String, book: Book, global: Bool = false) -> Self {
+        let scope = global ? nil : book.name
+        let snippet = selectedText.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(17)
+        let name = "净化「\(snippet.prefix(16))\(snippet.count > 16 ? "…" : "")」"
+        // Give identical drafts a stable identity without consulting a clock or a rule library.
+        let key = "quickPurify:\(scope?.utf8.count ?? -1):\(scope ?? "")\(selectedText)"
+        let id = SHA256.hash(data: Data(key.utf8)).prefix(6).reduce(Int64(0)) { ($0 << 8) | Int64($1) }
+        var rule = ReplaceRule(id: id, name: name, pattern: selectedText)
+        rule.scope = scope
+        rule.isRegex = false
+        return rule
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id, name, group, pattern, replacement, scope, scopeTitle, scopeContent
         case excludeScope, isEnabled, isRegex, timeoutMillisecond, sortOrder, order
@@ -509,7 +583,8 @@ public struct ReplaceRule: Codable, Hashable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        id = try values.decodeIfPresent(Int64.self, forKey: .id) ?? Int64(Date().timeIntervalSince1970 * 1_000)
+        let importedID = try values.decodeLossyInt64(forKey: .id)
+        id = importedID ?? 0
         name = try values.decodeIfPresent(String.self, forKey: .name) ?? ""
         group = try values.decodeIfPresent(String.self, forKey: .group)
         pattern = try values.decodeIfPresent(String.self, forKey: .pattern) ?? ""
@@ -524,6 +599,14 @@ public struct ReplaceRule: Codable, Hashable, Identifiable, Sendable {
         sortOrder = try values.decodeIfPresent(Int.self, forKey: .sortOrder)
             ?? values.decodeIfPresent(Int.self, forKey: .order)
             ?? Int.min
+        if importedID == nil {
+            // A batch can decode many rules in one millisecond. Use the same
+            // identity for the same normalized rule across subscription updates.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let digest = SHA256.hash(data: try encoder.encode(self))
+            id = digest.prefix(6).reduce(Int64(0)) { ($0 << 8) | Int64($1) }
+        }
     }
 
     public func encode(to encoder: Encoder) throws {

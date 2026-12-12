@@ -333,6 +333,7 @@ private struct ExploreHeaderWave: Shape {
 
 private struct ExploreSourceView: View {
     @StateObject private var model: ExploreSourceViewModel
+    @ScaledMetric(relativeTo: .subheadline) private var controlWidth: CGFloat = 132
     @State private var showsSourceLogin = false
     @State private var websitePage: WebsitePage?
     @State private var lastPixivPage: URL?
@@ -350,7 +351,7 @@ private struct ExploreSourceView: View {
                 if model.hasKindMenu {
                     if let selected = model.selectedKind {
                         Button { model.showKindMenu() } label: {
-                            Label(selected.title, systemImage: "square.grid.2x2")
+                            Label(model.displayName(for: selected), systemImage: "square.grid.2x2")
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
                         .accessibilityHint("选择其他发现分类")
@@ -370,15 +371,37 @@ private struct ExploreSourceView: View {
             .padding(.vertical, 12)
         }
         .background(ReadingTheme.canvas)
+        .overlay(alignment: .bottom) {
+            if let message = model.toastMessage {
+                Text(message)
+                    .font(.subheadline.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(4)
+                    .foregroundStyle(ReadingTheme.onAccent)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(ReadingTheme.emphasisSurface, in: RoundedRectangle(cornerRadius: 18))
+                    .padding(20)
+                    .allowsHitTesting(false)
+                    .task(id: message) {
+                        UIAccessibility.post(notification: .announcement, argument: message)
+                        do { try await Task.sleep(nanoseconds: 2_500_000_000) } catch { return }
+                        model.toastMessage = nil
+                    }
+            }
+        }
         .navigationTitle(model.source.bookSourceName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { Task { await model.reload() } } label: {
-                    Image(systemName: "arrow.clockwise")
+                if model.isPerformingAction {
+                    ProgressView().accessibilityLabel("正在执行发现操作")
+                } else {
+                    Button { Task { await model.reload() } } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("刷新")
+                    .disabled(model.state == .loading)
                 }
-                .accessibilityLabel("刷新")
-                .disabled(model.state == .loading)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 if let pixiv = model.pixivWebsite {
@@ -412,8 +435,8 @@ private struct ExploreSourceView: View {
     private var kindPicker: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(model.kinds) { kind in
-                    Button(kind.title) { Task { await model.select(kind: kind) } }
+                ForEach(indexed(model.kinds), id: \.id) { _, kind in
+                    Button(model.displayName(for: kind)) { Task { await model.select(kind: kind) } }
                         .font(.subheadline.weight(.medium))
                         .padding(.horizontal, 12)
                         .frame(minHeight: 44)
@@ -434,24 +457,7 @@ private struct ExploreSourceView: View {
         switch model.state {
         case .choosingKind:
             ForEach(Array(model.sections.enumerated()), id: \.offset) { _, section in
-                VStack(alignment: .leading, spacing: 4) {
-                    if let title = section.title {
-                        Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), alignment: .leading)], alignment: .leading) {
-                        ForEach(section.kinds) { kind in
-                            Button(kind.title) {
-                                if let url = model.pixivWebsite?.destination(for: kind) {
-                                    openWebsite(url)
-                                } else {
-                                    Task { await model.select(kind: kind) }
-                                }
-                            }
-                                .frame(minHeight: 44)
-                        }
-                    }
-                }
-                .padding(.bottom, 12)
+                menuSection(section)
             }
         case .idle, .loading:
             ProgressView("正在加载小说…")
@@ -484,6 +490,102 @@ private struct ExploreSourceView: View {
         }
     }
 
+    private func indexed(_ kinds: [ExploreKind]) -> [(id: String, kind: ExploreKind)] {
+        kinds.enumerated().map { ("\($0.offset):\($0.element.id)", $0.element) }
+    }
+
+    private func menuSection(_ section: ExploreSourceViewModel.KindSection) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let heading = section.heading {
+                Text(model.displayName(for: heading)).font(.headline).accessibilityAddTraits(.isHeader)
+            }
+            ForEach(Array(section.rows.enumerated()), id: \.offset) { index, row in
+                switch row {
+                case .input(let kind):
+                    ExploreTextInput(model: model, kind: kind).id("\(index):\(kind.id)")
+                case .grid(let kinds):
+                    let width = kinds.allSatisfy { $0.controlKind == .url } ? 104 : controlWidth
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: width), alignment: .leading)], alignment: .leading) {
+                        ForEach(indexed(kinds), id: \.id) { _, kind in
+                            menuControl(for: kind)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.bottom, 12)
+        .disabled(model.isPerformingAction)
+    }
+
+    @ViewBuilder
+    private func menuControl(for kind: ExploreKind) -> some View {
+        let name = model.displayName(for: kind)
+        let value = model.infoMap[kind.title] ?? ""
+        switch kind.controlKind {
+        case .url:
+            Button(name) {
+                if let url = model.pixivWebsite?.destination(for: kind) {
+                    openWebsite(url)
+                } else {
+                    Task { await model.select(kind: kind) }
+                }
+            }
+            .frame(minHeight: 44)
+        case .button:
+            Button { Task { await model.triggerButton(kind) } } label: {
+                Text(name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.onAccent)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(ReadingTheme.accentFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        case .toggle:
+            Button { Task { await model.cycleToggle(kind) } } label: {
+                HStack(spacing: 6) {
+                    Text(value).fontWeight(.semibold)
+                    Text(name)
+                }
+                .font(.subheadline)
+                .foregroundStyle(ReadingTheme.ink)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(ReadingTheme.accentSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(kind.options.isEmpty)
+            .accessibilityLabel(name)
+            .accessibilityValue(value)
+            .accessibilityHint("切换到下一项")
+        case .select:
+            Menu {
+                ForEach(Array(kind.options.enumerated()), id: \.offset) { _, option in
+                    Button { Task { await model.selectOption(for: kind, value: option) } } label: {
+                        if option == value { Label(option, systemImage: "checkmark") }
+                        else { Text(option) }
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(name).font(.caption).foregroundStyle(.secondary)
+                        Text(value).font(.subheadline.weight(.medium))
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.medium))
+                }
+                .foregroundStyle(ReadingTheme.ink)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .frame(minHeight: 44)
+                .background(ReadingTheme.groupedCanvas, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .disabled(kind.options.isEmpty)
+        case .groupHeader, .text:
+            EmptyView()
+        }
+    }
+
     private struct WebsitePage: Identifiable {
         let url: URL
         var id: URL { url }
@@ -492,6 +594,68 @@ private struct ExploreSourceView: View {
     private func openWebsite(_ url: URL) {
         lastPixivPage = url
         websitePage = WebsitePage(url: url)
+    }
+}
+
+private extension ExploreSourceViewModel.KindSection {
+    enum Row {
+        case input(ExploreKind)
+        case grid([ExploreKind])
+    }
+
+    // Text inputs need the full row on iOS 15, where grid cells cannot span columns.
+    var rows: [Row] {
+        var rows: [Row] = []
+        var grid: [ExploreKind] = []
+        for kind in kinds {
+            if kind.controlKind == .text {
+                if !grid.isEmpty { rows.append(.grid(grid)); grid = [] }
+                rows.append(.input(kind))
+            } else {
+                grid.append(kind)
+            }
+        }
+        if !grid.isEmpty { rows.append(.grid(grid)) }
+        return rows
+    }
+}
+
+private struct ExploreTextInput: View {
+    @ObservedObject var model: ExploreSourceViewModel
+    let kind: ExploreKind
+    @State private var draft: String?
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            TextField(model.displayName(for: kind), text: Binding(
+                get: { draft ?? model.infoMap[kind.title] ?? "" },
+                set: { draft = $0 }
+            ))
+            .focused($editing)
+            .textInputAutocapitalization(.never)
+            .disableAutocorrection(true)
+            .submitLabel(.done)
+            .onSubmit(confirm)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(minHeight: 44)
+            .background(ReadingTheme.groupedCanvas, in: RoundedRectangle(cornerRadius: 12))
+            Button("确认", action: confirm)
+                .readingProminentButtonStyle()
+                .buttonBorderShape(.capsule)
+                .fixedSize()
+                .frame(minHeight: 44)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func confirm() {
+        editing = false
+        let value = draft ?? model.infoMap[kind.title] ?? ""
+        Task {
+            await model.submitText(for: kind, value: value)
+            draft = nil
+        }
     }
 }
 
@@ -517,7 +681,7 @@ private struct ExploreBookRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                if let intro = book.intro, !intro.isEmpty {
+                if let intro = BookIntroContent.summary(book.intro) {
                     Text(intro)
                         .font(.caption)
                         .foregroundStyle(.secondary)

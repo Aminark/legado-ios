@@ -32,13 +32,22 @@ final class LocalBookDetailViewModel: ObservableObject {
 struct LocalBookDetailView: View {
     @EnvironmentObject private var library: BookLibraryModel
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(ChineseConverterMode.preferenceKey) private var chineseConverterType = ChineseConverterMode.off
     let book: Book
     @StateObject private var model = LocalBookDetailViewModel()
     @State private var showsTableOfContents = false
     @State private var showsRemoveConfirmation = false
     @State private var showsTocRule = false
+    @State private var editingRemark: Book?
 
     private var currentBook: Book { library.books.first { $0.bookUrl == book.bookUrl } ?? book }
+
+    // A note edit should not trigger a full TXT/EPUB parse.
+    private var directoryInput: Book {
+        var input = currentBook
+        input.remark = nil
+        return input
+    }
 
     var body: some View {
         let book = currentBook
@@ -56,6 +65,9 @@ struct LocalBookDetailView: View {
                 }
                 .padding(.top, 12)
 
+                if let remark = book.displayRemark {
+                    BookRemarkCard(remark: remark) { editingRemark = book }
+                }
                 if let intro = book.intro, !intro.isEmpty {
                     ReadingCard { Text(intro).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading) }
                 }
@@ -72,15 +84,16 @@ struct LocalBookDetailView: View {
                         } else if let error = model.errorMessage {
                             ReadingUnavailableView("无法读取本地书", systemImage: "doc.badge.ellipsis", description: Text(error))
                         } else {
-                            ForEach(model.chapters.prefix(8)) { chapter in
+                            ForEach(Array(model.chapters.lazy.filter { !$0.isVolume }.prefix(8).enumerated()), id: \.element.id) { offset, chapter in
                                 Divider()
                                 NavigationLink {
                                     ReaderView(book: book, chapters: model.chapters, initialIndex: chapter.index)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        Text(String(format: "%02d", chapter.index + 1))
+                                        Text(String(format: "%02d", offset + 1))
                                             .font(.caption.monospacedDigit()).foregroundStyle(.tertiary).frame(width: 28)
-                                        Text(chapter.title).font(.subheadline).foregroundStyle(.primary).lineLimit(2)
+                                        Text(ChineseScriptConverter().convert(chapter.title, mode: chineseConverterType))
+                                            .font(.subheadline).foregroundStyle(.primary).lineLimit(2)
                                         Spacer()
                                         Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
                                     }
@@ -106,6 +119,8 @@ struct LocalBookDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    Button("书籍备注", systemImage: "note.text") { editingRemark = book }
+                        .accessibilityIdentifier("bookDetail.editRemark")
                     Button("全部目录", systemImage: "list.bullet") { showsTableOfContents = true }
                     if URL(string: book.bookUrl)?.pathExtension.lowercased() == "txt" {
                         Button("重新分章", systemImage: "list.bullet.indent") { showsTocRule = true }
@@ -115,7 +130,8 @@ struct LocalBookDetailView: View {
                 .accessibilityLabel("本地书操作")
             }
         }
-        .task(id: book) { await model.load(book: book) }
+        .task(id: directoryInput) { await model.load(book: directoryInput) }
+        .sheet(item: $editingRemark) { book in BookRemarkEditor(book: book) }
         .sheet(isPresented: $showsTocRule) { LocalBookTocRuleView(book: book) }
         .fullScreenCover(isPresented: $showsTableOfContents) {
             LocalBookTableOfContentsView(book: book, chapters: model.chapters)
@@ -136,22 +152,15 @@ private struct LocalBookTableOfContentsView: View {
     @State private var query = ""
     @State private var descending = false
 
-    private var displayed: [BookChapter] {
-        let filtered = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? chapters
-            : chapters.filter { $0.title.localizedCaseInsensitiveContains(query) }
-        return descending ? Array(filtered.reversed()) : filtered
-    }
-
     var body: some View {
         ReadingNavigationStack {
-            List(displayed) { chapter in
+            BookDetailChapterList(chapters: chapters, search: query, descending: descending, progress: nil) { chapter, title, number in
                 NavigationLink {
                     ReaderView(book: book, chapters: chapters, initialIndex: chapter.index)
                 } label: {
                     HStack {
-                        Text("\(chapter.index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-                        Text(chapter.title).lineLimit(2)
+                        Text("\(number)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
+                        Text(title).lineLimit(2)
                         Spacer()
                         if chapter.index == book.durChapterIndex {
                             Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)

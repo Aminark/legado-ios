@@ -104,6 +104,7 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
         }
         var totalReadTime: Int64 = 0
         var totalDailyReadTime: Int64 = 0
+        var totalChapterReadTime: Int64 = 0
         for record in records {
             let (total, overflow) = totalReadTime.addingReportingOverflow(record.readTime)
             guard record.readTime >= 0, !overflow else { throw LibraryBackupError.invalid("阅读统计时长不正确") }
@@ -112,6 +113,11 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
                 let (daily, overflow) = totalDailyReadTime.addingReportingOverflow(milliseconds)
                 guard milliseconds >= 0, !overflow else { throw LibraryBackupError.invalid("每日阅读统计不正确") }
                 totalDailyReadTime = daily
+            }
+            for event in record.chapterEvents {
+                let (chapter, overflow) = totalChapterReadTime.addingReportingOverflow(event.readTime)
+                guard event.readTime >= 0, !overflow else { throw LibraryBackupError.invalid("章节阅读统计不正确") }
+                totalChapterReadTime = chapter
             }
         }
         return self
@@ -152,10 +158,11 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
         }
         var result = incoming
         var positions = firstIndexMap(books)
-        var works = Set(books.map { [$0.name, $0.author] })
+        var works = Book.indicesByWork(books)
         result.books = books
         for book in incoming.books {
             if let index = positions[book.id] {
+                result.books[index].mergeRemark(from: book)
                 if book.backupProgress >= result.books[index].backupProgress {
                     result.books[index].copyProgress(from: book)
                     if book.totalChapterNum > result.books[index].totalChapterNum {
@@ -168,7 +175,10 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
                     }
                 }
                 result.books[index].group |= book.group
-            } else if works.insert([book.name, book.author]).inserted {
+            } else if let index = works[[book.name, book.author]] {
+                result.books[index].mergeRemark(from: book)
+            } else {
+                works[[book.name, book.author]] = result.books.count
                 positions[book.id] = result.books.count
                 result.books.append(book)
             }
@@ -176,11 +186,18 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
         result.sources = unionKeepingLocal(sources, incoming.sources)
         result.groups = unionKeepingLocal(groups, incoming.groups)
         result.bookmarks = unionKeepingLocal(bookmarks, incoming.bookmarks)
-        let localRecords = records.reduce(into: [ReadRecord.ID: ReadRecord](minimumCapacity: records.count)) { table, record in
-            table[record.id] = table[record.id].map { $0.mergingReadTime(record) } ?? record
+        var recordIndices: [ReadRecord.ID: Int] = [:]
+        result.records = []
+        for record in records + incoming.records {
+            if let index = recordIndices[record.id] {
+                result.records[index].mergeReadTime(record)
+            } else {
+                recordIndices[record.id] = result.records.count
+                result.records.append(record)
+            }
         }
-        result.records = union(records, incoming.records).map { record in
-            localRecords[record.id].map { $0.mergingReadTime(record) } ?? record
+        for index in result.records.indices {
+            result.records[index].chapterEvents = ReadChapterEvent.merged(result.records[index].chapterEvents)
         }
         let localKeywords = searchKeywords.reduce(into: [SearchKeyword.ID: SearchKeyword](minimumCapacity: searchKeywords.count)) { table, keyword in
             if let existing = table[keyword.id] {
@@ -239,18 +256,43 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
 }
 
 private extension ReadRecord {
-    func mergingReadTime(_ other: Self) -> Self {
-        var result = self
+    mutating func mergeReadTime(_ other: Self) {
         // These are cumulative counters for the same device/book, so adding snapshots would count twice.
-        result.readTime = max(readTime, other.readTime)
-        result.lastRead = max(lastRead, other.lastRead)
-        result.dailyReadTimes = dailyReadTimes.merging(other.dailyReadTimes, uniquingKeysWith: max)
-        return result
+        readTime = max(readTime, other.readTime)
+        lastRead = max(lastRead, other.lastRead)
+        dailyReadTimes.merge(other.dailyReadTimes, uniquingKeysWith: max)
+        chapterEvents.append(contentsOf: other.chapterEvents)
+    }
+}
+
+private extension ReadChapterEvent {
+    static func merged(_ events: [Self]) -> [Self] {
+        guard events.count > 1 else { return events }
+        var byID: [String: Self] = [:]
+        for var event in events {
+            let id = event.id
+            if let previous = byID[id] {
+                event.readTime = max(previous.readTime, event.readTime)
+                event.lastRead = max(previous.lastRead, event.lastRead)
+            }
+            byID[id] = event
+        }
+        return Array(byID.values.sorted(by: newestFirst).prefix(limit))
     }
 }
 
 extension Book {
     fileprivate var backupProgress: (Int64, Int, Int) { (durChapterTime, durChapterIndex, durChapterPos) }
+
+    static func indicesByWork(_ books: [Book]) -> [[String]: Int] {
+        Dictionary(books.enumerated().lazy.map { ([$0.element.name, $0.element.author], $0.offset) },
+                   uniquingKeysWith: { first, _ in first })
+    }
+
+    // Reading timestamps don't indicate which remark was edited last.
+    mutating func mergeRemark(from other: Book) {
+        if displayRemark == nil, let text = other.displayRemark { remark = text }
+    }
 
     mutating func copyProgress(from other: Book) {
         durChapterTitle = other.durChapterTitle

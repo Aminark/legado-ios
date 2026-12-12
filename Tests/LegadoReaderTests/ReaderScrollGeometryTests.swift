@@ -198,6 +198,38 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertFalse(ReaderTextView.Coordinator.pageTurnCanvas(for: text) === window)
     }
 
+    func testPageChangeSavesTheNewPositionEvenWhenTurningBackImmediately() async throws {
+        let text = String(repeating: "翻页后保存当前页的开头🙂。\n", count: 100)
+        var position = 0
+        var saved: [Int] = []
+        let savedBothTurns = expectation(description: "Both page turns reported their progress")
+        savedBothTurns.expectedFulfillmentCount = 2
+        let reader = pagedReader(
+            text: text, title: "",
+            position: Binding(get: { position }, set: { position = $0 }),
+            onPageChanged: {
+                saved.append(position)
+                savedBothTurns.fulfill()
+            }
+        )
+        let coordinator = reader.makeCoordinator()
+        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        view.text = text
+        view.font = .systemFont(ofSize: 22)
+        view.layoutIfNeeded()
+        let height = view.bounds.height - view.textContainerInset.top - view.textContainerInset.bottom
+        let secondPage = try XCTUnwrap(ReaderTextPage.layout(in: view, height: height).dropFirst().first)
+        coordinator.scrollViewDidScroll(view)
+        view.setContentOffset(CGPoint(x: 0, y: secondPage.offset), animated: false)
+        coordinator.scrollViewDidScroll(view)
+        view.setContentOffset(.zero, animated: false)
+        coordinator.scrollViewDidScroll(view)
+
+        await fulfillment(of: [savedBothTurns], timeout: 2)
+        XCTAssertEqual(saved, [secondPage.characterRange.location, 0])
+        XCTAssertEqual(position, 0)
+    }
+
     func testSinglePageAutoReadWaitsAFullIntervalAfterRestart() {
         var completions = 0
         let reader = pagedReader(text: "短章", title: "", onReachedEnd: { _ in completions += 1 })
@@ -590,6 +622,57 @@ final class ReaderPagingGeometryTests: XCTestCase {
         try await waitForPagination { page == 5 && position == chapter.utf16.count - 1 }
     }
 
+    func testHighlightTapOnRightColumnUsesBodyOffsetsAndSuppressesTurns() async throws {
+        let text = String(repeating: "海边的灯塔🌊。\n", count: 60)
+        let title = "第一章"
+        let column = CGSize(width: 390, height: 600)
+        let pages = pagedReader(text: text, title: title).speechPageRanges(viewport: column)
+        XCTAssertGreaterThan(pages.count, 2)
+        let source = (text as NSString).range(of: "灯塔", options: .literal, range: pages[1])
+        XCTAssertNotEqual(source.location, NSNotFound)
+        var mark = Bookmark(time: 12, bookName: "海边")
+        mark.chapterPosition = source.location
+        mark.selectionLength = source.length
+        mark.bookText = "灯塔"
+        mark.highlightColor = .mint
+        mark.content = "光"
+        var selected: ReaderTextSelection?
+        var ranges: [NSRange] = []
+        var reader = pagedReader(text: text, title: title, isSelectable: true,
+                                 ranges: Binding(get: { ranges }, set: { ranges = $0 }))
+        reader.spreadGap = 44
+        reader.highlights = [ReaderHighlightSpan(chapterIndex: 0, bookmark: mark)]
+        reader.onSelectionChange = { selected = $0 }
+        let size = CGSize(width: 824, height: 600)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        let host = UIHostingController(rootView: reader.frame(width: size.width, height: size.height).ignoresSafeArea())
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        try await waitForPagination { !ranges.isEmpty }
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        XCTAssertFalse(view.isSelectable)
+        let displayed = source.location + title.utf16.count + 1
+        XCTAssertNotNil(view.textStorage.attribute(.backgroundColor, at: displayed, effectiveRange: nil))
+        XCTAssertNotNil(view.textStorage.attribute(.underlineStyle, at: displayed, effectiveRange: nil))
+        let trailing = try XCTUnwrap(ReaderTextPage.layout(in: view, height: 568, paired: true).first?.trailing)
+        let glyph = view.layoutManager.glyphIndexForCharacter(at: displayed)
+        let rect = view.layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: view.textContainer)
+        let point = CGPoint(x: 434 + view.textContainerInset.left + rect.midX,
+                            y: view.textContainerInset.top + rect.midY - trailing.offset)
+        XCTAssertTrue(coordinator.selectionController.tapped(at: point))
+        XCTAssertEqual(selected?.range, source)
+        XCTAssertEqual(selected?.existingBookmark, mark)
+        XCTAssertTrue(try XCTUnwrap(selected?.anchorRect).contains(point))
+        coordinator.turnPage(1)
+        XCTAssertEqual(view.contentOffset.y, 0, accuracy: 0.5)
+        XCTAssertTrue(coordinator.selectionController.tapped(at: .zero))
+        XCTAssertNil(selected)
+    }
+
     private func waitForPagination(file: StaticString = #filePath, line: UInt = #line,
                                    _ ready: () -> Bool) async throws {
         for _ in 0..<200 {
@@ -606,10 +689,12 @@ final class ReaderPagingGeometryTests: XCTestCase {
     private func pagedReader(text: String, title: String, animation: Int = 4,
                              fontSize: Double = 32, lineSpacing: Double = 8, paragraphSpacing: Double = 12,
                              paddingLeft: Double = 18, paddingRight: Double = 18,
+                             isSelectable: Bool = false,
                              ranges: Binding<[NSRange]> = .constant([]),
                              currentPage: Binding<Int> = .constant(1),
                              totalPages: Binding<Int> = .constant(1),
                              position: Binding<Int> = .constant(0),
+                             onPageChanged: @escaping () -> Void = {},
                              onReachedEnd: @escaping (Int) -> Void = { _ in }) -> ReaderTextView {
         ReaderTextView(
             text: text, title: title, previousTitle: nil, previousText: "", isPreviousReady: false,
@@ -617,7 +702,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             fontSize: fontSize, fontPath: "", letterSpacing: 0, lineSpacing: lineSpacing, paragraphSpacing: paragraphSpacing,
             paragraphIndent: "　　", paddingLeft: paddingLeft, paddingRight: paddingRight, paddingTop: 16, paddingBottom: 16,
             headerInset: 0, footerInset: 0, fontWeight: 0, titleMode: 0, titleSize: 4,
-            titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: false,
+            titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: isSelectable,
             fullJustify: true, pageAnimation: animation, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
             backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
             renderRevision: 0, readerPosition: position, pageRanges: ranges,
@@ -626,7 +711,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             isAutoReadPaused: false, isLoadingNextChapter: false, secondsPerScreen: 10,
             onReachedEnd: onReachedEnd, onReachedStart: { _ in }, onEnteredPrevious: { _ in },
             onEnteredContinuation: { _ in }, onDeferredRender: {}, onCancelNextLoading: {},
-            onPageChanged: {}, onTapAction: { _ in })
+            onPageChanged: onPageChanged, onTapAction: { _ in })
     }
 }
 
@@ -758,6 +843,40 @@ final class ReaderBackgroundStoreTests: XCTestCase {
 
 @MainActor
 final class ReaderBookmarkPersistenceTests: XCTestCase {
+    func testChapterDraftCannotOverwriteAnotherChapterAndCanRecoverAfterFailedReset() async throws {
+        struct PartialLoader: ChapterContentLoading {
+            func loadContent(book: Book, chapter: BookChapter, source: BookSource, nextChapterURL: String?,
+                             maxPages: Int) async -> ChapterContentReport {
+                .init(content: "仅第一页", diagnostics: [
+                    .init(severity: .error, code: "test", message: "页面加载失败", rule: chapter.url)
+                ])
+            }
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = BookSource(bookSourceUrl: "source", bookSourceName: "源")
+        let book = Book(bookUrl: "book", name: "书", origin: source.id)
+        let chapters = (0...1).map { BookChapter(url: "c\($0)", title: "章节\($0)", bookUrl: book.bookUrl, index: $0) }
+        let cache = ChapterContentCache(directory: directory)
+        let reader = ReaderViewModel(book: book, chapters: chapters, initialIndex: 0, source: source,
+                                     service: PartialLoader(), cache: cache)
+        await reader.load(rules: [], forceRefresh: true, prefetchNextChapter: false)
+        await reader.prepareContinuousReading(rules: [])
+        XCTAssertNil(reader.chapterForProgress)
+        try await reader.saveEditedContent("完整正文", for: chapters[0])
+        XCTAssertEqual(reader.chapterForProgress, chapters[0])
+        XCTAssertEqual(reader.scrollChapters.first?.content, "完整正文")
+        XCTAssertNil(reader.scrollChapters.first?.error)
+        XCTAssertTrue(reader.updateContinuousPosition(chapter: 1))
+        do {
+            try await reader.saveEditedContent("旧章草稿", for: chapters[0])
+            XCTFail("A stale draft should not be saved")
+        } catch ReaderViewModel.ChapterEditError.chapterChanged {}
+        XCTAssertEqual(reader.content, "仅第一页")
+        let entry = try await cache.load(bookURL: book.bookUrl, chapterURL: chapters[1].url)
+        XCTAssertNil(entry)
+    }
+
     func testFailedLoadCannotOverwriteReadingProgressBeforeRetry() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
         defer { try? FileManager.default.removeItem(at: file) }
@@ -810,6 +929,40 @@ final class ReaderBookmarkPersistenceTests: XCTestCase {
 
 @MainActor
 final class ReaderScrollGeometryTests: XCTestCase {
+    func testSelectionAcrossInlineMediaUsesSourceRangeAndVisibleText() throws {
+        let text = "风起<img src='https://media.invalid/image.png'>👨‍👩‍👧‍👦 春天"
+        let chapter = ReaderScrollChapter(id: 7, title: "第一章", content: text)
+        let family = (text as NSString).range(of: "👨‍👩‍👧‍👦")
+        var mark = Bookmark(time: 1, bookName: "春")
+        mark.highlightColor = .amber
+        mark.selectionLength = NSMaxRange(family)
+        mark.bookText = "风起👨‍👩‍👧‍👦"
+        var config = configuration()
+        let signature = config.highlightSignature
+        config.highlights = [.init(chapterIndex: 7, bookmark: mark)]
+        XCTAssertNotEqual(config.highlightSignature, signature)
+        let layout = ReaderScrollChapterLayout(chapter: chapter, configuration: config, width: 390)
+        let origin = CGPoint(x: layout.left, y: 1530)
+        let fragment = ReaderTextFragment(chapterIndex: chapter.id, text: text, inline: layout.inline, bodyStart: layout.bodyStart,
+                                          manager: layout.manager, container: layout.container, origin: origin,
+                                          frame: CGRect(x: 0, y: origin.y, width: 390, height: 844))
+        func point(_ index: Int) -> CGPoint {
+            let glyph = layout.manager.glyphIndexForCharacter(at: index)
+            let rect = layout.manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: layout.container)
+            return CGPoint(x: origin.x + rect.midX, y: origin.y + rect.midY)
+        }
+        XCTAssertNil(fragment.hit(at: point(0)), "Headings must never become body selections")
+        XCTAssertNil(fragment.hit(at: point(layout.bodyStart + 2)), "The inline image keeps its own action")
+        let rendered = layout.bodyStart + layout.inline.displayedOffset(family.location)
+        let hit = try XCTUnwrap(fragment.hit(at: point(rendered)))
+        XCTAssertEqual(hit.source, family)
+        let value = try XCTUnwrap(fragment.selection(at: hit, existingOnly: true))
+        XCTAssertEqual(value.chapterIndex, chapter.id)
+        XCTAssertEqual(value.range, NSRange(location: 0, length: NSMaxRange(family)))
+        XCTAssertEqual(value.text, mark.bookText)
+        XCTAssertTrue(fragment.rectangles(for: value.range).contains { $0.contains(point(rendered)) })
+    }
+
     func testChapterCommentButtonAddsSpaceOnlyAfterTheLastTextBlock() throws {
         var text = chapter(3)
         let plain = ReaderScrollChapterLayout(chapter: text, configuration: configuration(), width: 390)
@@ -1035,6 +1188,22 @@ final class ReaderScrollGeometryTests: XCTestCase {
                       fixture.view.accessibilityValue ?? "Missing viewport report")
     }
 
+    func testLayoutWithPendingFramesOnlyReturnsCommittedRows() throws {
+        let fixture = host(chapters: [chapter(0)], active: 0)
+        defer { fixture.coordinator.displayLink?.invalidate(); fixture.window.isHidden = true }
+        let layout = try XCTUnwrap(fixture.view.collectionViewLayout as? ReaderContinuousLayout)
+        let committed = fixture.view.numberOfItems(inSection: 0)
+        XCTAssertEqual(layout.frames.count, committed)
+        let last = try XCTUnwrap(layout.frames.last)
+        let pending = last.offsetBy(dx: 0, dy: last.height)
+        // During a batch insert the new geometry can precede UIKit's item count.
+        layout.install(frames: layout.frames + [pending], size: CGSize(width: last.width, height: pending.maxY), correction: 0)
+        let attributes = try XCTUnwrap(layout.layoutAttributesForElements(in: last.union(pending)))
+        XCTAssertEqual(attributes.map(\.indexPath.item), [committed - 1])
+        XCTAssertNil(layout.layoutAttributesForItem(at: IndexPath(item: committed, section: 0)))
+        XCTAssertNil(layout.layoutAttributesForItem(at: IndexPath(item: 0, section: 1)))
+    }
+
     func testFractionalPixelBoundariesBelongToTheFollowingRow() {
         let layout = ReaderContinuousLayout()
         let frames = (0..<100).map { CGRect(x: 0, y: CGFloat($0 * 5) / 3, width: 390, height: 5.0 / 3) }
@@ -1160,6 +1329,165 @@ final class ReaderComicGeometryTests: XCTestCase {
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(lastPage, 3)
         XCTAssertGreaterThan(lastPosition, blocks[2].range.location)
+    }
+
+    func testHorizontalHardwareTurnsPreserveLogicalPagesInBothDirections() async throws {
+        for mode in [ComicReadingMode.leftToRight, .rightToLeft] {
+            var page = 0
+            var chapters: [Int] = []
+            let (window, view, input) = try presentComic(mode, page: 2, onPage: { page = $0 },
+                                                        onChapter: { chapters.append($0) })
+            defer { window.isHidden = true }
+            let collection = try XCTUnwrap(view as? UICollectionView)
+            try await waitForComic { collection.bounds.width > 0 && input.turn != nil }
+            let pages = mode == .leftToRight ? [2, 1, 2, 3, 4] : [2, 3, 2, 1]
+            for (index, expected) in pages.enumerated() {
+                if index > 0 { input.turn?(expected - pages[index - 1]) }
+                let physical = mode == .leftToRight ? expected - 1 : 4 - expected
+                let offset = CGFloat(physical) * collection.bounds.width
+                try await waitForComic { page == expected && abs(collection.contentOffset.x - offset) < 0.5 }
+                XCTAssertTrue(chapters.isEmpty)
+            }
+            let boundary = mode == .leftToRight ? 1 : -1
+            input.turn?(boundary)
+            try await waitForComic { chapters == [boundary] }
+        }
+    }
+
+    func testVerticalHardwareTurnsByScreenAndCrossesChapterEdges() async throws {
+        for boundary in [-1, 1] {
+            var chapters: [Int] = []
+            var page = 0
+            let (window, view, input) = try presentComic(.vertical, onPage: { page = $0 },
+                                                        onChapter: { chapters.append($0) })
+            defer { window.isHidden = true }
+            let table = try XCTUnwrap(view as? UITableView)
+            try await waitForComic { page == 1 && input.turn != nil }
+            if boundary < 0 {
+                input.turn?(1)
+                try await waitForComic { abs(table.contentOffset.y - table.bounds.height) < 0.5 }
+                input.turn?(-1)
+                try await waitForComic { abs(table.contentOffset.y) < 0.5 }
+            } else {
+                table.contentOffset.y = table.contentSize.height - table.bounds.height
+            }
+            XCTAssertTrue(chapters.isEmpty)
+            input.turn?(boundary)
+            try await waitForComic { chapters == [boundary] }
+        }
+    }
+
+    func testSwitchingLayoutsKeepsTheLastShortImageAfterManualPaging() async throws {
+        var page = 0
+        let (window, view, input) = try presentComic(.leftToRight, page: 3, onPage: { page = $0 })
+        defer { window.isHidden = true }
+        let host = try XCTUnwrap(window.rootViewController as? UIHostingController<ReaderComicView>)
+        let pager = try XCTUnwrap(view as? UICollectionView)
+        try await waitForComic { page == 3 }
+        input.turn?(1)
+        try await waitForComic { page == 4 && abs(pager.contentOffset.x - 3 * pager.bounds.width) < 0.5 }
+        host.rootView.mode = .vertical
+        try await waitForComic {
+            guard let table = self.comicScroll(in: window) as? UITableView else { return false }
+            return table.contentSize.height > 0 &&
+                abs(table.contentOffset.y + table.bounds.height - table.contentSize.height) < 0.5
+        }
+        host.rootView.mode = .rightToLeft
+        try await waitForComic {
+            guard let pages = self.comicScroll(in: window) as? UICollectionView else { return false }
+            return pages.bounds.width > 0 && pages.contentOffset.x == 0 && page == 4
+        }
+        input.turn?(-1)
+        try await waitForComic { page == 3 }
+    }
+
+    func testVerticalComicSupportsZoomAndDraggingPausesAutoPaging() async throws {
+        var paused = false
+        let (window, view, _) = try presentComic(.vertical, onPause: { paused = true })
+        defer { window.isHidden = true }
+        let table = try XCTUnwrap(view as? UITableView)
+        var ancestor = table.superview
+        while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+        let zoom = try XCTUnwrap(ancestor as? UIScrollView)
+        XCTAssertEqual(zoom.minimumZoomScale, 1)
+        XCTAssertEqual(zoom.maximumZoomScale, 3)
+        XCTAssertFalse(paused)
+        table.delegate?.scrollViewWillBeginDragging?(table)
+        try await waitForComic { paused }
+        zoom.setZoomScale(2, animated: false)
+        XCTAssertEqual(zoom.zoomScale, 2)
+        zoom.setZoomScale(1, animated: false)
+        XCTAssertEqual(zoom.zoomScale, 1)
+        XCTAssertTrue(table.isScrollEnabled)
+    }
+
+    func testMangaAutoPagingContinuesInSourceOrderAndStopsForZoom() async throws {
+        var page = 0
+        var paused = false
+        let (window, view, _) = try presentComic(.rightToLeft, page: 2, onPage: { page = $0 },
+                                                onPause: { paused = true })
+        defer { window.isHidden = true }
+        let pager = try XCTUnwrap(view as? UICollectionView)
+        let path = IndexPath(item: 1, section: 0)
+        try await waitForComic {
+            page == 3 && abs(pager.contentOffset.x - pager.bounds.width) < 0.5 && pager.cellForItem(at: path) != nil
+        }
+        let cell = try XCTUnwrap(pager.cellForItem(at: path))
+        let zoom = try XCTUnwrap(cell.contentView.subviews.compactMap { $0 as? UIScrollView }.first)
+        zoom.setZoomScale(2, animated: false)
+        XCTAssertTrue(paused)
+        XCTAssertFalse(pager.isScrollEnabled)
+        zoom.setZoomScale(1, animated: false)
+        XCTAssertTrue(pager.isScrollEnabled)
+    }
+
+    func testAutomaticTurnAtLastImageRequestsNextChapter() async throws {
+        var chapters: [Int] = []
+        let (window, _, _) = try presentComic(.leftToRight, page: 4, onChapter: { chapters.append($0) }, onPause: {})
+        defer { window.isHidden = true }
+        try await waitForComic { chapters == [1] }
+    }
+
+    private func presentComic(_ mode: ComicReadingMode, page: Int = 1,
+                              onPage: @escaping (Int) -> Void = { _ in },
+                              onChapter: @escaping (Int) -> Void = { _ in },
+                              onPause: (() -> Void)? = nil) throws -> (UIWindow, UIScrollView, ReaderPageInput) {
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 14)).pngData { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 10, height: 14))
+        }
+        let tag = "<img src='data:image/png;base64," + png.base64EncodedString() + "'>"
+        let blocks = ChapterImageParser().blocks(in: String(repeating: tag, count: 4), baseURL: nil)
+        let book = Book(bookUrl: "comic", name: "漫画", origin: "https://comic.invalid")
+        let input = ReaderPageInput()
+        let reader = ReaderComicView(blocks: blocks,
+            source: BookSource(bookSourceUrl: book.origin, bookSourceName: "测试源"), book: book,
+            chapter: BookChapter(url: book.origin + "/1", title: "第一话", bookUrl: book.bookUrl, index: 0),
+            background: .white, foreground: .black, fontSize: 20,
+            requestedPosition: blocks[page - 1].range.location, jumpPosition: nil,
+            onPosition: { _, page, total in XCTAssertEqual(total, 4); onPage(page) }, onTap: {},
+            mode: mode, hardwareInput: input, autoPaging: onPause != nil, secondsPerScreen: 1,
+            onPauseAutoPaging: onPause ?? {}, onChapter: onChapter)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: reader)
+        window.makeKeyAndVisible()
+        window.rootViewController?.view.layoutIfNeeded()
+        return (window, try XCTUnwrap(comicScroll(in: window)), input)
+    }
+
+    private func comicScroll(in view: UIView) -> UIScrollView? {
+        if view.accessibilityIdentifier == "reader.comic" { return view as? UIScrollView }
+        return view.subviews.lazy.compactMap(comicScroll(in:)).first
+    }
+
+    private func waitForComic(file: StaticString = #filePath, line: UInt = #line,
+                              _ ready: () -> Bool) async throws {
+        for _ in 0..<150 {
+            if ready() { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("Comic did not reach the expected state", file: file, line: line)
     }
 }
 

@@ -19,7 +19,8 @@ public struct BookSourceHeaderResolver: Sendable {
         cancellation: RuleExecutionCancellation?,
         requestTimeout: TimeInterval?,
         maximumResponseBytes: Int? = nil,
-        variables: [String: String] = [:]
+        variables: [String: String] = [:],
+        explore: ExploreScriptState? = nil
     ) throws -> [String: String] {
         var headers: [String: String] = [:]
         if let raw = source.header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
@@ -34,6 +35,7 @@ public struct BookSourceHeaderResolver: Sendable {
             let json: String
             if let script {
                 var context = RuleExecutionContext(variables: variables, source: source)
+                context.explore = explore
                 context.cancellation = cancellation
                 context.requestTimeout = requestTimeout
                 context.maximumResponseBytes = maximumResponseBytes

@@ -5,6 +5,128 @@ import LegadoCore
 
 @MainActor
 struct ExploreRegressionTests {
+    @Test func controlsOnlySourceUsesStoredValuesAndRegeneratesItsMenuOnDemand() async throws {
+        var source = BookSource(bookSourceUrl: "https://\(UUID().uuidString).test", bookSourceName: "动态发现")
+        source.exploreUrl = #"""
+        @js:JSON.stringify([
+            {title:'筛选',viewName:"'筛选 · ' + infoMap['排序']"},
+            {title:'关键词',type:'text',action:"java.toast('搜索：' + result)"},
+            {title:'完结',type:'toggle',chars:['否',null,'是'],default:'是',action:"java.toast(result)"},
+            {title:'排序',type:'select',chars:['人气','更新'],action:"infoMap['sort'] = result"},
+            {title:'应用',type:'button',viewName:"'应用' + (infoMap['关键词'] || '')",
+             action:"infoMap['已应用'] = infoMap['sort']; java.toast('已更新'); java.refreshExplore()"}
+        ].concat(infoMap['已应用'] ? [{title:infoMap['已应用'],url:'/books'}] : []))
+        """#
+        let service = BookExploreService()
+        defer { service.saveExploreInfoMap([:], for: source) }
+        let model = ExploreSourceViewModel(source: source, service: service, demoBooks: [])
+        await model.load()
+
+        #expect(model.state == .choosingKind)
+        #expect(model.hasKindMenu)
+        #expect(model.selectedKind == nil)
+        #expect(model.infoMap == ["完结": "是", "排序": "人气"])
+        try #require(model.kinds.map(\.title) == ["关键词", "完结", "排序", "应用"])
+        let heading = try #require(model.sections.first?.heading)
+        #expect(model.displayName(for: heading) == "筛选 · 人气")
+        let controls = model.kinds
+        await model.submitText(for: controls[0], value: "银河")
+        #expect(model.toastMessage == "搜索：银河")
+        #expect(model.displayName(for: controls[3]) == "应用银河")
+        await model.cycleToggle(controls[1])
+        #expect(model.infoMap["完结"] == "否")
+        #expect(model.toastMessage == "否")
+        await model.selectOption(for: controls[2], value: "更新")
+        #expect(model.displayName(for: heading) == "筛选 · 更新")
+        #expect(model.infoMap["sort"] == "更新")
+        #expect(model.kinds == controls)
+        await model.triggerButton(controls[3])
+
+        #expect(model.diagnostics.isEmpty)
+        #expect(model.toastMessage == "已更新")
+        #expect(model.state == .choosingKind)
+        #expect(model.kinds.map(\.title) == ["关键词", "完结", "排序", "应用", "更新"])
+        #expect(model.kinds.last?.navigableURL == "/books")
+        #expect(model.infoMap["关键词"] == "银河")
+        #expect(model.infoMap["完结"] == "否")
+        #expect(model.infoMap["排序"] == "更新")
+        #expect(model.infoMap == service.loadExploreInfoMap(for: source))
+    }
+
+    @Test func sessionOnlyValuesSurviveRefreshAndPaginationWithoutChangingStoredChoices() async throws {
+        let transport = ControlledExploreTransport()
+        defer { Task { await transport.cancelAll() } }
+        let service = BookExploreService(transport: transport)
+        var source = BookSource(bookSourceUrl: "https://\(UUID().uuidString.lowercased()).test", bookSourceName: "临时筛选")
+        defer { service.saveExploreInfoMap([:], for: source) }
+        source.exploreUrl = #"""
+        @js:JSON.stringify([
+            {title:'分类',type:'text',action:'infoMap.save(0, false); java.refreshExplore()'},
+            {title:infoMap.get('分类'),url:"/list/{{infoMap.get('分类')}}?p={{page}}"}
+        ])
+        """#
+        source.ruleExplore = .init(bookList: "$.books", name: "$.name", bookUrl: "$.url")
+        service.saveExploreInfoMap(["分类": "stored"], for: source)
+        let model = ExploreSourceViewModel(source: source, service: service)
+        await model.load()
+        await model.submitText(for: try #require(model.kinds.first), value: "temporary")
+        let category = try #require(model.kinds.last)
+        #expect(category.title == "temporary")
+        let first = Task { await model.select(kind: category) }
+        try await waitUntil { await transport.count == 1 }
+        try await transport.succeed(0, name: "第一本")
+        await first.value
+        model.loadNextPageIfNeeded(current: try #require(model.books.first))
+        try await waitUntil { await transport.count == 2 }
+        try await transport.succeed(1, name: "第二本")
+        try await waitUntil { !model.isLoadingMore }
+        #expect(await transport.urls() == [1, 2].map { "\(source.id)/list/temporary?p=\($0)" })
+        #expect(service.loadExploreInfoMap(for: source) == ["分类": "stored"])
+    }
+
+    @Test func mixedMenuPreservesControlOrderAndValuesWithoutActions() async throws {
+        var source = BookSource(bookSourceUrl: "https://\(UUID().uuidString).test", bookSourceName: "混合发现")
+        source.exploreUrl = #"""
+        [{"title":"热门","url":"/hot","viewName":"infoMap['关键词'] || '热门'"},
+         {"title":"关键词","type":"text"},{"title":"排序","type":"toggle","chars":[null]},
+         {"title":"来源","type":"select","chars":["全部","连载"]}]
+        """#
+        let service = BookExploreService()
+        defer { service.saveExploreInfoMap([:], for: source) }
+        let model = ExploreSourceViewModel(source: source, service: service, demoBooks: [])
+        await model.load()
+        #expect(model.state == .choosingKind)
+        try #require(model.kinds.map(\.controlKind) == [.url, .text, .toggle, .select])
+        let items = model.kinds
+        await model.submitText(for: items[1], value: "传奇")
+        await model.cycleToggle(items[2])
+        await model.selectOption(for: items[3], value: "无效")
+        #expect(model.infoMap["来源"] == "全部")
+        await model.selectOption(for: items[3], value: "连载")
+        #expect(model.displayName(for: items[0]) == "传奇")
+        #expect(service.loadExploreInfoMap(for: source) == ["关键词": "传奇", "来源": "连载"])
+        await model.select(kind: items[0])
+        #expect(model.state == .ready)
+        model.showKindMenu()
+        #expect(model.kinds == items)
+        #expect(model.infoMap["来源"] == "连载")
+    }
+
+    @Test func ungroupedURLSourceStillOpensFirstCategoryAutomatically() async throws {
+        let transport = ControlledExploreTransport()
+        defer { Task { await transport.cancelAll() } }
+        let model = model(transport)
+        let initial = Task { await model.load() }
+        try await waitUntil { await transport.count == 1 }
+        try await transport.succeed(0, name: "首本")
+        await initial.value
+        #expect(!model.hasKindMenu)
+        #expect(model.state == .ready)
+        #expect(model.selectedKind == kind("a"))
+        #expect(model.books.map(\.name) == ["首本"])
+        #expect(await transport.urls() == ["https://explore-model.test/a?page=1"])
+    }
+
     @Test func groupedSourceOpensItsMenuBeforeRequestingABookList() async throws {
         actor MenuTransport: HTTPTransport {
             var urls: [URL] = []

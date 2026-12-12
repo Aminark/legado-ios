@@ -124,7 +124,7 @@ final class SearchViewModel: ObservableObject {
             for await outcome in service.searchOutcomes(keyword: keyword, page: requestedPage, sources: sources, preferredSourceIDs: preferred) {
                 guard !Task.isCancelled, generation == searchGeneration else { return }
                 pendingSourceIDs.remove(outcome.sourceID)
-                completedCount += 1
+                if requestedPage == 1 { completedCount += 1 }
                 collectedDiagnostics += namedDiagnostics(outcome)
                 for book in outcome.books {
                     let identity = BookSearchService.mergeIdentity(for: book)
@@ -142,9 +142,8 @@ final class SearchViewModel: ObservableObject {
             guard !Task.isCancelled, generation == searchGeneration else { return }
             publishResults()
             page = requestedPage
-            hasMore = requestedPage == 1 ? !books.isEmpty && !pagedSources.isEmpty : foundMoreOnActivePage
             isLoadingMore = false
-            state = books.isEmpty ? .empty : .finished
+            publishFinishedState()
         }
     }
 
@@ -153,6 +152,23 @@ final class SearchViewModel: ObservableObject {
         currentSortOrder = sortOrder
         guard !currentKeyword.isEmpty else { return }
         publishResults()
+    }
+
+    func updatePrecision(_ precision: Bool) {
+        guard currentPrecision != precision else { return }
+        currentPrecision = precision
+        guard !currentKeyword.isEmpty else { return }
+        publishResults()
+        if state == .finished || state == .empty {
+            publishFinishedState()
+        }
+    }
+
+    private func publishFinishedState() {
+        if !isPaused && !isLoadingMore {
+            hasMore = page == 1 ? !books.isEmpty && !pagedSources.isEmpty : foundMoreOnActivePage
+        }
+        state = books.isEmpty ? .empty : .finished
     }
 
     private func publishResults() {
@@ -186,6 +202,9 @@ final class SearchViewModel: ObservableObject {
         searchGeneration &+= 1
         isLoadingMore = false
         if reset {
+            currentKeyword = ""
+            completedCount = 0
+            pagedSources = []
             accumulator = .init()
             cachedIdentities = []
             liveIdentities = []

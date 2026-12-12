@@ -166,18 +166,22 @@ struct SourceSwitchView: View {
     }
 
     private func chapterPreview(_ choice: AvailableBookSource) -> some View {
-        List {
+        let audio = choice.source.bookSourceType == 1
+        let content = choice.report.verifiedContent
+        return List {
             Section("章节定位") {
                 if let current = model.currentChapter, !current.isEmpty {
                     ReadingLabeledContent("当前章节", value: current)
                 }
                 ReadingLabeledContent("候选书源", value: choice.source.bookSourceName)
                 Text(choice.report.book.durChapterTitle ?? "未命名章节").font(.headline)
-                Text(choice.report.exactChapterMatch ? "按章节标题或章号匹配，请核对正文。" : "按原目录位置估算，请核对正文。")
+                Text(choice.report.exactChapterMatch ? "按章节标题或章号匹配，请核对章节。" : "按原目录位置估算，请核对章节。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("正文预览") {
-                Text(String((choice.report.verifiedContent?.content ?? "").prefix(700)))
+            Section(audio ? "音频预览" : "正文预览") {
+                // Stream URLs can contain inline cookies and other request headers.
+                let excerpt = audio ? (content?.lyric ?? content?.supplementalContent ?? "已解析本章音频地址") : content?.content
+                Text(String((excerpt ?? "").prefix(700)))
                     .accessibilityIdentifier("sourceSwitch.excerpt")
             }
             Section {

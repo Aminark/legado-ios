@@ -232,9 +232,52 @@ struct BookSourceSwitchServiceTests {
         #expect(candidates[0].score > candidates[1].score)
     }
 
+    @Test(arguments: [0, 1])
+    func sourceSwitchKeepsAudioAndTextPositionsSeparate(type: Int) async {
+        var current = Book(bookUrl: "old", name: "旅途", origin: "old-source")
+        current.type = type
+        var text = BookSource(bookSourceUrl: "https://text.test", bookSourceName: "文字")
+        text.searchUrl = "/search"
+        var audio = BookSource(bookSourceUrl: "https://audio.test", bookSourceName: "有声")
+        audio.searchUrl = "/search"
+        audio.bookSourceType = 1
+        let sources = [text, audio]
+        let books = sources.map {
+            SearchBook(bookURL: $0.id + "/book", origin: $0.id, originName: $0.bookSourceName,
+                       type: $0.bookSourceType, name: current.name)
+        }
+        let outcomes = books.map { SourceSearchOutcome(sourceID: $0.origin, books: [$0], diagnostics: []) }
+        let searcher = StubSwitchSearch(report: .init(books: books, outcomes: outcomes))
+        let matches = await BookSourceSwitchService(searcher: searcher).candidates(for: current, sources: sources)
+        #expect(matches.map(\.book.origin) == [sources[type].id])
+    }
+
+    @Test func audioPreviewRejectsProseAndPreservesProgressForValidStreams() async throws {
+        var current = Book(bookUrl: "old", name: "旅途", origin: "old-source")
+        current.type = 1
+        current.durChapterTitle = "第一集"
+        current.durChapterPos = 15_234
+        current.readConfig = BookReadConfig()
+        current.readConfig?.playSpeed = 1.5
+        var audio = BookSource(bookSourceUrl: "https://audio.test", bookSourceName: "有声")
+        audio.bookSourceType = 1
+        let candidate = SearchBook(bookURL: audio.id + "/book", origin: audio.id, originName: audio.bookSourceName,
+                                   type: 1, name: current.name)
+        let loader = StubSwitchLoader(chapters: [.init(url: "/1", title: "第一集", bookUrl: candidate.bookURL, index: 0)])
+        let invalid = BookSourceSwitchService(detailLoader: loader, chapterLoader: loader, contentLoader: SwitchContentLoader())
+        #expect(await invalid.prepareSwitch(current: current, candidate: candidate, source: audio) == nil)
+        let valid = BookSourceSwitchService(detailLoader: loader, chapterLoader: loader,
+                                            contentLoader: SwitchContentLoader(body: "/one.mp3"))
+        let result = try await valid.preview(current: current, candidate: candidate, source: audio)
+        #expect(result.verifiedContent?.content == "/one.mp3")
+        #expect(result.book.durChapterPos == current.durChapterPos)
+        #expect(result.book.readConfig == current.readConfig)
+    }
+
     @Test func preservesCharacterPositionWhenChapterTitleMatches() {
         var current = Book(bookUrl: "old", name: "书", origin: "old")
         current.customTag = "收藏"
+        current.remark = "重读第五章"
         current.group = 8
         current.totalChapterNum = 10
         current.durChapterIndex = 4
@@ -257,6 +300,7 @@ struct BookSourceSwitchServiceTests {
         #expect(report.book.durChapterPos == 388)
         #expect(report.book.durChapterTime == 77)
         #expect(report.book.customTag == "收藏")
+        #expect(report.book.remark == current.remark)
         #expect(report.book.group == 8)
         #expect(report.book.readConfig == current.readConfig)
     }

@@ -78,6 +78,28 @@ struct EPUBReadingRegressionTests {
         #expect(reader.epubHierarchy == nil)
     }
 
+    @Test func chineseScriptConverterRefreshesLoadedEPUBNavigationAndTextWithoutReopeningTheFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = try fixture(at: root, navigation: """
+        <html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><span>阅读</span><ol>
+        <li><a href="first.xhtml">第一章</a></li><li><a href="last.xhtml">第二章</a></li></ol></li></ol></nav></body></html>
+        """)
+        let report = try LocalBookService().openFile(at: url)
+        let reader = ReaderViewModel(book: report.book, chapters: report.chapters, initialIndex: 0,
+                                     chineseConverterMode: .traditional)
+        await reader.prepareEPUBHierarchy()
+        await reader.load(rules: [])
+        #expect(reader.content == "第一章測試正文")
+        #expect(await reader.nextSpeechContent(rules: []) == "第二章測試正文")
+        #expect(reader.epubHierarchy?.rows(matching: "阅读", descending: false, collapsed: []).first?.title == "閱讀")
+        try FileManager.default.removeItem(at: url)
+        reader.updateChineseConverterMode(.simplified, position: 3)
+        #expect(reader.content == "第一章测试正文" && reader.requestedPosition == 3)
+        #expect(reader.epubHierarchy?.rows(matching: "閱讀", descending: false, collapsed: []).first?.title == "阅读")
+    }
+
     @Test func epubLocatorSurvivesShelfReloadAndRename() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

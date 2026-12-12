@@ -96,6 +96,11 @@ struct ReadingShareLink<Label: View>: View {
         self.label = label()
     }
 
+    init(item: UIImage, @ViewBuilder label: () -> Label) {
+        items = [item]
+        self.label = label()
+    }
+
     var body: some View {
         Button { presentShareSheet() } label: { label }
     }

@@ -6,6 +6,102 @@ import LegadoCore
 
 @MainActor
 struct RSSLibraryRegressionTests {
+    @Test func importsMergeWithStoredSourcesAndRenamingCannotReplaceAnotherFeed() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try LegadoDatabase(url: directory.appendingPathComponent("rss.sqlite3"))
+        let existing = source()
+        try await database.replaceRssSources([existing])
+        let model = RSSLibraryModel(database: database)
+        let imported = RssSource(sourceUrl: "https://other.test", sourceName: "另一个订阅")
+        await model.importText(String(decoding: try JSONEncoder().encode(imported), as: UTF8.self))
+        #expect(Set(model.sources.map(\.id)) == [existing.id, imported.id])
+        var edited = existing
+        edited.sourceUrl = imported.id
+        #expect(await !model.save(edited, replacing: existing.id))
+        #expect(model.errorMessage?.contains("已存在") == true)
+        let stored = try await database.loadRssSources()
+        #expect(Set(stored.map(\.id)) == [existing.id, imported.id])
+        #expect(stored.first { $0.id == imported.id }?.sourceName == imported.sourceName)
+    }
+
+    @Test func changingSourceAddressKeepsFavoritesHistoryAndArticlesTogether() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try LegadoDatabase(url: directory.appendingPathComponent("rss.sqlite3"))
+        let original = source()
+        var edited = original
+        edited.sourceUrl += "/new"
+        let article = RssArticle(origin: original.id, sort: "全部", title: "文章", link: original.id + "/one")
+        try await database.replaceRssSources([original])
+        try await database.putRssArticles([article])
+        let model = RSSLibraryModel(database: database)
+        await model.load()
+        await model.read(article)
+        await model.toggleStar(article)
+
+        #expect(await model.save(edited, replacing: original.id))
+        #expect(model.stars.first?.origin == edited.id)
+        #expect(model.records.first?.origin == edited.id)
+        let reloaded = RSSLibraryModel(database: database)
+        await reloaded.load()
+        #expect(reloaded.sources.map(\.id) == [edited.id])
+        #expect(reloaded.stars.first?.origin == edited.id)
+        #expect(reloaded.records.first?.origin == edited.id)
+        #expect(try await database.findRssReadRecord(record: article.link, origin: edited.id)?.origin == edited.id)
+        #expect(try await database.loadRssArticles(origin: edited.id, sort: article.sort).first?.read == true)
+    }
+
+    @Test func failedSourceRenameRollsBackRelatedRows() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("rss.sqlite3")
+        let database = try LegadoDatabase(url: url)
+        let original = source()
+        var edited = original
+        edited.sourceUrl += "/new"
+        let article = RssArticle(origin: original.id, sort: "全部", title: "旧文章", link: original.id + "/one")
+        try await database.replaceRssSources([original])
+        try await database.putRssArticles([article])
+        let model = RSSLibraryModel(database: database)
+        await model.load()
+        await model.toggleStar(article)
+        await model.read(article)
+        var handle: OpaquePointer?
+        #expect(sqlite3_open(url.path, &handle) == SQLITE_OK)
+        defer { if let handle { sqlite3_close(handle) } }
+        #expect(sqlite3_exec(handle, "CREATE TRIGGER reject_source BEFORE INSERT ON rssSources BEGIN SELECT RAISE(FAIL, 'source save failed'); END", nil, nil, nil) == SQLITE_OK)
+
+        #expect(await !model.save(edited, replacing: original.id))
+        #expect(model.errorMessage?.contains("source save failed") == true)
+        await model.load()
+        #expect(model.sources.map(\.id) == [original.id])
+        #expect(model.stars.first?.origin == original.id)
+        #expect(model.records.first?.origin == original.id)
+        #expect(try await database.loadRssArticles(origin: original.id, sort: article.sort).first == article)
+    }
+
+    @Test func readingAndStarringLoadedContentKeepsReadStateAndBody() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try LegadoDatabase(url: directory.appendingPathComponent("rss.sqlite3"))
+        let transport = RSSSequenceTransport(bodies: [
+            #"{"items":[{"title":"文章","link":"/one"}]}"#, #"{"content":"加载后的正文"}"#
+        ])
+        let model = RSSLibraryModel(database: database, service: .init(transport: transport, networkPolicy: .init()))
+        var source = source()
+        source.ruleContent = "$.content"
+        await model.refresh(source)
+        let article = try #require(model.articles.first)
+        await model.read(article)
+        _ = await model.readingMode(for: article, source: source)
+        #expect(model.articles.first?.read == true)
+        await model.toggleStar(article)
+        #expect(model.stars.first?.description == "加载后的正文")
+        await model.clearRecords()
+        #expect(model.articles.first?.read == false)
+    }
+
     @Test func databaseSaveFailureReportsErrorButDoesNotRollbackEarlierRuleFileWrites() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

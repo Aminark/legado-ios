@@ -243,6 +243,8 @@ final class SourceLibraryModel: ObservableObject {
     private let repository: any BookSourceRepository
     private let importer = BookSourceImporter()
     private let importTransport: any HTTPTransport
+    private var hasLoadedSources = false
+    private var loadTask: Task<Void, Error>?
     private var saveTask: Task<Result<Void, Error>, Never>?
     private var saveGeneration = 0
     private var persistedSources: [BookSource] = []
@@ -286,22 +288,50 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func load(force: Bool = false) async {
-        guard force || sources.isEmpty else { return }
+        guard force || !hasLoadedSources else { return }
         isWorking = true
         defer { isWorking = false }
         do {
-            sources = try await repository.load()
-            persistedSources = sources
+            try await loadSources(force: force)
         } catch {
             notice = .init(kind: .error, title: "无法读取书源", detail: error.localizedDescription)
         }
     }
 
+    // Whole-catalog writes must start from a successful read, including when
+    // startup, file import and subscription updates arrive at the same time.
+    private func loadSources(force: Bool = false) async throws {
+        guard force || !hasLoadedSources else { return }
+        if let loadTask { return try await loadTask.value }
+        let generation = saveGeneration
+        let task = Task { @MainActor in
+            defer { loadTask = nil }
+            _ = await saveTask?.value
+            do {
+                let stored = try await repository.load()
+                guard generation == saveGeneration else { return }
+                sources = stored
+                persistedSources = stored
+                hasLoadedSources = true
+            } catch {
+                guard generation == saveGeneration else { return }
+                hasLoadedSources = false
+                throw error
+            }
+        }
+        loadTask = task
+        try await task.value
+    }
+
+    private func readyToEdit() async -> Bool {
+        if !hasLoadedSources { await load() }
+        return hasLoadedSources
+    }
+
     func importFiles(_ urls: [URL]) async {
         isWorking = true
         defer { isWorking = false }
-        var combined = sources
-        var inserted = 0
+        var combined: [BookSource] = []
         var replaced = 0
         var warnings = 0
         do {
@@ -312,16 +342,10 @@ final class SourceLibraryModel: ObservableObject {
                     try importer.prepare(data: Data(contentsOf: url), existing: existing, duplicatePolicy: .replace)
                 }.value
                 combined = result.sources
-                inserted += result.inserted
                 replaced += result.replaced
                 warnings += result.warnings.count
             }
-            try await saveSources(combined)
-            notice = .init(
-                kind: .success,
-                title: "书源导入完成",
-                detail: "新增 \(inserted) 个，覆盖 \(replaced) 个，警告 \(warnings) 条"
-            )
+            try await saveImport(combined, replaced: replaced, warnings: warnings)
         } catch {
             notice = .init(kind: .error, title: "书源导入失败", detail: error.localizedDescription)
         }
@@ -338,24 +362,29 @@ final class SourceLibraryModel: ObservableObject {
             guard batch.invalidItems.isEmpty else {
                 throw BookSourceImportError.invalidSources(batch.invalidItems.flatMap(\.issues))
             }
-            try await applyImport(JSONEncoder().encode(batch.sources), successTitle: "书源导入完成")
+            let result = try await Task.detached(priority: .userInitiated) { [importer] in
+                try importer.prepare(data: JSONEncoder().encode(batch.sources), existing: [])
+            }.value
+            try await saveImport(result.sources, replaced: result.replaced, warnings: result.warnings.count)
         } catch {
             notice = .init(kind: .error, title: "书源导入失败", detail: error.localizedDescription)
         }
     }
 
     func remove(at offsets: IndexSet) async {
+        guard await readyToEdit(), offsets.allSatisfy(sources.indices.contains) else { return }
         var updated = sources
         updated.remove(atOffsets: offsets)
         await persist(updated, successTitle: "已删除书源")
     }
 
     func remove(sourceIDs: Set<String>) async {
-        guard !sourceIDs.isEmpty else { return }
+        guard !sourceIDs.isEmpty, await readyToEdit() else { return }
         await persist(sources.filter { !sourceIDs.contains($0.id) }, successTitle: "已删除 \(sourceIDs.count) 个书源")
     }
 
     func setEnabled(_ enabled: Bool, for sourceID: String) async {
+        guard await readyToEdit() else { return }
         var updated = sources
         guard let index = updated.firstIndex(where: { $0.id == sourceID }) else { return }
         updated[index].enabled = enabled
@@ -366,6 +395,7 @@ final class SourceLibraryModel: ObservableObject {
         let incoming = try await Task.detached(priority: .userInitiated) { [importer] in
             try importer.decode(data)
         }.value
+        try await loadSources()
         var updated = sources
         for var source in incoming {
             if let index = updated.firstIndex(where: { $0.bookSourceUrl == source.bookSourceUrl }) {
@@ -398,6 +428,7 @@ final class SourceLibraryModel: ObservableObject {
                     incoming[source.id] = source
                 }
             }
+            try await loadSources()
             stage(Array(incoming.values), invalidItems: invalidItems)
         } catch {
             notice = .init(kind: .error, title: "书源导入失败", detail: error.localizedDescription)
@@ -414,6 +445,7 @@ final class SourceLibraryModel: ObservableObject {
         do {
             var budget = 100
             let batch = try await resolveImport(value, depth: 0, visited: [], budget: &budget)
+            try await loadSources()
             stage(batch.sources, invalidItems: batch.invalidItems)
         } catch {
             notice = .init(kind: .error, title: "书源导入失败", detail: error.localizedDescription)
@@ -495,13 +527,13 @@ final class SourceLibraryModel: ObservableObject {
         customGroup: String?,
         addCustomGroup: Bool
     ) async {
-        guard let pendingImport else { return }
+        guard await readyToEdit(), let pendingImport else { return }
         var updated = sources
         var inserted = 0
         var replaced = 0
         for item in pendingImport.items where selectedIDs.contains(item.id) {
             var source = item.source
-            if let existing = item.existing {
+            if let existing = self.source(id: item.id) {
                 if keepOriginalName { source.bookSourceName = existing.bookSourceName }
                 if keepOriginalGroup { source.bookSourceGroup = existing.bookSourceGroup }
                 if keepOriginalEnabled {
@@ -537,6 +569,7 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func setExploreEnabled(_ enabled: Bool, for sourceID: String) async {
+        guard await readyToEdit() else { return }
         var updated = sources
         guard let index = updated.firstIndex(where: { $0.id == sourceID }) else { return }
         updated[index].enabledExplore = enabled
@@ -549,6 +582,7 @@ final class SourceLibraryModel: ObservableObject {
             notice = .init(kind: .error, title: "书源无效", detail: errors.map(\.message).joined(separator: "；"))
             return false
         }
+        guard await readyToEdit() else { return false }
         let oldSourceID = oldSourceID ?? source.id
         var updated = sources
         if updated.contains(where: { $0.id == oldSourceID }) {
@@ -567,7 +601,7 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool, for sourceIDs: Set<String>) async {
-        guard !sourceIDs.isEmpty else { return }
+        guard !sourceIDs.isEmpty, await readyToEdit() else { return }
         var updated = sources
         for index in updated.indices where sourceIDs.contains(updated[index].id) {
             updated[index].enabled = enabled
@@ -577,7 +611,7 @@ final class SourceLibraryModel: ObservableObject {
 
     func addGroup(_ group: String, to sourceIDs: Set<String>) async {
         let values = BookSource.parseGroups(group)
-        guard !values.isEmpty, !sourceIDs.isEmpty else { return }
+        guard !values.isEmpty, !sourceIDs.isEmpty, await readyToEdit() else { return }
         var updated = sources
         for index in updated.indices where sourceIDs.contains(updated[index].id) {
             updated[index].addGroups(values.joined(separator: ","))
@@ -586,7 +620,7 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func removeGroup(_ group: String, from sourceIDs: Set<String>) async {
-        guard !sourceIDs.isEmpty else { return }
+        guard !sourceIDs.isEmpty, await readyToEdit() else { return }
         var updated = sources
         for index in updated.indices where sourceIDs.contains(updated[index].id) {
             updated[index].removeGroups(group)
@@ -595,7 +629,7 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func renameGroup(_ oldValue: String, to newValue: String) async {
-        guard !BookSource.parseGroups(newValue).isEmpty else { return }
+        guard !BookSource.parseGroups(newValue).isEmpty, await readyToEdit() else { return }
         var updated = sources
         for index in updated.indices where updated[index].hasGroup(oldValue) {
             updated[index].replaceGroup(oldValue, with: newValue)
@@ -604,6 +638,7 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func deleteGroup(_ group: String) async {
+        guard await readyToEdit() else { return }
         var updated = sources
         for index in updated.indices where updated[index].hasGroup(group) {
             updated[index].removeGroups(group)
@@ -633,15 +668,23 @@ final class SourceLibraryModel: ObservableObject {
         }
     }
 
-    private func applyImport(_ data: Data, successTitle: String) async throws {
-        let result = try await Task.detached(priority: .userInitiated) { [importer, existing = sources] in
-            try importer.prepare(data: data, existing: existing, duplicatePolicy: .replace)
-        }.value
-        try await saveSources(result.sources)
+    private func saveImport(_ incoming: [BookSource], replaced: Int, warnings: Int) async throws {
+        // Merge only after the asynchronous parsing has finished, so a concurrent
+        // edit of another source cannot be lost to a stale import snapshot.
+        try await loadSources()
+        var updated = sources
+        let indices = Dictionary(updated.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        for source in incoming {
+            if let index = indices[source.id] { updated[index] = source }
+            else { updated.append(source) }
+        }
+        let inserted = updated.count - sources.count
+        let overwritten = replaced + incoming.count - inserted
+        try await saveSources(updated)
         notice = .init(
             kind: .success,
-            title: successTitle,
-            detail: "新增 \(result.inserted) 个，覆盖 \(result.replaced) 个，警告 \(result.warnings.count) 条"
+            title: "书源导入完成",
+            detail: "新增 \(inserted) 个，覆盖 \(overwritten) 个，警告 \(warnings) 条"
         )
     }
 

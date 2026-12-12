@@ -6,6 +6,7 @@ struct OtherSettingsView: View {
     @AppStorage("onlyUpdateRead") private var onlyUpdateRead = false
     @AppStorage("bookshelfSort") private var bookshelfSort = 0
     @AppStorage("defaultHomePage") private var defaultHomePage = "bookshelf"
+    @AppStorage("autoDetectImportShibboleth") private var autoDetectImportShibboleth = false
     @State private var settings = ApplicationSettingsStore.shared.settings
     @State private var maintenance: Maintenance?
     @State private var isWorking = false
@@ -37,6 +38,11 @@ struct OtherSettingsView: View {
                 NavigationLink("WebDAV 云备份") { WebDAVBackupView() }
                 NavigationLink("导入阅读备份") { AndroidLibraryImportView() }
                 NavigationLink("整书离线") { OfflineBooksView() }
+            }
+            Section {
+                Toggle("返回前台自动识别剪贴板口令", isOn: $autoDetectImportShibboleth)
+            } header: { Text("阅读口令") } footer: {
+                Text("开启后，仅在返回前台且剪贴板有变化时读取文字。系统可能请求粘贴权限，确认导入后才会下载规则。")
             }
             Section("网络与存储") {
                 NavigationLink {

@@ -88,6 +88,21 @@ struct BookPreUpdateTests {
         #expect(await repository.load(bookURL: book.bookUrl) == result.chapters)
     }
 
+    @Test func preUpdateScriptCannotReadOrReplacePersonalRemarks() async {
+        let source = source(script: """
+            if (book.remark != null) throw new Error('unexpected private field');
+            book.remark = '书源内容';
+            book.name = '新书名';
+            """)
+        var current = book()
+        current.remark = "私人备注"
+        let result = await NetworkBookService(transport: PreUpdateTransport(pages: [:]))
+            .prepareUpdate(book: current, source: source)
+        #expect(result.diagnostics.isEmpty)
+        #expect(result.book.name == "新书名")
+        #expect(result.book.remark == current.remark)
+    }
+
     @Test func missingTocLoadsDetailsAndSkipsPreUpdateScript() async {
         let source = source(script: "throw new Error('must not run')")
         let transport = PreUpdateTransport(pages: [

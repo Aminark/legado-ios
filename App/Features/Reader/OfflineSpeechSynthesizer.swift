@@ -120,6 +120,12 @@ actor OfflineSpeechSynthesizer {
         updateInstallationState(.verifying)
     }
 
+    func cancelInstallation() {
+        installation?.cancel()
+        installation = nil
+        updateInstallationState(isInstalled ? .installed : .unavailable)
+    }
+
     func install() async throws {
         if let installation { return try await installation.value }
         guard !isInstalled else {

@@ -7,6 +7,7 @@ public struct CachedChapterContent: Codable, Equatable, Sendable {
     public var title: String?
     public var content: String
     public var supplementalContent: String?
+    public var lyric: String?
     public var savedAt: Int64
     public var sourceID: String?
     var configuration: String?
@@ -23,6 +24,7 @@ public struct CachedChapterContent: Codable, Equatable, Sendable {
         title: String? = nil,
         content: String,
         supplementalContent: String? = nil,
+        lyric: String? = nil,
         savedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1_000),
         sourceID: String? = nil
     ) {
@@ -31,6 +33,7 @@ public struct CachedChapterContent: Codable, Equatable, Sendable {
         self.title = title
         self.content = content
         self.supplementalContent = supplementalContent
+        self.lyric = lyric
         self.savedAt = savedAt
         self.sourceID = sourceID
     }
@@ -571,7 +574,8 @@ public actor ChapterContentCoordinator {
         var result = CoordinatedChapterContent(report: .init(
             title: cached.title,
             content: content,
-            supplementalContent: source.bookSourceType == 0 ? nil : cached.supplementalContent
+            supplementalContent: source.bookSourceType == 0 ? nil : cached.supplementalContent,
+            lyric: cached.lyric
         ), loadedFromCache: true, stamp: stamp)
         result.cacheEntry = cached
         return result
@@ -627,7 +631,8 @@ public actor ChapterContentCoordinator {
         guard !Task.isCancelled, !report.diagnostics.contains(where: { $0.severity == .error }),
               !report.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return result }
         var entry = CachedChapterContent(bookURL: book.bookUrl, chapterURL: chapter.url, title: report.title,
-                                         content: report.content, supplementalContent: report.supplementalContent, sourceID: source.id)
+                                         content: report.content, supplementalContent: report.supplementalContent,
+                                         lyric: report.lyric, sourceID: source.id)
         entry.configuration = configuration
         result.stamp = try? await cache.storeAndStamp(entry, ifCurrent: original)
         if result.stamp != nil { result.cacheEntry = entry }

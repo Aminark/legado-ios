@@ -89,7 +89,7 @@ enum ChapterImageMarkup {
         return ranges
     }
 
-    static func mapText(in content: String, transform: (String, Bool) -> String) -> String {
+    static func mapText(in content: String, separator: String = "\n", transform: (String, Bool) -> String) -> String {
         let ranges = ranges(in: content)
         guard !ranges.isEmpty else { return transform(content, true) }
         var parts: [String] = []
@@ -102,7 +102,7 @@ enum ChapterImageMarkup {
         }
         let text = transform(String(content[start...]), start == content.startIndex)
         if !text.isEmpty { parts.append(text) }
-        return parts.joined(separator: "\n")
+        return parts.joined(separator: separator)
     }
 }
 
@@ -191,10 +191,12 @@ public struct ContentSanitizer: Sendable {
         removeDuplicateTitle: Bool = true,
         resegment: Bool = true,
         rulesPreFiltered: Bool = false,
-        previewChanges: Bool = false
+        previewChanges: Bool = false,
+        chineseConverterMode: ChineseConverterMode = .off
     ) -> ContentProcessingReport {
         let ordered = rulesPreFiltered ? rules : Self.applicableRules(rules, for: book)
-        var title = chapter.title
+        let converter = ChineseScriptConverter()
+        var title = converter.convert(chapter.title, mode: chineseConverterMode)
         var body = content
         var effective: [Int64] = []
         var changes: [RuleChangePreview] = []
@@ -242,6 +244,8 @@ public struct ContentSanitizer: Sendable {
                     .joined(separator: "\n")
             }
         }
+
+        body = converter.convertChapterContent(body, mode: chineseConverterMode)
 
         for rule in ordered where rule.scopeContent {
             let result = apply(rule, to: body, book: book, chapter: chapter)

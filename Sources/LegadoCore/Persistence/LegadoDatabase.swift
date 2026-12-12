@@ -497,7 +497,7 @@ public actor LegadoDatabase {
 
     public func deleteSourceVariables(_ sourceKey: String) throws {
         let statement = try prepare("""
-            DELETE FROM caches WHERE `key` LIKE 'v_' || ? || '_%'
+            DELETE FROM caches WHERE instr(`key`, 'v_' || ? || '_') = 1
                 OR `key` = 'userInfo_' || ?
                 OR `key` = 'loginHeader_' || ?
                 OR `key` = 'sourceVariable_' || ?
@@ -642,7 +642,7 @@ public actor LegadoDatabase {
 
     public func loadHttpTTS() throws -> [HttpTTS] { try load("SELECT payload FROM httpTTS ORDER BY name", as: HttpTTS.self) }
 
-    public func loadHttpTTS(retiring presets: [HttpTTS]) throws -> [HttpTTS] {
+    public func loadHttpTTS(retiring presets: [HttpTTS], deleting ids: Set<Int64> = []) throws -> [HttpTTS] {
         func matchesUnmodifiedPreset(_ engine: HttpTTS) -> Bool {
             guard var preset = presets.first(where: { $0.id == engine.id }) else { return false }
             preset.lastUpdateTime = engine.lastUpdateTime
@@ -660,7 +660,7 @@ public actor LegadoDatabase {
             let statement = try prepare("DELETE FROM httpTTS WHERE id = ?")
             defer { sqlite3_finalize(statement) }
             for engine in try loadHttpTTS() {
-                if engine.isRetiredNextEngine || matchesUnmodifiedPreset(engine) {
+                if ids.contains(engine.id) || engine.isRetiredNextEngine || matchesUnmodifiedPreset(engine) {
                     sqlite3_reset(statement)
                     sqlite3_bind_int64(statement, 1, engine.id)
                     try stepDone(statement)
@@ -769,6 +769,42 @@ public actor LegadoDatabase {
             sqlite3_bind_int64(statement, 6, Int64(value.customOrder))
             if let loginURL = value.loginUrl { try self.bind(loginURL, to: statement, at: 7) } else { sqlite3_bind_null(statement, 7) }
             try self.bind(data, to: statement, at: 8)
+        }
+    }
+
+    public func importRssSources(_ incoming: [RssSource], onlyNewer: Bool = false) throws {
+        try transaction {
+            let existing = try loadRssSources()
+            let merged = try RSSSourceImporter().merge(incoming, into: existing, onlyNewer: onlyNewer)
+            try replaceRssSources(merged)
+        }
+    }
+
+    /// The editor changes one source. Move its dependent records in the same
+    /// transaction so a failed save leaves them reachable from the old URL.
+    public func saveRssSource(_ source: RssSource, replacing originalURL: String?) throws {
+        try transaction {
+            var values = try loadRssSources()
+            if originalURL != source.id, values.contains(where: { $0.id == source.id }) {
+                throw LegadoDatabaseError.execute("该 RSS 源地址已存在，请修改地址或编辑已有订阅。")
+            }
+            if let originalURL, originalURL != source.id {
+                try updateRssStarOrigin(from: originalURL, to: source.id)
+                try updateRssArticleOrigin(from: originalURL, to: source.id)
+                let query = try prepare("SELECT payload FROM rssReadRecords WHERE origin = ?")
+                defer { sqlite3_finalize(query) }
+                try bind(originalURL, to: query, at: 1)
+                var records = try decodeRows(query, as: RssReadRecord.self)
+                for index in records.indices { records[index].origin = source.id }
+                try updateRssReadRecords(records)
+                try deleteSourceVariables(originalURL)
+            }
+            if let index = values.firstIndex(where: { $0.id == originalURL }) {
+                values[index] = source
+            } else {
+                values.append(source)
+            }
+            try replaceRssSources(values)
         }
     }
 
@@ -1593,9 +1629,10 @@ extension LegadoDatabase {
                 }
                 // The shelf also has a unique (name, author) constraint. Keep its current
                 // source when an Android library contains the same work under another URL.
-                var works = Set(books.map { [$0.name, $0.author] })
+                var works = Book.indicesByWork(books)
                 for incoming in archive.books {
                     if let index = positions[incoming.id] {
+                        books[index].mergeRemark(from: incoming)
                         let existing = books[index]
                         guard incoming.durChapterTime > existing.durChapterTime ||
                                 (incoming.durChapterTime == existing.durChapterTime &&
@@ -1604,8 +1641,10 @@ extension LegadoDatabase {
                         books[index].durChapterTitle = incoming.durChapterTitle
                         books[index].durChapterPos = incoming.durChapterPos
                         books[index].durChapterTime = incoming.durChapterTime
+                    } else if let index = works[[incoming.name, incoming.author]] {
+                        books[index].mergeRemark(from: incoming)
                     } else {
-                        guard works.insert([incoming.name, incoming.author]).inserted else { continue }
+                        works[[incoming.name, incoming.author]] = books.count
                         positions[incoming.id] = books.count
                         var book = incoming
                         book.group = 0 // Android group bits have no identity in this library.

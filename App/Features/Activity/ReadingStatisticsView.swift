@@ -15,12 +15,15 @@ struct ReadingStatisticsView: View {
 
     var body: some View {
         let stats = activity.statistics
+        let days = activity.heatmapDays()
         GeometryReader { geometry in
+            let width = min(640, geometry.size.width - 40)
             ScrollView {
                 VStack(spacing: 18) {
                     header
-                    todayCard(stats, width: min(640, geometry.size.width - 40))
+                    todayCard(stats, width: width)
                     overviewGrid(stats)
+                    ReadingHeatmapCard(days: days, stats: stats, width: width)
                     weeklyCard(stats, chartHeight: max(96, min(148, geometry.size.height - 650)))
                     historyLink
                 }
@@ -246,18 +249,211 @@ struct ReadingStatisticsView: View {
     private func weekday(_ date: Date) -> String {
         Self.weekdayFormatter.string(from: date)
     }
+}
 
-    private func duration(_ milliseconds: Int64, compact: Bool) -> String {
-        let value = max(milliseconds, 0)
-        let hours = value / 3_600_000
-        let minutes = value % 3_600_000 / 60_000
-        if compact {
-            if hours > 0 { return minutes > 0 ? "\(hours)时\(minutes)分" : "\(hours) 小时" }
-            return "\(minutes) 分钟"
-        }
-        let seconds = value % 60_000 / 1_000
-        if hours > 0 { return minutes > 0 ? "\(hours)小时 \(minutes)分钟" : "\(hours) 小时" }
-        if minutes > 0 { return "\(minutes) 分钟" }
-        return "\(seconds) 秒"
+private struct ReadingHeatmapCard: View {
+    let days: [ReadingHeatmapDay]
+    let stats: ReadingStatistics
+    let width: CGFloat
+
+    @EnvironmentObject private var activity: ReadingActivityModel
+    @Environment(\.sizeCategory) private var sizeCategory
+    @ScaledMetric(relativeTo: .caption) private var minimumCell: CGFloat = 24
+    @State private var selectedKey: String?
+
+    private var selection: ReadingHeatmapDay? {
+        days.first { $0.id == selectedKey && !$0.isFuture } ?? days.last { !$0.isFuture }
     }
+
+    var body: some View {
+        let selected = selection
+        ReadingSoftCard {
+            VStack(alignment: .leading, spacing: 14) {
+                if sizeCategory > .large || width < 320 {
+                    VStack(alignment: .leading, spacing: 5) {
+                        title
+                        totals
+                    }
+                } else {
+                    HStack(alignment: .firstTextBaseline) {
+                        title
+                        Spacer()
+                        totals
+                    }
+                }
+                calendar(selectedKey: selected?.id)
+                legend
+                Divider()
+                if let selected { summary(selected) }
+            }
+            .padding(18)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("statistics.heatmap")
+    }
+
+    private var title: some View {
+        Text("阅读热力图")
+            .font(.headline)
+            .foregroundStyle(ReadingTheme.ink)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var totals: some View {
+        Text("共读 \(stats.activeDays) 天 · 最长连续 \(stats.longestStreak) 天")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func calendar(selectedKey: String?) -> some View {
+        let weeks = days.count / 7
+        let cell = max(minimumCell, floor((width - 44) / CGFloat(weeks + 1)))
+        return HStack(alignment: .bottom, spacing: 8) {
+            VStack(spacing: 0) {
+                ForEach(days.prefix(7)) { day in
+                    Text(day.date, format: .dateTime.locale(Locale(identifier: "zh_CN")).weekday(.narrow))
+                        .frame(width: cell, height: cell)
+                }
+            }
+            .accessibilityHidden(true)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .bottom, spacing: 0) {
+                        ForEach(0..<weeks, id: \.self) { week in
+                            let column = days[(week * 7)..<(week * 7 + 7)]
+                            VStack(spacing: 0) {
+                                monthLabel(column, cell: cell)
+                                ForEach(column) { day in
+                                    dayButton(day, size: cell, selected: day.id == selectedKey)
+                                }
+                            }
+                            .id(week)
+                        }
+                    }
+                }
+                .onAppear {
+                    if let index = days.firstIndex(where: { $0.id == selectedKey }) {
+                        proxy.scrollTo(index / 7, anchor: .trailing)
+                    }
+                }
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+    }
+
+    private func monthLabel(_ column: ArraySlice<ReadingHeatmapDay>, cell: CGFloat) -> some View {
+        let calendar = Calendar.current
+        let firstOfMonth = column.first { calendar.component(.day, from: $0.date) == 1 }
+        // Leave room for a two-digit month even at the edges of the scroll view.
+        let showFirst = column.startIndex == 0 && calendar.component(.day, from: days[0].date) <= 14
+        return Color.clear.frame(width: cell, height: cell)
+            .overlay(alignment: column.endIndex == days.count ? .trailing : .leading) {
+                if let date = firstOfMonth?.date ?? (showFirst ? column.first?.date : nil) {
+                    Text("\(calendar.component(.month, from: date))月")
+                        .fixedSize()
+                        .padding(.horizontal, 2)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+
+    private func dayButton(_ day: ReadingHeatmapDay, size: CGFloat, selected: Bool) -> some View {
+        Button {
+            selectedKey = day.id
+        } label: {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(day.isFuture ? Color.clear : shade(day.intensity))
+                .overlay {
+                    if day.isFuture {
+                        RoundedRectangle(cornerRadius: 4).strokeBorder(ReadingTheme.separator)
+                    }
+                }
+                .padding(2.5)
+                .frame(width: size, height: size)
+                .overlay {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(ReadingTheme.coral, lineWidth: 2)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(day.isFuture)
+        .accessibilityHidden(day.isFuture)
+        .accessibilityLabel(dateLabel(day.date))
+        .accessibilityValue("阅读 \(duration(day.readTime, compact: false))")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func shade(_ intensity: Int) -> Color {
+        ReadingTheme.accent.opacity([0.08, 0.27, 0.49, 0.72, 1][intensity])
+    }
+
+    private var legend: some View {
+        HStack(spacing: 5) {
+            Text("少")
+            ForEach(0...4, id: \.self) { level in
+                RoundedRectangle(cornerRadius: 3).fill(shade(level)).frame(width: 13, height: 13)
+            }
+            Text("多")
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("阅读时长由少到多，分界为 15、30、60 分钟")
+    }
+
+    private func summary(_ day: ReadingHeatmapDay) -> some View {
+        let items = activity.timelineDays(dayKey: day.id).first?.items ?? []
+        let books = Set(items.map(\.bookName)).count
+        let chapters = items.filter { $0.chapterIndex != nil || $0.chapterTitle != nil }.count
+        let count = chapters == 0 && books > 0 ? "\(books) 本 · 章节未记录" : "\(books) 本 · \(chapters) 章"
+        return NavigationLink {
+            ReadingHistoryView(initialMode: .timeline, initialDayKey: day.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("\(dateLabel(day.date)) · \(duration(day.readTime, compact: false))")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                if sizeCategory.isAccessibilityCategory {
+                    Text(count).font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    if !sizeCategory.isAccessibilityCategory {
+                        Text(count).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 6)
+                    Text("查看当日时间轴")
+                    Image(systemName: "chevron.right").accessibilityHidden(true)
+                }
+                .font(.caption)
+                .foregroundStyle(ReadingTheme.accent)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(day.id)
+    }
+
+    private func dateLabel(_ date: Date) -> String {
+        date.formatted(.dateTime.locale(Locale(identifier: "zh_CN")).month().day().weekday())
+    }
+}
+
+private func duration(_ milliseconds: Int64, compact: Bool) -> String {
+    let value = max(milliseconds, 0)
+    let hours = value / 3_600_000
+    let minutes = value % 3_600_000 / 60_000
+    if compact {
+        if hours > 0 { return minutes > 0 ? "\(hours)时\(minutes)分" : "\(hours) 小时" }
+        return "\(minutes) 分钟"
+    }
+    let seconds = value % 60_000 / 1_000
+    if hours > 0 { return minutes > 0 ? "\(hours)小时 \(minutes)分钟" : "\(hours) 小时" }
+    if minutes > 0 { return "\(minutes) 分钟" }
+    return "\(seconds) 秒"
 }

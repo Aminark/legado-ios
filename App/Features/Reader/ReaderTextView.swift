@@ -201,6 +201,9 @@ struct ReaderTextView: UIViewRepresentable {
     var paperImage: UIImage?
     var adjacentChapterIndex: (Int) -> Int? = { _ in nil }
     var chapterPreview: (Int) async -> ReaderScrollChapter? = { _ in nil }
+    var highlights: [ReaderHighlightSpan] = []
+    var selection: ReaderTextSelection?
+    var onSelectionChange: (ReaderTextSelection?) -> Void = { _ in }
 
     private var turnStyle: ReaderPageTurnStyle? {
         isEInkMode ? nil : ReaderPageTurnStyle(rawValue: pageAnimation)
@@ -237,6 +240,7 @@ struct ReaderTextView: UIViewRepresentable {
         let inline = media.document(text, chapter: chapterIndex)
         rendered.append(media.render(text, inline: inline, attributes: typography.bodyAttributes,
                                      width: width - CGFloat(paddingLeft + paddingRight + 8), chapter: chapterIndex))
+        applyHighlights(to: rendered, chapter: chapterIndex, text: text, bodyStart: start, inline: inline)
         return (start, inline)
     }
 
@@ -355,7 +359,7 @@ struct ReaderTextView: UIViewRepresentable {
         }
         let adjacentContentKey = adjacentHasher.finalize()
         let displaysTitle = titleMode != 2 || isVolume
-        let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(fontRevision)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(spreadGap ?? -1)|\(foregroundColor.hash)"
+        let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(fontRevision)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(spreadGap ?? -1)|\(foregroundColor.hash)|\(highlightSignature)"
         if chapterChanged || context.coordinator.styleKey != styleKey || context.coordinator.mediaRevision != media.revision
             || context.coordinator.needsMediaLayout(in: view) {
             if context.coordinator.shouldDeferRender(in: view) {
@@ -447,6 +451,7 @@ struct ReaderTextView: UIViewRepresentable {
             context.coordinator.reportPage(in: view)
             if pageRanges.isEmpty { context.coordinator.reportPageRanges(in: view) }
         }
+        context.coordinator.selectionController.update(self)
     }
 
     static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
@@ -524,6 +529,7 @@ struct ReaderTextView: UIViewRepresentable {
         private var paginationKey = ""
         private let pageMask = CAShapeLayer()
         private weak var facingPage: ReaderFacingPageView?
+        let selectionController = ReaderSelectionController()
 
         init(parent: ReaderTextView) { self.parent = parent }
 
@@ -550,6 +556,7 @@ struct ReaderTextView: UIViewRepresentable {
             readerTap = tap
             let next = UISwipeGestureRecognizer(target: self, action: #selector(swiped(_:)))
             next.direction = .left
+            next.delegate = self
             view.addGestureRecognizer(next)
             let previous = UISwipeGestureRecognizer(target: self, action: #selector(swiped(_:)))
             previous.direction = .right
@@ -563,13 +570,17 @@ struct ReaderTextView: UIViewRepresentable {
             pagePan = pan
             nextSwipe = next
             previousSwipe = previous
+            selectionController.install(on: view, tap: tap) { [weak self] in
+                self?.selectionFragments() ?? []
+            }
         }
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            gestureRecognizer === readerTap || otherGestureRecognizer === readerTap
+            guard gestureRecognizer === readerTap || otherGestureRecognizer === readerTap else { return false }
+            return !selectionController.owns(gestureRecognizer) && !selectionController.owns(otherGestureRecognizer)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -582,11 +593,12 @@ struct ReaderTextView: UIViewRepresentable {
             // The scroll reader owns the vertical pan gesture. Horizontal
             // swipe recognizers must be disabled there or UIKit can cancel the
             // pan before the user reaches the end of a long chapter.
-            let interactive = !isScrollMode && parent.turnStyle != nil
+            let mayTurn = !isScrollMode && parent.selection == nil
+            let interactive = mayTurn && parent.turnStyle != nil
             pagePan?.isEnabled = interactive
-            nextSwipe?.isEnabled = !isScrollMode && !interactive
-            previousSwipe?.isEnabled = !isScrollMode && !interactive
-            view.panGestureRecognizer.isEnabled = isScrollMode
+            nextSwipe?.isEnabled = mayTurn && !interactive
+            previousSwipe?.isEnabled = mayTurn && !interactive
+            view.panGestureRecognizer.isEnabled = isScrollMode && parent.selection == nil
             view.alwaysBounceVertical = isScrollMode
             view.isPagingEnabled = false
             view.showsVerticalScrollIndicator = false
@@ -663,7 +675,7 @@ struct ReaderTextView: UIViewRepresentable {
             self.isAutoReading = isRunning
             isAutoReadPaused = isPaused
             self.secondsPerScreen = max(1, secondsPerScreen)
-            if wasRunning && !isRunning {
+            if (wasRunning && !isRunning) || (parent.selection != nil && autoPageOverlay != nil) {
                 resetAutoPage()
             } else if !wasRunning && isRunning {
                 didReachEnd = false
@@ -951,7 +963,7 @@ struct ReaderTextView: UIViewRepresentable {
             }
             let metrics = pageMetrics(for: view)
             reportPage(in: view)
-            let changed = lastReportedPage != nil && lastReportedPage != metrics.current
+            let pageChanged = lastReportedPage.map { $0 != metrics.current } ?? false
             lastReportedPage = metrics.current
             let visibleStart = contentCharacter(at: scrollView.contentOffset, in: view)
             // A resize can move the original character to the right column.
@@ -999,13 +1011,15 @@ struct ReaderTextView: UIViewRepresentable {
             }
             pendingPreviousPosition = nil
             pendingContinuationPosition = nil
-            guard changed || contentCharacter != parent.readerPosition else { return }
+            guard pageChanged || contentCharacter != parent.readerPosition else { return }
             let generation = layoutGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.layoutGeneration == generation else { return }
-                // Save the source anchor for the new spread, including a right-page jump.
-                self.parent.readerPosition = contentCharacter
-                if changed { self.parent.onPageChanged() }
+                // The progress callback snapshots the binding before it queues a save.
+                if self.parent.readerPosition != contentCharacter {
+                    self.parent.readerPosition = contentCharacter
+                }
+                if pageChanged { self.parent.onPageChanged() }
             }
         }
 
@@ -1129,6 +1143,30 @@ struct ReaderTextView: UIViewRepresentable {
             }
         }
 
+        private func selectionFragments() -> [ReaderTextFragment] {
+            guard let view = textView, !parent.holdsDisplayedPage, !isApplyingContent, !isTurningPage,
+                  turnView == nil, !parent.text.isEmpty else { return [] }
+            let inset = view.textContainerInset
+            func fragment(origin: CGPoint, frame: CGRect) -> ReaderTextFragment {
+                .init(chapterIndex: parent.chapterIndex, text: parent.text, inline: inline, bodyStart: renderedPrefixLength,
+                      manager: view.layoutManager, container: view.textContainer, origin: origin, frame: frame.intersection(view.bounds))
+            }
+            var leading = view.bounds
+            if parent.pageAnimation != 3 {
+                let pages = pages(in: view)
+                guard !pages.isEmpty else { return [] }
+                let page = pages[pageIndex(in: view, pages: pages)]
+                leading = CGRect(x: view.bounds.minX, y: page.offset + inset.top, width: parent.columnWidth(view.bounds.width),
+                                 height: min(page.height, readingViewportHeight(for: view)))
+            }
+            var result = [fragment(origin: CGPoint(x: inset.left, y: inset.top), frame: leading)]
+            if let facingPage, !facingPage.isHidden, let column = facingPage.column {
+                let origin = CGPoint(x: facingPage.frame.minX + inset.left, y: facingPage.frame.minY - column.offset)
+                result.append(fragment(origin: origin, frame: facingPage.frame))
+            }
+            return result
+        }
+
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
             if isFinishingTurn { cancelTurn() }
             guard let view = textView, gesture.state == .ended, turnView == nil else { return }
@@ -1139,6 +1177,7 @@ struct ReaderTextView: UIViewRepresentable {
                 local.y = point.y - facingPage.frame.minY + column.offset
             }
             if parent.media.activate(at: local, manager: view.layoutManager, container: view.textContainer) { return }
+            if selectionController.tapped(at: point) { return }
             // UIScrollView changes its bounds origin as content scrolls, and
             // gesture locations use that content coordinate space. Convert
             // back to viewport coordinates before dividing the visible screen
@@ -1168,6 +1207,7 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            if selectionController.isActive, gesture !== readerTap { return false }
             guard gesture === pagePan, let pan = pagePan else { return true }
             let velocity = pan.velocity(in: textView)
             return !parent.holdsDisplayedPage && (turnView == nil || isFinishingTurn) && abs(velocity.x) > abs(velocity.y)
@@ -1214,6 +1254,7 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         func turnPage(_ direction: Int, touchHeight: CGFloat = 0.84) {
+            guard !selectionController.isActive else { return }
             if isFinishingTurn { cancelTurn() }
             guard !isTurningPage, turnView == nil, !parent.holdsDisplayedPage, let view = textView else { return }
             if isAutoReading { resetAutoReadForPageChange() }
@@ -1571,7 +1612,8 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         @objc private func step(_ link: CADisplayLink) {
-            guard isAutoReading, !isAutoReadPaused, !isUserDragging, turnView == nil, panDirection == nil, let view = textView else {
+            guard isAutoReading, !isAutoReadPaused, !selectionController.isActive,
+                  !isUserDragging, turnView == nil, panDirection == nil, let view = textView else {
                 lastTimestamp = link.timestamp
                 return
             }

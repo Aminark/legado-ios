@@ -182,7 +182,7 @@ struct DialogueScriptTests {
         “出发。”
         林安说：“没问题。”
         叶青说：“等等。”
-            　
+            \u{3000}
         “天亮了。”
         """
         #expect(roles(text) == [.named("林安"), .named("叶青"), .dialogue, .named("林安"), .named("叶青"), .dialogue])

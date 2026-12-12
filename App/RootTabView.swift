@@ -16,6 +16,13 @@ struct RootTabView: View {
     @State private var sourceImportIsPresented = false
     @State private var displayedSourceNotice: SourceLibraryModel.Notice?
     @AppStorage("themeMode") private var themeMode = "0"
+    @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var rss: RSSLibraryModel
+    @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
+    @AppStorage("autoDetectImportShibboleth") private var autoDetectImportShibboleth = false
+    @StateObject private var clipboard = ShibbolethClipboard()
+    @StateObject private var tts = HttpTTSLibraryModel()
+    @State private var wasInBackground = false
 
     init(incomingBackupURL: Binding<URL?> = .constant(nil)) {
         _incomingBackupURL = incomingBackupURL
@@ -111,6 +118,39 @@ struct RootTabView: View {
                 .tag(Tab.my)
         }
         .readingTabBarBackground()
+        .environmentObject(clipboard)
+        .environmentObject(tts)
+        .onAppear {
+            if autoDetectImportShibboleth { clipboard.startObserving() }
+        }
+        .onChange(of: autoDetectImportShibboleth) { enabled in
+            if enabled { clipboard.startObserving() }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { wasInBackground = true }
+            guard phase == .active, wasInBackground else { return }
+            wasInBackground = false
+            guard autoDetectImportShibboleth, !sourceImportIsPresented, incomingBackupURL == nil,
+                  sourceLibrary.pendingImport == nil, displayedSourceNotice == nil else { return }
+            clipboard.read(automatically: true)
+        }
+        .alert("导入\(clipboard.request?.kind.title ?? "阅读口令")？", isPresented: Binding(
+            get: { clipboard.request != nil }, set: { if !$0 { clipboard.request = nil } }
+        ), presenting: clipboard.request) { request in
+            Button(request.kind == .bookSource ? "下载并预览" : "确认导入") {
+                Task {
+                    await clipboard.confirm(request, bookSources: sourceLibrary, rss: rss, rules: replaceRules, tts: tts)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { request in
+            Text("请确认链接可信，再下载规则。\n\(request.decoded.url.absoluteString)")
+        }
+        .alert("阅读口令", isPresented: Binding(
+            get: { clipboard.message != nil }, set: { if !$0 { clipboard.message = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: { Text(clipboard.message ?? "") }
         // A reader can request its own appearance for the entire presentation, including the status bar.
         .transformPreference(PreferredColorSchemeKey.self) { scheme in
             guard scheme == nil else { return }
@@ -196,7 +236,9 @@ private struct BookshelfView: View {
     @State private var shelfTool: ShelfTool?
     @State private var showsLocalImporter = false
     @State private var pendingLocalFiles: [LocalBookImportFile] = []
-    @State private var selectedGroupID = BookGroup.idAll
+    @State private var selectedGroupID: Int64?
+    @State private var smartFilter = BookshelfSmartFilter.all
+    @State private var editingRemark: Book?
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
     @State private var warmedReader: ReaderViewModel?
     @State private var readerDestination: ShelfReaderDestination?
@@ -210,18 +252,29 @@ private struct BookshelfView: View {
     @State private var showsBookOrder = false
     @AppStorage("bookshelfLayout") private var bookshelfLayout = BookshelfGridLayout.automatic
     @AppStorage("bookshelfSort") private var bookshelfSort = 0
+    @AppStorage("showBookshelfSmartFilters") private var showSmartFilters = true
 
-    private var selectedGroup: BookGroup {
-        library.visibleGroups.first(where: { $0.id == selectedGroupID })
-            ?? library.visibleGroups.first
-            ?? BookGroup(groupId: BookGroup.idAll, groupName: "全部")
+    private var shelfGroups: [BookGroup] {
+        var groups = library.visibleGroups
+        // An imported shelf may only contain custom groups. Keep the system
+        // "All" destination reachable without writing anything to the group store.
+        if !groups.contains(where: { $0.id == BookGroup.idAll }) {
+            let all = library.groups.first { $0.id == BookGroup.idAll }
+            if all?.show == false, !groups.isEmpty, selectedGroupID != BookGroup.idAll { return groups }
+            groups.insert(all ?? BookGroup(groupId: BookGroup.idAll, groupName: "全部"), at: 0)
+        }
+        return groups
     }
 
     var body: some View {
-        let currentGroup = selectedGroup
-        let books = library.books(in: currentGroup, defaultSort: bookshelfSort)
-        let recent = books.filter(BookReadingPresentation.hasStarted)
-            .max { $0.durChapterTime < $1.durChapterTime }
+        let groups = shelfGroups
+        let currentGroup = groups.first { $0.id == (selectedGroupID ?? BookGroup.idAll) } ?? groups[0]
+        let filter = showSmartFilters ? smartFilter : .all
+        let counts = showSmartFilters ? library.smartFilterCounts(in: currentGroup) : [:]
+        let books = library.books(in: currentGroup, smartFilter: filter, defaultSort: bookshelfSort)
+        let groupCount = counts[.all] ?? books.count
+        let recent = filter == .all ? books.lazy.filter(BookReadingPresentation.hasStarted)
+            .max { $0.durChapterTime < $1.durChapterTime } : nil
         let recentSource = recent.flatMap { sources.source(id: $0.origin) }
         let bookToWarm = readerDestination == nil && recentSource != nil ? recent : nil
         GeometryReader { geometry in
@@ -232,15 +285,27 @@ private struct BookshelfView: View {
                             ReadingToolbarIcon(systemName: "magnifyingglass")
                         }
                         .accessibilityLabel("搜索")
-                        bookshelfMenu(group: currentGroup, bookCount: books.count)
+                        bookshelfMenu(group: currentGroup, bookCount: groupCount)
                     }
-                    if !library.books.isEmpty && library.visibleGroups.count > 1 {
-                        bookshelfGroups.padding(.bottom, 24)
+                    if !library.books.isEmpty {
+                        if groups.count > 1 {
+                            bookshelfGroups(groups, selected: currentGroup.id)
+                                .padding(.bottom, showSmartFilters ? 10 : 24)
+                        }
+                        if showSmartFilters {
+                            ScrollViewReader { reader in
+                                smartFilterBar(counts: counts)
+                                    .onChange(of: smartFilter) { reader.scrollTo($0.id) }
+                            }
+                            .padding(.bottom, 18)
+                        }
                     }
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if books.isEmpty {
+                        if library.books.isEmpty {
                             EmptyBookshelfHero { showsLocalImporter = true }
                                 .padding(.top, min(80, max(24, geometry.size.height * 0.075)))
+                        } else if books.isEmpty {
+                            emptySelection(filter: filter, groupIsEmpty: groupCount == 0)
                         } else {
                             if let book = recent {
                                 VStack(alignment: .leading, spacing: 12) {
@@ -256,18 +321,21 @@ private struct BookshelfView: View {
                                 }
                                 .padding(.bottom, 30)
                             }
-                            bookshelfSummary(group: currentGroup, count: books.count)
+                            bookshelfSummary(group: currentGroup, filter: filter, count: books.count)
                             if bookshelfLayout.hasPrefix("grid") {
                                 let width = geometry.size.width - geometry.safeAreaInsets.leading - geometry.safeAreaInsets.trailing
                                 LazyVGrid(columns: gridColumns(width: width), alignment: .leading, spacing: 24) {
                                     ForEach(books) { book in
-                                        BookshelfBookLink(book: book, compact: false, grid: true) { open(book) }
+                                        BookshelfBookLink(book: book, compact: false, grid: true, editingRemark: $editingRemark) {
+                                            open(book)
+                                        }
                                     }
                                 }
                             } else {
                                 let lastID = books.last?.id
                                 ForEach(books) { book in
-                                    BookshelfBookLink(book: book, compact: bookshelfLayout == "compact", grid: false) { open(book) }
+                                    BookshelfBookLink(book: book, compact: bookshelfLayout == "compact", grid: false,
+                                                      editingRemark: $editingRemark) { open(book) }
                                     if book.id != lastID {
                                         Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
                                             .padding(.leading, bookshelfLayout == "compact" ? 54 : 66)
@@ -299,6 +367,8 @@ private struct BookshelfView: View {
             }
         }
         .onDisappear { warmedReader = nil }
+        .onChange(of: showSmartFilters) { if !$0 { smartFilter = .all } }
+        .onChange(of: library.books.isEmpty) { if $0 { smartFilter = .all } }
         .task(id: bookToWarm) {
             warmedReader = nil
             guard let book = bookToWarm, book.origin != "local", let source = recentSource,
@@ -310,8 +380,8 @@ private struct BookshelfView: View {
             if !Task.isCancelled, reader.hasLoadedCurrentChapter { warmedReader = reader }
         }
         .refreshable {
-            guard selectedGroup.enableRefresh else { return }
-            await library.checkForUpdates(sourceLibrary: sources, group: selectedGroup)
+            guard currentGroup.enableRefresh else { return }
+            await library.checkForUpdates(sourceLibrary: sources, group: currentGroup)
         }
         .readingNavigationDestination(isPresented: Binding(
             get: { shelfTool != nil }, set: { if !$0 { shelfTool = nil } }
@@ -342,10 +412,11 @@ private struct BookshelfView: View {
                 .environmentObject(library)
         }
         .sheet(isPresented: $showsBookOrder) {
-            BookOrderView(groupID: selectedGroup.id).environmentObject(library)
+            BookOrderView(groupID: currentGroup.id).environmentObject(library)
         }
+        .sheet(item: $editingRemark) { book in BookRemarkEditor(book: book) }
         .alert("书架操作失败", isPresented: Binding(
-            get: { library.errorMessage != nil },
+            get: { editingRemark == nil && library.errorMessage != nil },
             set: { if !$0 { library.clearError() } }
         )) {
             Button("好") { library.clearError() }
@@ -367,10 +438,58 @@ private struct BookshelfView: View {
                                                   warmedReader: warmedReader?.book.id == book.id ? warmedReader : nil)
     }
 
-    private func bookshelfSummary(group: BookGroup, count: Int) -> some View {
-        HStack(alignment: .center) {
+    private func smartFilterBar(counts: [BookshelfSmartFilter: Int]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(BookshelfSmartFilter.allCases) { filter in
+                    let count = counts[filter, default: 0]
+                    if filter == .all || count > 0 {
+                        let selected = smartFilter == filter
+                        Button { smartFilter = filter } label: {
+                            HStack(spacing: 6) {
+                                Text(filter.rawValue).font(.subheadline.weight(.medium))
+                                Text("\(count)").font(.caption.monospacedDigit())
+                                    .foregroundStyle(selected ? ReadingTheme.onAccent : .secondary)
+                            }
+                            .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(selected ? ReadingTheme.accentFill : ReadingTheme.groupedCanvas, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(filter.rawValue)，\(count) 本")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("bookshelf.filter.\(filter)")
+                    }
+                }
+            }
+            .padding(.horizontal, BookshelfGridLayout.horizontalPadding)
+        }
+    }
+
+    private func emptySelection(filter: BookshelfSmartFilter, groupIsEmpty: Bool) -> some View {
+        ReadingUnavailableView {
+            Label(groupIsEmpty ? "这个分组还没有书" : "没有符合条件的书", systemImage: "books.vertical")
+        } description: {
+            if !groupIsEmpty { Text("当前分组中没有“\(filter.rawValue)”的书。") }
+        } actions: {
+            Button("查看全部") {
+                smartFilter = .all
+                if groupIsEmpty { selectedGroupID = BookGroup.idAll }
+            }
+            .readingSecondaryButtonStyle()
+            .accessibilityIdentifier("bookshelf.showAll")
+        }
+        .padding(.vertical, 32)
+    }
+
+    private func bookshelfSummary(group: BookGroup, filter: BookshelfSmartFilter, count: Int) -> some View {
+        let title = group.id == BookGroup.idAll ? "全部书籍" : group.groupName
+        return HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(selectedGroupID == BookGroup.idAll ? "全部书籍" : group.groupName)
+                Text(filter == .all ? title : filter.rawValue)
                     .font(.title3.bold())
                     .accessibilityAddTraits(.isHeader)
                 Text("\(count)本")
@@ -414,6 +533,8 @@ private struct BookshelfView: View {
                 Button("整书离线", systemImage: "arrow.down.circle") { shelfTool = .downloads }
                 Button("本地书", systemImage: "plus") { showsLocalImporter = true }
                 Button("书架分组", systemImage: "rectangle.3.group") { showsGroupManager = true }
+                Toggle("显示智能筛选", isOn: $showSmartFilters)
+                    .accessibilityIdentifier("bookshelf.showSmartFilters")
                 Menu("本分组设置", systemImage: "slider.horizontal.3") {
                     Picker("书籍排序", selection: Binding(
                         get: { group.bookSort },
@@ -449,20 +570,20 @@ private struct BookshelfView: View {
         }
     }
 
-    private var bookshelfGroups: some View {
+    private func bookshelfGroups(_ groups: [BookGroup], selected: Int64) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 24) {
-                ForEach(library.visibleGroups) { group in
+                ForEach(groups) { group in
                     Button(group.groupName) { selectedGroupID = group.id }
-                        .font(.subheadline.weight(selectedGroupID == group.id ? .semibold : .regular))
-                        .foregroundStyle(selectedGroupID == group.id ? Color.primary : .secondary)
+                        .font(.subheadline.weight(selected == group.id ? .semibold : .regular))
+                        .foregroundStyle(selected == group.id ? Color.primary : .secondary)
                         .frame(minHeight: 44)
                         .overlay(alignment: .bottom) {
-                            if selectedGroupID == group.id {
+                            if selected == group.id {
                                 Rectangle().fill(ReadingTheme.accent).frame(height: 2)
                             }
                         }
-                        .accessibilityAddTraits(selectedGroupID == group.id ? .isSelected : [])
+                        .accessibilityAddTraits(selected == group.id ? .isSelected : [])
                 }
             }
             .padding(.horizontal, 24)
@@ -568,6 +689,7 @@ private struct BookshelfBookLink: View {
     let book: Book
     let compact: Bool
     let grid: Bool
+    @Binding var editingRemark: Book?
     let open: () -> Void
     @State private var showsGroupSelector = false
     @State private var showsCoverPicker = false
@@ -587,6 +709,8 @@ private struct BookshelfBookLink: View {
             } label: {
                 Label("书籍信息", systemImage: "info.circle")
             }
+            Button("书籍备注", systemImage: "note.text") { editingRemark = book }
+                .accessibilityIdentifier("bookshelf.editRemark")
             Button("更换封面", systemImage: "photo") { showsCoverPicker = true }
             Button("移至分组", systemImage: "rectangle.3.group") { showsGroupSelector = true }
             Button("移出书架", systemImage: "trash", role: .destructive) {
@@ -1018,7 +1142,7 @@ private struct BookshelfRow: View {
 
     private var readingPosition: String {
         if let title = book.durChapterTitle, !title.isEmpty { return title }
-        if book.durChapterIndex > 0 || book.durChapterPos > 0 || book.durChapterTime > 0 {
+        if book.hasStartedReading {
             return book.totalChapterNum > 0
                 ? "第 \(book.durChapterIndex + 1) 章 / 共 \(book.totalChapterNum) 章"
                 : "已读至第 \(book.durChapterIndex + 1) 章"
@@ -1057,6 +1181,12 @@ private struct BookshelfRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    if let remark = book.displayRemark {
+                        Label(remark, systemImage: "note.text")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1136,6 +1266,9 @@ struct SearchView: View {
         }
         .onChange(of: searchSortOrderRaw) { _ in
             model.updateSortOrder(searchSortOrder)
+        }
+        .onChange(of: precisionSearch) { value in
+            model.updatePrecision(value)
         }
         .onChange(of: library.sources.count) { _ in
             guard !didStartInitialSearch,
@@ -1911,50 +2044,37 @@ private struct AllBookmarksView: View {
     @EnvironmentObject private var activity: ReadingActivityModel
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var sources: SourceLibraryModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var listState = BookmarkListState()
     @State private var editingBookmark: Bookmark?
     @State private var openedBookmark: (bookmark: Bookmark, book: Book, source: BookSource?)?
-    @State private var exportsJSON = false
-    @State private var exportsMarkdown = false
-
-    private var sections: [BookmarkSection] {
-        var output: [BookmarkSection] = []
-        for bookmark in activity.bookmarks {
-            let id = bookmark.bookName + "\u{0}" + bookmark.bookAuthor
-            if output.last?.id == id {
-                output[output.count - 1].bookmarks.append(bookmark)
-            } else {
-                output.append(.init(id: id, bookName: bookmark.bookName, author: bookmark.bookAuthor, bookmarks: [bookmark]))
-            }
-        }
-        return output
-    }
+    @State private var exportDocument: BookmarkExportDocument?
+    @State private var exportType = UTType.json
+    @State private var exportError: String?
 
     var body: some View {
-        let bookByKey = Dictionary(library.books.map { ($0.name + "\u{0}" + $0.author, $0) }, uniquingKeysWith: { first, _ in first })
-        let sourceByURL = Dictionary(sources.sources.map { ($0.bookSourceUrl, $0) }, uniquingKeysWith: { first, _ in first })
-        List {
-            if activity.bookmarks.isEmpty {
+        let matches = activity.filteredBookmarks(query: listState.searchText)
+        let sections = BookmarkSection.grouped(matches)
+        VStack(spacing: 0) {
+            ReadingPillSearchField(placeholder: "搜索书名、章节、原文或笔记", text: $listState.searchText)
+                .accessibilityIdentifier("bookmarks.search")
+            if matches.isEmpty && listState.isSearching {
+                ReadingUnavailableView.search(text: listState.searchText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if matches.isEmpty {
                 ReadingUnavailableView(
                     "暂无书签",
                     systemImage: "bookmark.slash",
-                    description: Text("阅读时可从菜单或点击区域添加书签。")
+                        description: Text("阅读时可添加书签，或长按正文划线、写批注。")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ForEach(sections) { section in
-                    Section("\(section.bookName)(\(section.author))") {
-                        ForEach(section.bookmarks) { bookmark in
-                            let matchedBook = bookByKey[bookmark.bookName + "\u{0}" + bookmark.bookAuthor]
-                            let matchedSource = matchedBook.flatMap { sourceByURL[$0.origin] }
-                            bookmarkLink(bookmark, book: matchedBook, source: matchedSource)
-                                .contextMenu {
-                                    Button("编辑书签", systemImage: "square.and.pencil") { editingBookmark = bookmark }
-                                }
-                        }
-                    }
-                }
+                bookmarkList(sections)
             }
         }
+        .background(ReadingTheme.canvas)
         .navigationTitle("书签")
+        .navigationBarTitleDisplayMode(.inline)
         .readingNavigationDestination(isPresented: Binding(
             get: { openedBookmark != nil }, set: { if !$0 { openedBookmark = nil } }
         )) {
@@ -1964,29 +2084,111 @@ private struct AllBookmarksView: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                if !activity.bookmarks.isEmpty {
-                    Menu("导出", systemImage: "square.and.arrow.up") {
-                        Button("导出 JSON") { exportsJSON = true }
-                        Button("导出 Markdown") { exportsMarkdown = true }
-                    }
-                }
+                if !matches.isEmpty { bookmarkMenu(matches: matches, sections: sections) }
             }
         }
         .sheet(item: $editingBookmark) { bookmark in
             BookmarkEditorView(bookmark: bookmark)
         }
         .fileExporter(
-            isPresented: $exportsJSON,
-            document: BookmarkExportDocument(data: jsonExportData),
-            contentType: .json,
-            defaultFilename: exportFilename(extension: "json")
-        ) { _ in }
-        .fileExporter(
-            isPresented: $exportsMarkdown,
-            document: BookmarkExportDocument(data: Data(markdownExport.utf8)),
-            contentType: .plainText,
-            defaultFilename: exportFilename(extension: "md")
-        ) { _ in }
+            isPresented: Binding(get: { exportDocument != nil }, set: { if !$0 { exportDocument = nil } }),
+            document: exportDocument,
+            contentType: exportType,
+            defaultFilename: exportFilename(extension: exportType == .json ? "json" : "md")
+        ) { result in
+            if case .failure(let error) = result { exportError = error.localizedDescription }
+        }
+        .alert("导出失败", isPresented: Binding(
+            get: { exportError != nil }, set: { if !$0 { exportError = nil } }
+        )) { Button("好") {} } message: { Text(exportError ?? "") }
+    }
+
+    private func bookmarkMenu(matches: [Bookmark], sections: [BookmarkSection]) -> some View {
+        Menu("书签选项", systemImage: "ellipsis.circle") {
+            Button("全部折叠", systemImage: "chevron.up") {
+                listState.collapsed = Set(sections.map(\.id))
+            }
+            .accessibilityIdentifier("bookmarks.collapseAll")
+            Button("全部展开", systemImage: "chevron.down") {
+                listState.collapsed.removeAll()
+            }
+            .accessibilityIdentifier("bookmarks.expandAll")
+            Section(listState.isSearching ? "导出搜索结果（\(matches.count) 条）" : "导出全部书签（\(matches.count) 条）") {
+                Button("导出 JSON", systemImage: "square.and.arrow.up") {
+                    do {
+                        exportType = .json
+                        exportDocument = try BookmarkExportDocument(data: JSONEncoder().encode(matches))
+                    } catch { exportError = error.localizedDescription }
+                }
+                .accessibilityIdentifier("bookmarks.exportJSON")
+                Button("导出 Markdown", systemImage: "doc.text") {
+                    exportType = .plainText
+                    exportDocument = BookmarkExportDocument(data: Data(markdownExport(sections).utf8))
+                }
+                .accessibilityIdentifier("bookmarks.exportMarkdown")
+            }
+        }
+        .accessibilityIdentifier("bookmarks.menu")
+    }
+
+    private func bookmarkList(_ sections: [BookmarkSection]) -> some View {
+        let bookByKey = Dictionary(library.books.lazy.map { (BookmarkSection.ID(name: $0.name, author: $0.author), $0) },
+                                   uniquingKeysWith: { first, _ in first })
+        return List {
+            ForEach(sections) { section in
+                let isCollapsed = listState.collapsed.contains(section.id)
+                Section {
+                    sectionButton(section, isCollapsed: isCollapsed)
+                    if !isCollapsed {
+                        let book = bookByKey[section.id]
+                        let source = book.flatMap { sources.source(id: $0.origin) }
+                        ForEach(section.bookmarks) { bookmark in
+                            bookmarkLink(bookmark, book: book, source: source)
+                                .contextMenu {
+                                    Button("编辑书签", systemImage: "square.and.pencil") { editingBookmark = bookmark }
+                                }
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .readingListTopMargin(8)
+        .readingScrollContentBackgroundHidden()
+        .readingScrollDismissesKeyboard()
+    }
+
+    private func sectionButton(_ section: BookmarkSection, isCollapsed: Bool) -> some View {
+        let author = section.id.author.isEmpty ? "未知作者" : section.id.author
+        return Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                if isCollapsed { listState.collapsed.remove(section.id) }
+                else { listState.collapsed.insert(section.id) }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(section.id.name).font(.headline).lineLimit(2)
+                    Text(author).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Text("\(section.bookmarks.count)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(ReadingTheme.accentSoft, in: Capsule())
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(section.id.name)，\(author)，\(section.bookmarks.count) 条书签")
+        .accessibilityValue(isCollapsed ? "已折叠" : "已展开")
+        .accessibilityHint(isCollapsed ? "展开书签" : "折叠书签")
+        .accessibilityIdentifier("bookmarks.section.\(section.id.name).\(section.id.author)")
     }
 
     @ViewBuilder private func bookmarkLink(_ bookmark: Bookmark, book: Book?, source: BookSource?) -> some View {
@@ -2018,26 +2220,30 @@ private struct AllBookmarksView: View {
                 Label(bookmark.content, systemImage: "note.text").font(.caption).lineLimit(2)
             }
         }
+        .bookmarkHighlightBar(bookmark)
         .padding(.vertical, 5)
     }
 
-    private var jsonExportData: Data {
-        (try? JSONEncoder().encode(activity.bookmarks)) ?? Data("[]".utf8)
-    }
-
-    private var markdownExport: String {
+    private func markdownExport(_ sections: [BookmarkSection]) -> String {
         var output = ""
-        var name = ""
-        var author = ""
-        for bookmark in activity.bookmarks {
-            if bookmark.bookName != name || bookmark.bookAuthor != author {
-                name = bookmark.bookName
-                author = bookmark.bookAuthor
-                output += "## \(bookmark.bookName) \(bookmark.bookAuthor)\n\n"
+        for section in sections {
+            let heading = [section.id.name, section.id.author].filter { !$0.isEmpty }.joined(separator: " · ")
+            output += "## \(heading)\n\n"
+            for bookmark in section.bookmarks {
+                let chapter = bookmark.chapterName.isEmpty ? "第 \(bookmark.chapterIndex + 1) 章" : bookmark.chapterName
+                let highlight = bookmark.highlightColor.map { " · \($0.name)划线" } ?? ""
+                output += "### \(chapter)\(highlight)\n\n"
+                let quote = bookmark.bookText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !quote.isEmpty {
+                    let lines = quote.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                    output += lines.map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n") + "\n\n"
+                }
+                let note = bookmark.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !note.isEmpty {
+                    output += bookmark.isHighlight ? "**批注**\n\n" : "**摘要**\n\n"
+                    output += note + "\n\n"
+                }
             }
-            output += "#### \(bookmark.chapterName)\n\n"
-            output += "###### 原文\n \(bookmark.bookText)\n\n"
-            output += "###### 摘要\n \(bookmark.content)\n\n"
         }
         return output
     }
@@ -2045,13 +2251,6 @@ private struct AllBookmarksView: View {
     private func exportFilename(extension value: String) -> String {
         "bookmark-\(Self.exportDateFormatter.string(from: Date())).\(value)"
     }
-}
-
-private struct BookmarkSection: Identifiable {
-    let id: String
-    let bookName: String
-    let author: String
-    var bookmarks: [Bookmark]
 }
 
 private struct BookmarkExportDocument: FileDocument {
@@ -2069,18 +2268,27 @@ private struct BookmarkEditorView: View {
     let bookmark: Bookmark
     @State private var bookText: String
     @State private var content: String
+    @State private var color: BookmarkHighlightColor?
 
     init(bookmark: Bookmark) {
         self.bookmark = bookmark
         _bookText = State(initialValue: bookmark.bookText)
         _content = State(initialValue: bookmark.content)
+        _color = State(initialValue: bookmark.highlightColor)
     }
 
     var body: some View {
         ReadingNavigationStack {
             Form {
                 Section("原文") { TextEditor(text: $bookText).frame(minHeight: 150) }
-                Section("摘要") { TextEditor(text: $content).frame(minHeight: 120) }
+                Section("划线颜色") {
+                    ReaderHighlightColors(selected: color) { color = $0 }
+                        .disabled(bookText.isEmpty && !bookmark.isHighlight)
+                    if color != nil {
+                        Button("清除划线颜色，保留书签") { color = nil }
+                    }
+                }
+                Section(color == nil ? "摘要" : "批注") { TextEditor(text: $content).frame(minHeight: 120) }
                 Section {
                     Button("删除书签", role: .destructive) {
                         Task { await activity.removeBookmark(bookmark); dismiss() }
@@ -2096,8 +2304,15 @@ private struct BookmarkEditorView: View {
                         var updated = bookmark
                         updated.bookText = bookText
                         updated.content = content
+                        updated.highlightColor = color
+                        if color == nil {
+                            updated.selectionLength = nil
+                        } else if !bookmark.isHighlight || bookText != bookmark.bookText {
+                            updated.selectionLength = bookText.utf16.count
+                        }
                         Task { await activity.updateBookmark(updated); dismiss() }
                     }
+                    .disabled(color != nil && bookText.isEmpty && !(bookmark.isHighlight && bookmark.bookText.isEmpty))
                 }
             }
         }
@@ -2117,7 +2332,9 @@ private struct BookmarkReaderDestination: View {
     var body: some View {
         Group {
             if let preparedBook, !chapters.isEmpty {
-                if book.origin == "local" {
+                if bookmark.isHighlight, book.origin == "local" || source != nil {
+                    ReaderView(highlight: bookmark, book: preparedBook, chapters: chapters, source: source)
+                } else if book.origin == "local" {
                     ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex)
                 } else if let source {
                     ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex, source: source)
@@ -2307,6 +2524,7 @@ private struct SearchScopeSheet: View {
 
 private struct ReadingPreferencesView: View {
     @AppStorage(EPUBReadingMode.preferenceKey) private var defaultEPUBMode = EPUBReadingMode.original
+    @AppStorage(ChineseConverterMode.preferenceKey) private var chineseConverterType = ChineseConverterMode.off
     @AppStorage("textSize") private var fontSize = 20.0
     @AppStorage("letterSpacing") private var letterSpacing = 0.1
     @AppStorage("lineSpacingExtra") private var lineSpacing = 12.0
@@ -2325,6 +2543,7 @@ private struct ReadingPreferencesView: View {
     private var palette = ReadingPalettePreference()
     @AppStorage("pageAnim") private var pageAnimation = 0
     @AppStorage("readerVolumePaging") private var volumePaging = false
+    @AppStorage("readerHardwarePaging") private var hardwarePaging = true
     @AppStorage("readerKeepScreenOn") private var keepScreenOn = false
     @AppStorage("readerHideHomeIndicator") private var hideHomeIndicator = false
 
@@ -2339,6 +2558,11 @@ private struct ReadingPreferencesView: View {
                 }
             }
             Section("排版") {
+                Picker("简繁转换", selection: $chineseConverterType) {
+                    ForEach(ChineseConverterMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
                 ReadingLabeledContent("字号", value: String(format: "%.0f", fontSize))
                 Slider(value: $fontSize, in: 5...50, step: 1)
                 ReadingLabeledContent("字间距", value: String(format: "%.2f", letterSpacing))
@@ -2386,6 +2610,7 @@ private struct ReadingPreferencesView: View {
                     Text("滚动").tag(3)
                     Text("无动画").tag(4)
                 }
+                Toggle("外设翻页（键盘 / 翻页器 / 手柄）", isOn: $hardwarePaging)
             }
             Section("屏幕") {
                 Toggle("音量键翻页", isOn: $volumePaging)

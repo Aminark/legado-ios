@@ -7,6 +7,38 @@ private actor FailingSourceRepository: BookSourceRepository {
     func load() -> [BookSource] { [] }
     func save(_ sources: [BookSource]) throws { throw CocoaError(.fileWriteNoPermission) }
 }
+
+private actor ControlledSourceLoadRepository: BookSourceRepository {
+    private(set) var sources: [BookSource]
+    private(set) var saveCount = 0
+    private(set) var loadCount = 0
+    private var unreadable: Bool
+    private var suspendNextLoad = false
+    private var pending: CheckedContinuation<Void, Never>?
+
+    init(sources: [BookSource], unreadable: Bool = false) {
+        self.sources = sources
+        self.unreadable = unreadable
+    }
+    func load() async throws -> [BookSource] {
+        loadCount += 1
+        if unreadable { throw CocoaError(.fileReadNoPermission) }
+        let snapshot = sources
+        if suspendNextLoad {
+            suspendNextLoad = false
+            await withCheckedContinuation { pending = $0 }
+        }
+        return snapshot
+    }
+    func save(_ sources: [BookSource]) {
+        saveCount += 1
+        self.sources = sources
+    }
+    func allowReading() { unreadable = false }
+    func suspendLoad() { suspendNextLoad = true }
+    func waitForLoad() async { while pending == nil { await Task.yield() } }
+    func finishLoad() { pending?.resume(); pending = nil }
+}
 private actor FailingReplaceRepository: ReplaceRuleRepository {
     func load() -> [ReplaceRule] { [] }
     func save(_ sources: [ReplaceRule]) throws { throw CocoaError(.fileWriteNoPermission) }
@@ -25,6 +57,86 @@ private actor ImportFixtureTransport: HTTPTransport {
 
 @MainActor
 struct RuleLibraryRegressionTests {
+    @Test func sourceImportsAndEditsLoadStoredSourcesBeforeFirstWrite() async throws {
+        let old = BookSource(bookSourceUrl: "https://old.test", bookSourceName: "已有书源")
+        let new = BookSource(bookSourceUrl: "https://new.test", bookSourceName: "新增书源")
+        let data = try JSONEncoder().encode(new)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        try data.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        for operation in ["file", "subscription", "text", "review", "editor"] {
+            let repository = InMemoryBookSourceRepository(sources: [old])
+            let model = SourceLibraryModel(repository: repository)
+            switch operation {
+            case "file": await model.importFiles([file])
+            case "subscription": try await model.applySilentSubscription(data)
+            case "text": await model.importText(String(decoding: data, as: UTF8.self))
+            case "review":
+                await model.previewFiles([file])
+                await model.commitPendingImport(selectedIDs: [new.id], keepOriginalName: false, keepOriginalGroup: false,
+                                                keepOriginalEnabled: false, customGroup: nil, addCustomGroup: false)
+            default: #expect(await model.saveSource(new))
+            }
+            #expect(model.sources.map(\.id) == [old.id, new.id], "failed during \(operation)")
+            #expect(await repository.load() == model.sources)
+        }
+    }
+
+    @Test func failedInitialSourceReadBlocksReplacementWritesUntilRetrySucceeds() async throws {
+        let old = BookSource(bookSourceUrl: "https://old.test", bookSourceName: "已有书源")
+        let new = BookSource(bookSourceUrl: "https://new.test", bookSourceName: "新增书源")
+        let repository = ControlledSourceLoadRepository(sources: [old], unreadable: true)
+        let model = SourceLibraryModel(repository: repository)
+        let data = try JSONEncoder().encode(new)
+        await model.load()
+        #expect(await model.saveSource(new) == false)
+        await model.importText(String(decoding: data, as: UTF8.self))
+        await #expect(throws: CocoaError.self) { try await model.applySilentSubscription(data) }
+        #expect(model.notice?.kind == .error)
+        #expect(await repository.saveCount == 0)
+        #expect(await repository.sources == [old])
+
+        await repository.allowReading()
+        #expect(await model.saveSource(new))
+        #expect(await repository.sources == [old, new])
+    }
+
+    @Test func editingDuringInitialLoadUsesThePendingSnapshot() async {
+        let old = BookSource(bookSourceUrl: "https://old.test", bookSourceName: "已有书源")
+        let new = BookSource(bookSourceUrl: "https://new.test", bookSourceName: "新增书源")
+        let repository = ControlledSourceLoadRepository(sources: [old])
+        let model = SourceLibraryModel(repository: repository)
+        await repository.suspendLoad()
+        let loading = Task { await model.load() }
+        await repository.waitForLoad()
+        let editing = Task { await model.saveSource(new) }
+        await Task.yield()
+        await repository.finishLoad()
+        await loading.value
+        #expect(await editing.value)
+        #expect(await repository.loadCount == 1)
+        #expect(model.sources == [old, new])
+        #expect(await repository.sources == model.sources)
+    }
+
+    @Test func staleSourceReloadDoesNotRollBackAnEdit() async {
+        let old = BookSource(bookSourceUrl: "https://old.test", bookSourceName: "已有书源")
+        let repository = ControlledSourceLoadRepository(sources: [old])
+        let model = SourceLibraryModel(repository: repository)
+        await model.load()
+        await repository.suspendLoad()
+        let reload = Task { await model.load(force: true) }
+        await repository.waitForLoad()
+        var edited = old
+        edited.bookSourceName = "手工编辑"
+        #expect(await model.saveSource(edited))
+        await repository.finishLoad()
+        await reload.value
+        #expect(model.sources == [edited])
+        #expect(await repository.sources == model.sources)
+    }
+
     @Test func overlappingSourceTogglesKeepBothChanges() async {
         let sources = ["a", "b"].map { BookSource(bookSourceUrl: "https://\($0).test", bookSourceName: $0) }
         let repository = SuspendedSourceRepository(sources: sources)
@@ -95,6 +207,23 @@ struct RuleLibraryRegressionTests {
                                         keepOriginalEnabled: false, customGroup: nil, addCustomGroup: true)
         #expect(model.sources.count == 3)
         #expect(model.pendingImport == nil)
+    }
+
+    @Test func sharedUTF16SourceFilesReachImportReviewInBothByteOrders() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let document = "\u{FEFF}" + #"[{"bookSourceUrl":"https://utf16.test","bookSourceName":"中文书源"}]"#
+        for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+            let url = directory.appendingPathComponent("共享书源.txt")
+            try #require(document.data(using: encoding)).write(to: url)
+            #expect(IncomingURLRoute.classify(url) == .bookSource)
+            let model = SourceLibraryModel.demo(sources: [])
+            await model.handleDeepLink(url)
+            #expect(model.notice == nil)
+            #expect(model.pendingImport?.items.map(\.source.bookSourceName) == ["中文书源"])
+            #expect(model.sources.isEmpty)
+        }
     }
 
     @Test func missingOrDirectoryImportReportsFailureWithoutChangingSources() async throws {
@@ -178,6 +307,26 @@ struct RuleLibraryRegressionTests {
         edited.bookSourceUrl = second.id
         #expect(await model.saveSource(edited, replacing: first.id) == false)
         #expect(model.sources == [first, second])
+    }
+
+    @Test func shibbolethUsesOnlinePreviewWithoutChangingUserAgentOrSaving() async throws {
+        let endpoint = "https://import.test/list.json#requestWithoutUA"
+        let transport = ImportFixtureTransport(documents: [
+            endpoint: #"{"bookSourceUrl":"https://source.test","bookSourceName":"来自口令"}"#
+        ])
+        let repository = InMemoryBookSourceRepository()
+        let model = SourceLibraryModel(repository: repository, importTransport: transport)
+        await model.previewInput(LegadoShibboleth.encode(url: endpoint, kind: .rssSource))
+        #expect(model.notice?.detail.contains("类型不匹配") == true)
+        #expect(await transport.requests.isEmpty)
+        #expect(model.pendingImport == nil)
+        let command = LegadoShibboleth.encode(url: endpoint, kind: .bookSource)
+        let decoded = try #require(LegadoShibboleth.decode("推荐\n\(command)\n结束"))
+        await model.previewInput(decoded.token)
+        #expect(model.pendingImport?.items.map(\.source.bookSourceName) == ["来自口令"])
+        #expect(await transport.requests.count == 1)
+        #expect(await transport.requests.first?.value(forHTTPHeaderField: "User-Agent") == nil)
+        #expect(await repository.load().isEmpty)
     }
 
     @Test func oneClickImportSourceAliasesReachPreviewThroughPasteAndDeepLink() async throws {

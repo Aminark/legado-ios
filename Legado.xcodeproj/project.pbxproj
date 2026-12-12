@@ -10,6 +10,7 @@
 		DA1000000000000000000001 /* DarkModeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA2000000000000000000001; };
 		B10000000000000000000050 = {isa = PBXBuildFile; fileRef = B20000000000000000000050; };
 		B10000000000000000000030 /* ReaderScrollGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000030; };
+		B10000000000000000000039 /* ReaderHardwareInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000039; };
 		B11000000000000000000030 /* ReaderSpeechControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B21000000000000000000030; };
 		BC1000000000000000000001 /* WebReaderBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC2000000000000000000001; };
 		B10000000000000000000029 /* ReaderScrollView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000029 /* ReaderScrollView.swift */; };
@@ -26,6 +27,8 @@
 		A10000000000000000000008 /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000009 /* ReaderView.swift */; };
 		A10000000000000000000021 /* ReaderAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000028 /* ReaderAppearance.swift */; };
 		A10000000000000000000022 /* ReaderSpeechController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000029 /* ReaderSpeechController.swift */; };
+		AD1100000000000000000001 /* ReaderAudioController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD1200000000000000000001 /* ReaderAudioController.swift */; };
+		AD1100000000000000000002 /* ReaderAudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD1200000000000000000002 /* ReaderAudioView.swift */; };
 		D91000000000000000000003 /* ReaderSpeechRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000003 /* ReaderSpeechRecovery.swift */; };
 		D91000000000000000000002 /* ReaderCastSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000002 /* ReaderCastSettings.swift */; };
 		D91000000000000000000005 /* OnDeviceSpeaker.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000005 /* OnDeviceSpeaker.swift */; };
@@ -35,9 +38,12 @@
 		6AA495C0D21A415CBBAA0372 /* MsEdgeTTS-SecMsGec.js in Resources */ = {isa = PBXBuildFile; fileRef = 3011055A3A98488DB4546484 /* MsEdgeTTS-SecMsGec.js */; };
 		89F2DAD27EC54279A0715403 /* MsEdgeTTS-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = 159EF0D9A399427F97F2C747 /* MsEdgeTTS-LICENSE.txt */; };
 		A10000000000000000000023 /* ReaderTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002A /* ReaderTextView.swift */; };
+		D91000000000000000000007 /* ReaderTextSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000007 /* ReaderTextSelection.swift */; };
+		D91000000000000000000008 /* ReaderSelectionUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000008 /* ReaderSelectionUI.swift */; };
 		BA1000000000000000000071 /* ReaderPageTurn.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA2000000000000000000071 /* ReaderPageTurn.swift */; };
 		A10000000000000000000024 /* ReaderSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002B /* ReaderSupport.swift */; };
 		C7B100000000000000000001 /* ReaderVolumeInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7F100000000000000000001 /* ReaderVolumeInput.swift */; };
+		C7B100000000000000000005 /* ReaderHardwareInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7F100000000000000000005 /* ReaderHardwareInput.swift */; };
 		C7B100000000000000000000 /* ReaderInlineMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7F100000000000000000000 /* ReaderInlineMedia.swift */; };
 		A10000000000000000000025 /* ReaderViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002C /* ReaderViewModel.swift */; };
 		A10000000000000000000026 /* ReadingStatisticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002D /* ReadingStatisticsView.swift */; };
@@ -58,6 +64,7 @@
 		A10000000000000000000013 /* CacheManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000014 /* CacheManagementView.swift */; };
 		A10000000000000000000014 /* SourceSwitchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000015 /* SourceSwitchView.swift */; };
 		B30B01000000000000000001 /* BookCoverPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B30B02000000000000000001 /* BookCoverPicker.swift */; };
+		A61000000000000000000003 /* BookIntroView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A62000000000000000000003 /* BookIntroView.swift */; };
 		A10000000000000000000015 /* RSSLibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000016 /* RSSLibraryModel.swift */; };
 		A10000000000000000000016 /* RSSViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000017 /* RSSViews.swift */; };
 		A10000000000000000000017 /* RSSSourceEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000018 /* RSSSourceEditorView.swift */; };
@@ -65,6 +72,7 @@
 		A10000000000000000000019 /* RSSSourceDebugView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000020 /* RSSSourceDebugView.swift */; };
 		A1000000000000000000001A /* RSSAddBookView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000021 /* RSSAddBookView.swift */; };
 		A1000000000000000000001B /* RuleSubscriptionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000022 /* RuleSubscriptionView.swift */; };
+		A61000000000000000000004 /* ShibbolethViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A62000000000000000000004 /* ShibbolethViews.swift */; };
 		F91000000000000000000001 /* RuleSubscriptionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F92000000000000000000001 /* RuleSubscriptionModel.swift */; };
 		A1000000000000000000001C /* TxtTocRuleManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000023 /* TxtTocRuleManagementView.swift */; };
 		A1000000000000000000001D /* txtTocRule.json in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000024 /* txtTocRule.json */; };
@@ -92,6 +100,7 @@
 		3B38181D6EC19083A88CEEB4 /* LibraryPassageSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62F62971CF3A0E67C5EC0F9D /* LibraryPassageSearch.swift */; };
 		C10000000000000000000011 /* HTMLRuleEvaluator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000011 /* HTMLRuleEvaluator.swift */; };
 		C10000000000000000000012 /* NetworkBookService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000012 /* NetworkBookService.swift */; };
+		AD1100000000000000000003 /* AudioBookModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD1200000000000000000003 /* AudioBookModels.swift */; };
 		C10000000000000000000013 /* BookRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000013 /* BookRepository.swift */; };
 		C10000000000000000000014 /* JavaScriptRuleEvaluator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000014 /* JavaScriptRuleEvaluator.swift */; };
 		C10000000000000000000015 /* ExploreKind.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000015 /* ExploreKind.swift */; };
@@ -100,6 +109,9 @@
 		C10000000000000000000017 /* BookSourceDebugger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000017 /* BookSourceDebugger.swift */; };
 		C10000000000000000000018 /* LocalBookService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000018 /* LocalBookService.swift */; };
 		C10000000000000000000019 /* ContentSanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000019 /* ContentSanitizer.swift */; };
+		D91000000000000000000006 /* ChineseScriptConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000006 /* ChineseScriptConverter.swift */; };
+		D91000000000000000000009 /* HighlightRangeResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000009 /* HighlightRangeResolver.swift */; };
+		D91000000000000000000015 /* ReaderInteractionPolicies.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000015 /* ReaderInteractionPolicies.swift */; };
 		F61000000000000000000001 /* ChapterResegmenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F62000000000000000000001 /* ChapterResegmenter.swift */; };
 		C1000000000000000000001A /* ReplaceRuleRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001A /* ReplaceRuleRepository.swift */; };
 		C1000000000000000000001B /* ReadingActivityRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001B /* ReadingActivityRepository.swift */; };
@@ -108,6 +120,7 @@
 		C1000000000000000000001D /* BookChapterRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001D /* BookChapterRepository.swift */; };
 		C1000000000000000000001E /* BookUpdateCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001E /* BookUpdateCoordinator.swift */; };
 		C1000000000000000000001F /* BookSourceSwitchService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000001F /* BookSourceSwitchService.swift */; };
+		A61000000000000000000001 /* BookIntroContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A62000000000000000000001 /* BookIntroContent.swift */; };
 		C10000000000000000000020 /* LegadoDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000020 /* LegadoDatabase.swift */; };
 		E8FB28D1728A0D3405C11FAE /* LibrarySnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 743A66F692422ADC6EBFE2E9 /* LibrarySnapshot.swift */; };
 		18831411B5BFB2363058FB95 /* LibraryBackupArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6678CF12858C0B7119623CBA /* LibraryBackupArchive.swift */; };
@@ -145,6 +158,7 @@
 		F11000000000000000000002 /* LocalFileService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21000000000000000000002 /* LocalFileService.swift */; };
 		F11000000000000000000003 /* BookSourceEditorDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21000000000000000000003 /* BookSourceEditorDocument.swift */; };
 		F11000000000000000000004 /* RuleImportInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21000000000000000000004 /* RuleImportInput.swift */; };
+		A61000000000000000000002 /* LegadoShibboleth.swift in Sources */ = {isa = PBXBuildFile; fileRef = A62000000000000000000002 /* LegadoShibboleth.swift */; };
 		AA1100000000000000000001 /* SourceEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2200000000000000000001; };
 		AA1100000000000000000002 /* ReplaceRuleEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2200000000000000000002; };
 		AA1100000000000000000003 /* SyntaxCodeEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2200000000000000000003; };
@@ -183,6 +197,7 @@
 		B20000000000000000000050 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderUITests/ReaderScrollGestureTests.swift; sourceTree = SOURCE_ROOT; };
 		B20000000000000000000051 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = LegadoReaderUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B20000000000000000000030 /* ReaderScrollGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/ReaderScrollGeometryTests.swift; sourceTree = SOURCE_ROOT; };
+		B20000000000000000000039 /* ReaderHardwareInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/ReaderHardwareInputTests.swift; sourceTree = SOURCE_ROOT; };
 		B21000000000000000000030 /* ReaderSpeechControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/ReaderSpeechControllerTests.swift; sourceTree = SOURCE_ROOT; };
 		BC2000000000000000000001 /* WebReaderBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/WebReaderBridgeTests.swift; sourceTree = SOURCE_ROOT; };
 		B20000000000000000000031 /* LegadoReaderTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = LegadoReaderTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -198,6 +213,8 @@
 		A20000000000000000000009 /* ReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderView.swift; sourceTree = "<group>"; };
 		A20000000000000000000028 /* ReaderAppearance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAppearance.swift; sourceTree = "<group>"; };
 		A20000000000000000000029 /* ReaderSpeechController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSpeechController.swift; sourceTree = "<group>"; };
+		AD1200000000000000000001 /* ReaderAudioController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAudioController.swift; sourceTree = "<group>"; };
+		AD1200000000000000000002 /* ReaderAudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAudioView.swift; sourceTree = "<group>"; };
 		D92000000000000000000003 /* ReaderSpeechRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSpeechRecovery.swift; sourceTree = "<group>"; };
 		D92000000000000000000002 /* ReaderCastSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderCastSettings.swift; sourceTree = "<group>"; };
 		D92000000000000000000005 /* OnDeviceSpeaker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDeviceSpeaker.swift; sourceTree = "<group>"; };
@@ -207,9 +224,12 @@
 		3011055A3A98488DB4546484 /* MsEdgeTTS-SecMsGec.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "MsEdgeTTS-SecMsGec.js"; path = "App/Resources/MsEdgeTTS-SecMsGec.js"; sourceTree = "<group>"; };
 		159EF0D9A399427F97F2C747 /* MsEdgeTTS-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "MsEdgeTTS-LICENSE.txt"; sourceTree = "<group>"; };
 		A2000000000000000000002A /* ReaderTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderTextView.swift; sourceTree = "<group>"; };
+		D92000000000000000000007 /* ReaderTextSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderTextSelection.swift; sourceTree = "<group>"; };
+		D92000000000000000000008 /* ReaderSelectionUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSelectionUI.swift; sourceTree = "<group>"; };
 		BA2000000000000000000071 /* ReaderPageTurn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPageTurn.swift; sourceTree = "<group>"; };
 		A2000000000000000000002B /* ReaderSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSupport.swift; sourceTree = "<group>"; };
 		C7F100000000000000000001 /* ReaderVolumeInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderVolumeInput.swift; sourceTree = "<group>"; };
+		C7F100000000000000000005 /* ReaderHardwareInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderHardwareInput.swift; sourceTree = "<group>"; };
 		C7F100000000000000000000 /* ReaderInlineMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderInlineMedia.swift; sourceTree = "<group>"; };
 		A2000000000000000000002C /* ReaderViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderViewModel.swift; sourceTree = "<group>"; };
 		A2000000000000000000002D /* ReadingStatisticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingStatisticsView.swift; sourceTree = "<group>"; };
@@ -230,6 +250,7 @@
 		A20000000000000000000014 /* CacheManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CacheManagementView.swift; sourceTree = "<group>"; };
 		A20000000000000000000015 /* SourceSwitchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceSwitchView.swift; sourceTree = "<group>"; };
 		B30B02000000000000000001 /* BookCoverPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookCoverPicker.swift; sourceTree = "<group>"; };
+		A62000000000000000000003 /* BookIntroView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookIntroView.swift; sourceTree = "<group>"; };
 		A20000000000000000000016 /* RSSLibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSLibraryModel.swift; sourceTree = "<group>"; };
 		A20000000000000000000017 /* RSSViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSViews.swift; sourceTree = "<group>"; };
 		A20000000000000000000018 /* RSSSourceEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSSourceEditorView.swift; sourceTree = "<group>"; };
@@ -237,6 +258,7 @@
 		A20000000000000000000020 /* RSSSourceDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSSourceDebugView.swift; sourceTree = "<group>"; };
 		A20000000000000000000021 /* RSSAddBookView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSAddBookView.swift; sourceTree = "<group>"; };
 		A20000000000000000000022 /* RuleSubscriptionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleSubscriptionView.swift; sourceTree = "<group>"; };
+		A62000000000000000000004 /* ShibbolethViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShibbolethViews.swift; sourceTree = "<group>"; };
 		F92000000000000000000001 /* RuleSubscriptionModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleSubscriptionModel.swift; sourceTree = "<group>"; };
 		A20000000000000000000023 /* TxtTocRuleManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TxtTocRuleManagementView.swift; sourceTree = "<group>"; };
 		A20000000000000000000024 /* txtTocRule.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = txtTocRule.json; path = App/Resources/txtTocRule.json; sourceTree = "<group>"; };
@@ -264,6 +286,7 @@
 		62F62971CF3A0E67C5EC0F9D /* LibraryPassageSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryPassageSearch.swift; sourceTree = "<group>"; };
 		C20000000000000000000011 /* HTMLRuleEvaluator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTMLRuleEvaluator.swift; sourceTree = "<group>"; };
 		C20000000000000000000012 /* NetworkBookService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkBookService.swift; sourceTree = "<group>"; };
+		AD1200000000000000000003 /* AudioBookModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioBookModels.swift; sourceTree = "<group>"; };
 		C20000000000000000000013 /* BookRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookRepository.swift; sourceTree = "<group>"; };
 		C20000000000000000000014 /* JavaScriptRuleEvaluator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JavaScriptRuleEvaluator.swift; sourceTree = "<group>"; };
 		C20000000000000000000015 /* ExploreKind.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExploreKind.swift; sourceTree = "<group>"; };
@@ -272,6 +295,9 @@
 		C20000000000000000000017 /* BookSourceDebugger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookSourceDebugger.swift; sourceTree = "<group>"; };
 		C20000000000000000000018 /* LocalBookService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBookService.swift; sourceTree = "<group>"; };
 		C20000000000000000000019 /* ContentSanitizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentSanitizer.swift; sourceTree = "<group>"; };
+		D92000000000000000000006 /* ChineseScriptConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChineseScriptConverter.swift; sourceTree = "<group>"; };
+		D92000000000000000000009 /* HighlightRangeResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightRangeResolver.swift; sourceTree = "<group>"; };
+		D92000000000000000000015 /* ReaderInteractionPolicies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderInteractionPolicies.swift; sourceTree = "<group>"; };
 		F62000000000000000000001 /* ChapterResegmenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterResegmenter.swift; sourceTree = "<group>"; };
 		C2000000000000000000001A /* ReplaceRuleRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplaceRuleRepository.swift; sourceTree = "<group>"; };
 		C2000000000000000000001B /* ReadingActivityRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingActivityRepository.swift; sourceTree = "<group>"; };
@@ -280,6 +306,7 @@
 		C2000000000000000000001D /* BookChapterRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookChapterRepository.swift; sourceTree = "<group>"; };
 		C2000000000000000000001E /* BookUpdateCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookUpdateCoordinator.swift; sourceTree = "<group>"; };
 		C2000000000000000000001F /* BookSourceSwitchService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookSourceSwitchService.swift; sourceTree = "<group>"; };
+		A62000000000000000000001 /* BookIntroContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookIntroContent.swift; sourceTree = "<group>"; };
 		C20000000000000000000020 /* LegadoDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegadoDatabase.swift; sourceTree = "<group>"; };
 		743A66F692422ADC6EBFE2E9 /* LibrarySnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySnapshot.swift; sourceTree = "<group>"; };
 		6678CF12858C0B7119623CBA /* LibraryBackupArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryBackupArchive.swift; sourceTree = "<group>"; };
@@ -318,6 +345,7 @@
 		F21000000000000000000002 /* LocalFileService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFileService.swift; sourceTree = "<group>"; };
 		F21000000000000000000003 /* BookSourceEditorDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookSourceEditorDocument.swift; sourceTree = "<group>"; };
 		F21000000000000000000004 /* RuleImportInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleImportInput.swift; sourceTree = "<group>"; };
+		A62000000000000000000002 /* LegadoShibboleth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegadoShibboleth.swift; sourceTree = "<group>"; };
 		AA2200000000000000000001 /* SourceEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Sources/SourceEditorView.swift; sourceTree = SOURCE_ROOT; };
 		AA2200000000000000000002 /* ReplaceRuleEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Rules/ReplaceRuleEditorView.swift; sourceTree = SOURCE_ROOT; };
 		AA2200000000000000000003 /* SyntaxCodeEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Rules/Editor/SyntaxCodeEditor.swift; sourceTree = SOURCE_ROOT; };
@@ -379,6 +407,7 @@
 				AA2200000000000000000009,
 				AA2200000000000000000010,
 				B20000000000000000000030 /* ReaderScrollGeometryTests.swift */,
+				B20000000000000000000039 /* ReaderHardwareInputTests.swift */,
 				B21000000000000000000030 /* ReaderSpeechControllerTests.swift */,
 				BC2000000000000000000001 /* WebReaderBridgeTests.swift */, ED2000000000000000000003 /* EPUBReaderIntegrationTests.swift */,
 				B30B02000000000000000002 /* BookCoverTests.swift */,
@@ -448,6 +477,7 @@
 				A20000000000000000000008 /* BookDetailView.swift */,
 				A20000000000000000000015 /* SourceSwitchView.swift */,
 				B30B02000000000000000001 /* BookCoverPicker.swift */,
+				A62000000000000000000003 /* BookIntroView.swift */,
 				A2000000000000000000000F /* LocalBookDetailView.swift */,
 			);
 			path = Features/Books;
@@ -460,9 +490,13 @@
                 ED2000000000000000000001 /* EPUBReaderView.swift */,
 				A2000000000000000000002C /* ReaderViewModel.swift */,
 				A2000000000000000000002A /* ReaderTextView.swift */,
+				D92000000000000000000007 /* ReaderTextSelection.swift */,
+				D92000000000000000000008 /* ReaderSelectionUI.swift */,
 				BA2000000000000000000071 /* ReaderPageTurn.swift */,
 				B20000000000000000000029 /* ReaderScrollView.swift */,
 				A20000000000000000000029 /* ReaderSpeechController.swift */,
+				AD1200000000000000000001 /* ReaderAudioController.swift */,
+				AD1200000000000000000002 /* ReaderAudioView.swift */,
 				D92000000000000000000003 /* ReaderSpeechRecovery.swift */,
 				D92000000000000000000002 /* ReaderCastSettings.swift */,
 				D92000000000000000000005 /* OnDeviceSpeaker.swift */,
@@ -472,6 +506,7 @@
 				A20000000000000000000028 /* ReaderAppearance.swift */,
 				A2000000000000000000002B /* ReaderSupport.swift */,
 				C7F100000000000000000001 /* ReaderVolumeInput.swift */,
+				C7F100000000000000000005 /* ReaderHardwareInput.swift */,
 				C7F100000000000000000000 /* ReaderInlineMedia.swift */,
 				EB2000000000000000000003 /* EPUBIllustrationsView.swift */,
 				C01700000000000000000002 /* ReaderComicView.swift */,
@@ -495,6 +530,7 @@
 				A20000000000000000000010 /* ReplaceRuleLibraryModel.swift */,
 				A20000000000000000000011 /* ReplaceRuleManagementView.swift */,
 				A20000000000000000000022 /* RuleSubscriptionView.swift */,
+				A62000000000000000000004 /* ShibbolethViews.swift */,
 				F92000000000000000000001 /* RuleSubscriptionModel.swift */,
 				A20000000000000000000023 /* TxtTocRuleManagementView.swift */,
 			);
@@ -559,6 +595,7 @@
 			isa = PBXGroup;
 			children = (
 				F21000000000000000000004 /* RuleImportInput.swift */,
+				A62000000000000000000002 /* LegadoShibboleth.swift */,
 				C20000000000000000000004 /* BookSourceValidator.swift */,
 				C20000000000000000000005 /* BookSourceImporter.swift */,
 				393900000000000000000002 /* HttpTTSImporter.swift */,
@@ -627,13 +664,18 @@
 			isa = PBXGroup;
 			children = (
 				C20000000000000000000012 /* NetworkBookService.swift */,
+				AD1200000000000000000003 /* AudioBookModels.swift */,
 				C20000000000000000000019 /* ContentSanitizer.swift */,
+				D92000000000000000000006 /* ChineseScriptConverter.swift */,
+				D92000000000000000000009 /* HighlightRangeResolver.swift */,
+				D92000000000000000000015 /* ReaderInteractionPolicies.swift */,
 				C01700000000000000000001 /* ChapterImages.swift */,
 				F62000000000000000000001 /* ChapterResegmenter.swift */,
 				C2000000000000000000001C /* ChapterContentCache.swift */,
 				3B0934C0F9B51BE778994ECF /* OfflineEditions.swift */,
 				C2000000000000000000001E /* BookUpdateCoordinator.swift */,
 				C2000000000000000000001F /* BookSourceSwitchService.swift */,
+				A62000000000000000000001 /* BookIntroContent.swift */,
 				C2000000000000000000002D /* AddBookURLService.swift */,
 			);
 			path = Book;
@@ -875,7 +917,7 @@
 
 /* Begin PBXSourcesBuildPhase section */
 		B30000000000000000000050 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000050, AA1100000000000000000009, AA1100000000000000000010, DA1000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
-		B30000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000030, B11000000000000000000030, BC1000000000000000000001, ED1000000000000000000003, B30B01000000000000000002, DA1000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
+		B30000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000030, B10000000000000000000039, B11000000000000000000030, BC1000000000000000000001, ED1000000000000000000003, B30B01000000000000000002, DA1000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
 		D30000000000000000000002 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -911,6 +953,8 @@
                 ED1000000000000000000001 /* EPUBReaderView.swift in Sources */,
 				A10000000000000000000021 /* ReaderAppearance.swift in Sources */,
 				A10000000000000000000022 /* ReaderSpeechController.swift in Sources */,
+				AD1100000000000000000001 /* ReaderAudioController.swift in Sources */,
+				AD1100000000000000000002 /* ReaderAudioView.swift in Sources */,
 				D91000000000000000000003 /* ReaderSpeechRecovery.swift in Sources */,
 				D91000000000000000000002 /* ReaderCastSettings.swift in Sources */,
 				D91000000000000000000005 /* OnDeviceSpeaker.swift in Sources */,
@@ -918,12 +962,15 @@
 				D8100000000000000000000A /* OfflineSpeechSynthesizer.swift in Sources */,
 				91ABAE6332D94BB299F77091 /* EdgeSpeechSynthesizer.swift in Sources */,
 				A10000000000000000000023 /* ReaderTextView.swift in Sources */,
+				D91000000000000000000007 /* ReaderTextSelection.swift in Sources */,
+				D91000000000000000000008 /* ReaderSelectionUI.swift in Sources */,
 				BA1000000000000000000071 /* ReaderPageTurn.swift in Sources */,
 				C01800000000000000000002 /* ReaderComicView.swift in Sources */,
 				C01800000000000000000001 /* ChapterImages.swift in Sources */,
 				B10000000000000000000029 /* ReaderScrollView.swift in Sources */,
 				A10000000000000000000024 /* ReaderSupport.swift in Sources */,
 				C7B100000000000000000001 /* ReaderVolumeInput.swift in Sources */,
+				C7B100000000000000000005 /* ReaderHardwareInput.swift in Sources */,
 				C7B100000000000000000000 /* ReaderInlineMedia.swift in Sources */,
 				A10000000000000000000025 /* ReaderViewModel.swift in Sources */,
 				A10000000000000000000026 /* ReadingStatisticsView.swift in Sources */,
@@ -945,9 +992,11 @@
 				F11000000000000000000002 /* LocalFileService.swift in Sources */,
 				F11000000000000000000003 /* BookSourceEditorDocument.swift in Sources */,
 				F11000000000000000000004 /* RuleImportInput.swift in Sources */,
+				A61000000000000000000002 /* LegadoShibboleth.swift in Sources */,
 				A10000000000000000000013 /* CacheManagementView.swift in Sources */,
 				A10000000000000000000014 /* SourceSwitchView.swift in Sources */,
 				B30B01000000000000000001 /* BookCoverPicker.swift in Sources */,
+				A61000000000000000000003 /* BookIntroView.swift in Sources */,
 				A10000000000000000000015 /* RSSLibraryModel.swift in Sources */,
 				A10000000000000000000016 /* RSSViews.swift in Sources */,
 				A10000000000000000000017 /* RSSSourceEditorView.swift in Sources */,
@@ -955,6 +1004,7 @@
 				A10000000000000000000019 /* RSSSourceDebugView.swift in Sources */,
 				A1000000000000000000001A /* RSSAddBookView.swift in Sources */,
 				A1000000000000000000001B /* RuleSubscriptionView.swift in Sources */,
+				A61000000000000000000004 /* ShibbolethViews.swift in Sources */,
 				F91000000000000000000001 /* RuleSubscriptionModel.swift in Sources */,
 				A1000000000000000000001C /* TxtTocRuleManagementView.swift in Sources */,
 				A1000000000000000000001F /* HttpTTSManagementView.swift in Sources */,
@@ -984,6 +1034,7 @@
 				3B38181D6EC19083A88CEEB4 /* LibraryPassageSearch.swift in Sources */,
 				C10000000000000000000011 /* HTMLRuleEvaluator.swift in Sources */,
 				C10000000000000000000012 /* NetworkBookService.swift in Sources */,
+				AD1100000000000000000003 /* AudioBookModels.swift in Sources */,
 				C10000000000000000000013 /* BookRepository.swift in Sources */,
 				C10000000000000000000014 /* JavaScriptRuleEvaluator.swift in Sources */,
 				C10000000000000000000015 /* ExploreKind.swift in Sources */,
@@ -994,6 +1045,9 @@
 				EB1000000000000000000003 /* EPUBIllustrationsView.swift in Sources */,
 				EB1000000000000000000001 /* EPUBBook.swift in Sources */,
 				C10000000000000000000019 /* ContentSanitizer.swift in Sources */,
+				D91000000000000000000006 /* ChineseScriptConverter.swift in Sources */,
+				D91000000000000000000009 /* HighlightRangeResolver.swift in Sources */,
+				D91000000000000000000015 /* ReaderInteractionPolicies.swift in Sources */,
 				F61000000000000000000001 /* ChapterResegmenter.swift in Sources */,
 				C1000000000000000000001A /* ReplaceRuleRepository.swift in Sources */,
 				C1000000000000000000001B /* ReadingActivityRepository.swift in Sources */,
@@ -1002,6 +1056,7 @@
 				C1000000000000000000001D /* BookChapterRepository.swift in Sources */,
 				C1000000000000000000001E /* BookUpdateCoordinator.swift in Sources */,
 				C1000000000000000000001F /* BookSourceSwitchService.swift in Sources */,
+				A61000000000000000000001 /* BookIntroContent.swift in Sources */,
 				C1000000000000000000002D /* AddBookURLService.swift in Sources */,
 				C10000000000000000000020 /* LegadoDatabase.swift in Sources */,
 				E8FB28D1728A0D3405C11FAE /* LibrarySnapshot.swift in Sources */,

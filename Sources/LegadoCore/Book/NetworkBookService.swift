@@ -116,6 +116,7 @@ public struct ChapterContentReport: Sendable {
     public var title: String?
     public var content: String
     public var supplementalContent: String?
+    public var lyric: String?
     public var diagnostics: [RuleDiagnostic]
     public var pagesVisited: Int
 
@@ -123,12 +124,14 @@ public struct ChapterContentReport: Sendable {
         title: String? = nil,
         content: String = "",
         supplementalContent: String? = nil,
+        lyric: String? = nil,
         diagnostics: [RuleDiagnostic] = [],
         pagesVisited: Int = 0
     ) {
         self.title = title
         self.content = content
         self.supplementalContent = supplementalContent
+        self.lyric = lyric
         self.diagnostics = diagnostics
         self.pagesVisited = pagesVisited
     }
@@ -195,7 +198,7 @@ public struct NetworkBookService: Sendable {
         book.type = searchBook.type
         book.kind = searchBook.kind
         book.coverUrl = searchBook.coverURL
-        book.intro = MetadataTextSanitizer().clean(searchBook.intro)
+        book.intro = BookIntroContent.clean(searchBook.intro)
         book.wordCount = searchBook.wordCount
         book.latestChapterTitle = searchBook.latestChapterTitle
         book.tocUrl = searchBook.tocURL
@@ -283,7 +286,7 @@ public struct NetworkBookService: Sendable {
         execution.book = book
         let intro = await evaluate(rules.intro, in: document, context: execution)
         execution.variables = intro.variables
-        book.intro = MetadataTextSanitizer().clean(intro.joinedString) ?? book.intro
+        book.intro = BookIntroContent.clean(intro.joinedString) ?? book.intro
         execution.book = book
         let cover = await evaluate(rules.coverUrl, in: document, context: execution)
         execution.variables = cover.variables
@@ -438,6 +441,7 @@ public struct NetworkBookService: Sendable {
         }
         let reverse = listRule.hasPrefix("-")
         if listRule.hasPrefix("-") || listRule.hasPrefix("+") { listRule.removeFirst() }
+        let directAudio = source.bookSourceType == 1 && nonempty(source.ruleContent?.content) == nil
         let firstURL = nonempty(book.tocUrl) ?? book.bookUrl
         var queue = [firstURL]
         var visited = Set<String>()
@@ -497,7 +501,7 @@ public struct NetworkBookService: Sendable {
                                 itemContext.chapter = chapter
                                 let url = evaluateSynchronously(rules.chapterUrl, in: fragment, context: itemContext)
                                 itemContext.variables = url.variables
-                                chapter.url = (fragment.isHTML ? url.leadingString : url.joinedString) ?? ""
+                                chapter.url = (fragment.isHTML && !directAudio ? url.leadingString : url.joinedString) ?? ""
                                 itemContext.chapter = chapter
                                 let info = evaluateSynchronously(rules.updateTime, in: fragment, context: itemContext)
                                 itemContext.variables = info.variables
@@ -517,7 +521,10 @@ public struct NetworkBookService: Sendable {
                                 itemContext.variables = pay.variables
                                 pageDiagnostics += [name, url, volume, vip, pay, info].flatMap(\.diagnostics)
                                 guard nonempty(chapter.title) != nil else { continue }
-                                chapter.url = resolve(chapter.url, against: finalURL)
+                                // A playlist is not a single URL. Keep it intact so each
+                                // segment can later resolve against the saved TOC base.
+                                let playlist = directAudio && (chapter.url.hasPrefix("[") || chapter.url.contains(where: \.isNewline))
+                                if !playlist { chapter.url = resolve(chapter.url, against: finalURL) }
                                 chapter.isPay = truthy(pay.joinedString)
                                 chapter.variable = encodeVariables(itemContext.variables)
                                 pageChapters.append(chapter)
@@ -583,11 +590,15 @@ public struct NetworkBookService: Sendable {
         if chapter.isVolume, chapter.url.hasPrefix(chapter.title) {
             return .init(content: chapter.tag ?? "")
         }
+        let isAudio = source.bookSourceType == 1
         guard let rules = source.ruleContent,
               let contentRule = nonempty(rules.content) else {
+            if isAudio {
+                return .init(title: chapter.title, content: chapter.url, lyric: chapter.audioLyric)
+            }
             return .init(diagnostics: [diagnostic(
-                code: source.bookSourceType == 1 ? "content.media_unsupported" : "content.configuration",
-                message: source.bookSourceType == 1 ? "此书源直接返回音频章节地址，当前阅读器尚不支持音频播放。" : "书源缺少正文规则",
+                code: "content.configuration",
+                message: "书源缺少正文规则",
                 rule: chapter.url
             )])
         }
@@ -639,8 +650,10 @@ public struct NetworkBookService: Sendable {
                 execution.variables = content.variables
                 contentVariables = execution.variables
                 var pageContent = content.strings.filter { !$0.isEmpty }.joined(separator: "\n")
-                pageContent = ChapterImageParser().normalize(pageContent, baseURL: response.finalURL,
-                    allowBareURLs: source.bookSourceType == 2 || rules.imageStyle?.uppercased() == "FULL")
+                if !isAudio {
+                    pageContent = ChapterImageParser().normalize(pageContent, baseURL: response.finalURL,
+                        allowBareURLs: source.bookSourceType == 2 || rules.imageStyle?.uppercased() == "FULL")
+                }
                 if source.bookSourceType == 0 || source.bookSourceType == 2 {
                     pageContent = ChapterHTMLFormatter().format(pageContent, baseURL: response.finalURL)
                 }
@@ -698,7 +711,9 @@ public struct NetworkBookService: Sendable {
             let value = await evaluate(rules.title, in: firstDocument, context: execution)
             diagnostics += value.diagnostics
             title = nonempty(value.joinedString)
+            execution.variables = value.variables
         }
+        if isAudio { content = AudioBookSourceResolver.extractAudioMarkup(content) }
         if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !chapter.isVolume {
             diagnostics.append(diagnostic(code: "content.empty", message: "正文规则未解析到内容", rule: contentRule))
         }
@@ -706,6 +721,7 @@ public struct NetworkBookService: Sendable {
             title: title,
             content: content,
             supplementalContent: supplemental,
+            lyric: isAudio ? nonempty(execution.variables["lyric"]) ?? chapter.audioLyric : nil,
             diagnostics: diagnostics,
             pagesVisited: visited.count
         )

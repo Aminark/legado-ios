@@ -20,6 +20,7 @@ public actor LibraryPassageSearch {
         let book: String
         let offset: Int
         let title: String
+        let images: [NSRange]
     }
     nonisolated(unsafe) private let db: OpaquePointer
     private let indexed: Bool
@@ -50,7 +51,8 @@ public actor LibraryPassageSearch {
 
     public func chapters(for book: String) -> [BookChapter] { directories[book] ?? [] }
 
-    public func collect(book: Book, chapters: [BookChapter], rules: [ReplaceRule]) async throws {
+    public func collect(book: Book, chapters: [BookChapter], rules: [ReplaceRule],
+                        displayed: [Int: String] = [:], converterMode: ChineseConverterMode = .off) async throws {
         guard directories[book.id] == nil else { return }
         directories[book.id] = chapters
         let local = LocalBookService.live()
@@ -64,6 +66,11 @@ public actor LibraryPassageSearch {
         batch.reserveCapacity(min(chapters.count, 128))
         for (offset, chapter) in chapters.enumerated() where !chapter.isVolume {
             try Task.checkCancellation()
+            // The live window may be ahead of the cache. Its text already includes conversion and rules.
+            if let body = displayed[offset], !body.isEmpty {
+                batch.append((offset: offset, title: chapter.title, body: body))
+                continue
+            }
             let report: ChapterContentReport
             if let epub { report = try epub.content(chapter: chapter) }
             else if let textSession { report = try textSession.loadContent(chapter: chapter) }
@@ -76,7 +83,8 @@ public actor LibraryPassageSearch {
             }
             var heading = chapter
             if let title = report.title { heading.title = title }
-            let rendered = sanitizer.process(book: book, chapter: heading, content: report.content, rules: applicable, rulesPreFiltered: true)
+            let rendered = sanitizer.process(book: book, chapter: heading, content: report.content, rules: applicable,
+                                             rulesPreFiltered: true, chineseConverterMode: converterMode)
             guard !rendered.content.isEmpty else { continue }
             batch.append((offset: offset, title: rendered.title, body: rendered.content))
             if batch.count >= 128 {
@@ -106,9 +114,13 @@ public actor LibraryPassageSearch {
         for (index, item) in batch.enumerated() {
             sqlite3_reset(insert)
             sqlite3_bind_int64(insert, 1, Int64(baseRowID + index + 1))
-            try bind(item.body, to: insert)
+            let media = ChapterInlineMedia(item.body)
+            let body = media.items.isEmpty ? item.body : media.textForReading(
+                item.body as NSString, range: NSRange(location: 0, length: item.body.utf16.count)
+            )
+            try bind(body, to: insert)
             guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
-            addedLocations.append(Location(book: bookID, offset: item.offset, title: item.title))
+            addedLocations.append(Location(book: bookID, offset: item.offset, title: item.title, images: media.items.map(\.range)))
         }
         guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw failure() }
         committed = true
@@ -142,7 +154,8 @@ public actor LibraryPassageSearch {
                 try Task.checkCancellation()
                 let start = body.index(range.lowerBound, offsetBy: -22, limitedBy: body.startIndex) ?? body.startIndex
                 let end = body.index(range.upperBound, offsetBy: 40, limitedBy: body.endIndex) ?? body.endIndex
-                let position = NSRange(range, in: body).location
+                let position = ChapterInlineMedia.sourceRange(forReadingRange: NSRange(range, in: body),
+                                                              excluding: place.images).location
                 hits.append(.init(id: .init(row: row, offset: position), bookID: place.book, chapterOffset: place.offset,
                                   title: place.title, excerpt: body[start..<end].split(whereSeparator: \.isWhitespace).joined(separator: " "),
                                   position: position))

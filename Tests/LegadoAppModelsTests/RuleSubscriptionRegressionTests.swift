@@ -5,6 +5,23 @@ import LegadoCore
 
 @MainActor
 struct RuleSubscriptionRegressionTests {
+    @Test func savingBeforeStartupLoadPreservesEarlierSubscriptionsAndPurificationRules() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = try LegadoDatabase(url: directory.appendingPathComponent("rules.sqlite3"))
+        let repository = SQLiteConfigurationRepository(database: db)
+        let first = RuleSub(id: 1, name: "原订阅", url: "https://subscriptions.test/one")
+        try await repository.saveRuleSubs([first])
+        let subscriptions = RuleSubscriptionModel(repository: repository)
+        #expect(await subscriptions.save(RuleSub(id: 2, name: "新订阅", url: "https://subscriptions.test/two")))
+        #expect(try await repository.loadRuleSubs().map(\.id) == [1, 2])
+
+        let rules = InMemoryReplaceRuleRepository(rules: [ReplaceRule(id: 1, name: "保留", pattern: "a")])
+        let model = ReplaceRuleLibraryModel(repository: rules)
+        await model.importText(#"{"id":2,"name":"新增","pattern":"b"}"#)
+        #expect(await rules.load().map(\.id) == [1, 2])
+    }
+
     @Test func deletingSubscriptionsDuringAutomaticUpdateDoesNotCrashOrImportRemovedRules() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

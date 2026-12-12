@@ -59,17 +59,19 @@ struct ReaderOverlayChromeStage<TopChrome: View, BottomChrome: View>: ViewModifi
     @ViewBuilder let bottomChrome: () -> BottomChrome
 
     func body(content: Content) -> some View {
+        // Keep tap targets at their final coordinates as soon as they appear.
+        // Sliding the toolbar can move Settings under a tap aimed at Next Chapter.
         content
             .overlay(alignment: .top) {
                 if showsMenu {
                     topChrome()
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .transition(.opacity)
                 }
             }
             .overlay(alignment: .bottom) {
                 if showsMenu || hasLowerPanel {
                     bottomChrome()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(.opacity)
                 }
             }
             .animation(.easeOut(duration: 0.22), value: showsMenu)

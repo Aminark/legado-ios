@@ -14,6 +14,7 @@ final class RuleSubscriptionModel: ObservableObject {
     private var saveTask: Task<Bool, Never>?
     private var saveGeneration = 0
     private var persistedValues: [RuleSub] = []
+    private var hasLoadedSubscriptions = false
 
     init(repository: SQLiteConfigurationRepository? = nil, transport: any HTTPTransport = URLSessionHTTPTransport.shared) {
         self.repository = repository ?? (try? LegadoDatabase.shared()).map { SQLiteConfigurationRepository(database: $0) }
@@ -31,19 +32,26 @@ final class RuleSubscriptionModel: ObservableObject {
             guard generation == saveGeneration, saveTask == nil else { return }
             values = loaded
             persistedValues = loaded
+            hasLoadedSubscriptions = true
         }
         catch { errorMessage = error.localizedDescription }
     }
     func save(_ value: RuleSub) async -> Bool {
         guard !value.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { errorMessage = "URL不能为空"; return false }
+        if !hasLoadedSubscriptions { await load() }
+        guard hasLoadedSubscriptions else { return false }
         guard !values.contains(where: { $0.id != value.id && $0.url == value.url }) else { errorMessage = "URL已存在"; return false }
         var updated = values
         if let index = updated.firstIndex(where: { $0.id == value.id }) { updated[index] = value }
         else { var item = value; item.customOrder = (updated.map(\.customOrder).max() ?? -1) + 1; updated.append(item) }
         return await persist(updated)
     }
-    func remove(at offsets: IndexSet) async { _ = await persist(values.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)) }
+    func remove(at offsets: IndexSet) async {
+        guard !offsets.isEmpty, offsets.allSatisfy(values.indices.contains) else { return }
+        _ = await persist(values.enumerated().filter { !offsets.contains($0.offset) }.map(\.element))
+    }
     func move(from offsets: IndexSet, to destination: Int) async {
+        guard !offsets.isEmpty, offsets.allSatisfy(values.indices.contains), (0...values.count).contains(destination) else { return }
         var updated = values; updated.move(fromOffsets: offsets, toOffset: destination)
         for index in updated.indices { updated[index].customOrder = index + 1 }
         _ = await persist(updated)

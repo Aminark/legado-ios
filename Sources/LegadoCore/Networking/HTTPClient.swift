@@ -1229,6 +1229,7 @@ public actor SourceNetworkPolicy {
             rssArticle: prepared.rssArticle
         )
         execution.cancellation = cancellation
+        execution.explore = prepared.explore
         execution.requestTimeout = timeout
         execution.maximumResponseBytes = prepared.maximumResponseBytes
         let snapshot = execution

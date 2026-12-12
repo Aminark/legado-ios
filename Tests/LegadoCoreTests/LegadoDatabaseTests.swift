@@ -98,6 +98,7 @@ struct LegadoDatabaseTests {
         }
         """#.utf8)
         let book = try JSONDecoder().decode(Book.self, from: payload)
+        #expect(book.remark == nil)
         #expect(book.durVolumeIndex == 2)
         #expect(book.chapterInVolumeIndex == 4)
         #expect(book.readConfig?.reverseToc == true)
@@ -112,6 +113,16 @@ struct LegadoDatabaseTests {
         #expect(chapter.imageURL == "cover")
         let encoded = String(decoding: try JSONEncoder().encode(chapter), as: UTF8.self)
         #expect(encoded.contains("\"imgUrl\":\"cover\""))
+    }
+
+    @Test func bookRemarkRoundTripsAndIsOmittedWhenAbsent() throws {
+        var book = Book(bookUrl: "book", name: "书")
+        let legacy = try JSONEncoder().encode(book)
+        let object = try #require(try JSONSerialization.jsonObject(with: legacy) as? [String: Any])
+        #expect(object["remark"] == nil)
+        book.remark = "第二章有伏笔\n重读时对照结尾"
+        let data = try JSONEncoder().encode(book)
+        #expect(try JSONDecoder().decode(Book.self, from: data) == book)
     }
 
     @Test func storesSourcesBooksAndChapterKeys() async throws {
@@ -129,6 +140,7 @@ struct LegadoDatabaseTests {
 
         var book = Book(bookUrl: "https://source.example/book/1", name: "书", author: "作者", origin: source.bookSourceUrl)
         book.durChapterPos = 42
+        book.remark = "读完写书评"
         try await books.save([book])
 
         var first = BookChapter(url: "/1", title: "第一章", bookUrl: book.bookUrl, index: 99)
@@ -250,11 +262,15 @@ struct LegadoDatabaseTests {
         try await caches.put(.init(key: "alive", value: "A", deadline: 200))
         try await caches.put(.init(key: "expired", value: "E", deadline: 50))
         try await caches.put(.init(key: "loginHeader_source", value: "H"))
+        try await caches.put(.init(key: "v_source_color", value: "green"))
+        try await caches.put(.init(key: "v_source2_color", value: "blue"))
         #expect(try await caches.value(for: "alive", now: 100) == "A")
         #expect(try await caches.value(for: "expired", now: 100) == nil)
         try await caches.clearExpired(now: 100)
         try await caches.deleteSourceVariables("source")
         #expect(try await caches.value(for: "loginHeader_source", now: 100) == nil)
+        #expect(try await caches.value(for: "v_source_color", now: 100) == nil)
+        #expect(try await caches.value(for: "v_source2_color", now: 100) == "blue")
 
         try await cookies.put(.init(url: "host", cookie: "a=1"))
         try await cookies.put(.init(url: "source|example.com|/", cookie: "b=2"))

@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import SwiftUI
 import ReadiumShared
 import ReadiumNavigator
 import ZIPFoundation
@@ -7,6 +8,97 @@ import ZIPFoundation
 
 @MainActor
 final class EPUBReaderIntegrationTests: XCTestCase {
+    func testOriginalEPUBRespectsReadingTimePreferenceAndStillSavesPosition() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".epub")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try makeEPUB(at: url)
+        let report = try LocalBookService().openFile(at: url)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for recordsTime in [true, false] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            if !recordsTime { defaults.set(false, forKey: "enableReadRecord") }
+            let activity = ReadingActivityModel.demo()
+            let library = BookLibraryModel(repository: InMemoryBookRepository(books: [report.book]), progressDefaults: defaults)
+            await library.load()
+            let reader = EPUBReaderView(book: report.book, chapters: report.chapters, initialIndex: 0,
+                                        restoresSavedLocation: false) { _, _, _ in }
+                .environmentObject(activity)
+                .environmentObject(library)
+                .environment(\.scenePhase, .active)
+                .defaultAppStorage(defaults)
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = UIHostingController(rootView: reader)
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            window.layoutIfNeeded()
+            for _ in 0..<100 {
+                if library.books.first?.readConfig?.epubLocation != nil { break }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            XCTAssertNotNil(library.books.first?.readConfig?.epubLocation)
+            await activity.endReading(report.book)
+            XCTAssertEqual(!activity.readRecords.isEmpty, recordsTime)
+        }
+    }
+
+    func testOriginalEPUBPageDownMovesFromCoverToSavedChapter() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".epub")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try makeEPUB(at: url)
+        let report = try LocalBookService().openFile(at: url)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "enableReadRecord")
+        let library = BookLibraryModel(repository: InMemoryBookRepository(books: [report.book]), progressDefaults: defaults)
+        await library.load()
+        let reader = EPUBReaderView(book: report.book, chapters: report.chapters, initialIndex: 0,
+                                    restoresSavedLocation: false) { _, _, _ in }
+            .environmentObject(ReadingActivityModel.demo())
+            .environmentObject(library)
+            .environment(\.scenePhase, .active)
+            .defaultAppStorage(defaults)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: reader)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        func bridge(in controller: UIViewController) -> ReaderHardwareInputView.Controller? {
+            if let input = controller as? ReaderHardwareInputView.Controller { return input }
+            for child in controller.children {
+                if let input = bridge(in: child) { return input }
+            }
+            return nil
+        }
+        func savedPath() throws -> String? {
+            guard let json = library.books.first?.readConfig?.epubLocation else { return nil }
+            return EPUBReaderModel.path(try Locator(jsonString: json).href.string)
+        }
+
+        // Wait for both Readium's initial location and UIKit's responder setup.
+        for _ in 0..<100 {
+            if try savedPath() == "cover.xhtml", bridge(in: host)?.isFirstResponder == true { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(try savedPath(), "cover.xhtml")
+        let input = try XCTUnwrap(bridge(in: host))
+        XCTAssertTrue(input.isFirstResponder)
+        let command = try XCTUnwrap(input.keyCommands?.first { $0.input == UIKeyCommand.inputPageDown })
+        let action = try XCTUnwrap(command.action)
+        XCTAssertTrue(UIApplication.shared.sendAction(action, to: nil, from: command, for: nil))
+
+        for _ in 0..<100 {
+            if try savedPath() == "Text/chapter.xhtml" { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(try savedPath(), "Text/chapter.xhtml")
+    }
+
     func testOriginalCoverStylesImagesTablesAndRestoredLocation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

@@ -47,7 +47,8 @@ public struct RSSSourceImporter: Sendable {
         _ incoming: [RssSource],
         into existing: [RssSource],
         duplicatePolicy: DuplicatePolicy = .replace,
-        addGroup: String? = nil
+        addGroup: String? = nil,
+        onlyNewer: Bool = false
     ) throws -> [RssSource] {
         var result = existing
         var indexes: [String: Int] = [:]
@@ -60,7 +61,12 @@ public struct RSSSourceImporter: Sendable {
             if let addGroup, !addGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { source.addGroups(addGroup) }
             if let index = indexes[source.sourceUrl] {
                 switch duplicatePolicy {
-                case .replace: result[index] = source
+                case .replace:
+                    if onlyNewer {
+                        guard result[index].lastUpdateTime < source.lastUpdateTime else { continue }
+                        source.sourceGroup = result[index].sourceGroup
+                    }
+                    result[index] = source
                 case .skip: continue
                 case .fail: throw RSSSourceImportError.duplicate(source.sourceUrl)
                 }

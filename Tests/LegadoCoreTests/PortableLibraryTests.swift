@@ -49,6 +49,28 @@ struct PortableLibraryTests {
         #expect(try await db.storedRules(legacyURL: legacy).map(\.id) == [8])
     }
 
+    @Test func androidShelfRestoresOnlyMissingRemarks() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try LegadoDatabase(url: root.appendingPathComponent("db"))
+        var current = Book(bookUrl: "book", name: "本机书", origin: "web")
+        current.remark = "本机备注"
+        let alternate = Book(bookUrl: "other", name: "已换源", origin: "web")
+        try await db.replaceBooks([current, alternate])
+        let data = try archive(["bookshelf.json": #"""
+            [
+                {"bookUrl":"book","name":"本机书","origin":"web","durChapterTime":100,"remark":"旧备注"},
+                {"bookUrl":"old","name":"已换源","origin":"web","remark":"旧源备注"},
+                {"bookUrl":"new","name":"新增","origin":"web","remark":"新增备注"}
+            ]
+            """#], in: root)
+        try await db.restoreLibrary(data, sections: [.books], legacyRulesURL: root.appendingPathComponent("rules.json"))
+        let books = try await db.loadBooks()
+        #expect(books.map(\.id) == ["book", "other", "new"])
+        #expect(books.compactMap(\.remark) == ["本机备注", "旧源备注", "新增备注"])
+        #expect(books.first?.durChapterTime == 100)
+    }
+
     @Test func lateImportFailureRollsBackBooksAndSources() async throws {
         let root = try folder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -110,6 +132,23 @@ struct PortableLibraryTests {
         let next = try LibraryPassageSearch(cache: cache)
         try await next.collect(book: book, chapters: [chapter], rules: [])
         #expect(try await next.matches("山").isEmpty)
+    }
+
+    @Test func selectionSearchUsesLiveTextAndScriptConversionInCachedChapters() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = ChapterContentCache(directory: root.appendingPathComponent("cache"))
+        let book = Book(bookUrl: "net", name: "海上", origin: "src")
+        let chapters = (0..<2).map { BookChapter(url: "p\($0)", title: "章节\($0)", bookUrl: book.id, index: $0) }
+        try await cache.save(.init(bookURL: book.id, chapterURL: "p1", content: "轻风吹来。", sourceID: book.origin))
+        let search = try LibraryPassageSearch(cache: cache)
+        let image = "<img src='https://example.org/book.png'>"
+        try await search.collect(book: book, chapters: chapters, rules: [],
+                                 displayed: [0: "🌙\(image)輕風\(image)吹來。"], converterMode: .traditional)
+        let results = try await search.matches("輕風吹來")
+        #expect(results.map(\.chapterOffset) == [0, 1])
+        #expect(results.first?.position == 2 + image.utf16.count)
+        #expect(results.first?.excerpt == "🌙輕風吹來。")
     }
 
     @Test func resumesAfterRestartAndRetriesOnlyFailedPages() async throws {

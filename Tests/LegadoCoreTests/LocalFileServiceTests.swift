@@ -25,6 +25,28 @@ struct LocalFileServiceTests {
         #expect(try Data(contentsOf: first) == Data(contentsOf: second))
     }
 
+    @Test func listedFilesKeepTheImportedURLWhenDirectoryHasAnAlias() async throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("小说 #1.txt")
+        try Data("第一章\n正文".utf8).write(to: source)
+        let directory = root.appendingPathComponent("books", isDirectory: true)
+        let alias = root.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory)
+        let service = LocalFileService(directory: alias.appendingPathComponent("managed", isDirectory: true))
+        let imported = try await service.importFile(from: source)
+        let listed = try #require(try await service.list().first)
+        #expect(listed.id == imported.absoluteString)
+        let renamed = try await service.rename(listed.url, to: "新文件")
+        let updated = try #require(try await service.list().first)
+        #expect(updated.id == renamed.absoluteString)
+        let staged = try #require(try await service.stageRemoval(updated.url))
+        try await service.finishRemoval(staged)
+        #expect(try await service.list().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: source.path))
+    }
+
     @Test func repeatedImportReservesNamesWithDifferentExtensionCase() async throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }

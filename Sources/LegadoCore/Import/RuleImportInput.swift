@@ -6,10 +6,23 @@ public enum RuleImportInput: Sendable, Equatable {
     case remote(URL, withoutUserAgent: Bool)
 
     public static func parse(_ input: String, kind: String = "bookSource") throws -> Self {
-        var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        var value = input.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
         if value.hasPrefix("{"), value.hasSuffix("}") { return .json(value) }
         if value.hasPrefix("["), value.hasSuffix("]"), (try? JSONValue.decode(data: Data(value.utf8))) != nil {
             return .json(value)
+        }
+        if value.contains("#L:") || value.contains("复制口令到阅读导入http:") {
+            let decoded = try LegadoShibboleth.validated(value)
+            if !decoded.typeCode.isEmpty, !kind.isEmpty {
+                let target = LegadoShibboleth.Kind.matching(kind)
+                guard let actual = decoded.kind, actual == target else {
+                    let name = decoded.kind?.title ?? "未知类型"
+                    throw BookSourceImportError.invalidShibboleth(
+                        "阅读口令类型不匹配，收到的是\(name)口令，当前入口需要\(target?.title ?? kind)口令。"
+                    )
+                }
+            }
+            return .remote(decoded.url, withoutUserAgent: false)
         }
         if let start = value.range(of: "]("), value.hasSuffix(")") {
             value = String(value[start.upperBound..<value.index(before: value.endIndex)])
@@ -28,7 +41,7 @@ public enum RuleImportInput: Sendable, Equatable {
         if withoutUA { value = String(value.dropLast(marker.count)) }
         guard let url = URL(string: value), let scheme = url.scheme?.lowercased(),
               ["http", "https"].contains(scheme), url.host?.isEmpty == false else {
-            throw BookSourceImportError.invalidDocument("请输入 JSON、HTTP(S) 地址或 Legado 导入二维码")
+            throw BookSourceImportError.invalidDocument("请输入 JSON、HTTP(S) 地址、阅读口令或 Legado 导入二维码")
         }
         return .remote(url, withoutUserAgent: withoutUA)
     }
@@ -58,6 +71,16 @@ public enum RuleImportInput: Sendable, Equatable {
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         if withoutUA { request.setValue("null", forHTTPHeaderField: "User-Agent") }
         return request
+    }
+
+    public func documentData() async throws -> Data {
+        if case .json(let json) = self { return Data(json.utf8) }
+        guard let request = request() else { throw URLError(.badURL) }
+        let (data, response) = try await URLSessionHTTPTransport.shared.download(for: request)
+        if let response = response as? HTTPURLResponse, !(200...299).contains(response.statusCode) {
+            throw URLError(.badServerResponse)
+        }
+        return data
     }
 }
 

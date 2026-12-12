@@ -1008,6 +1008,7 @@ struct ReaderTableOfContents: View {
     let cache: ChapterContentCache
     @Binding var descending: Bool
     @Binding var collapsed: Set<Int>
+    var currentLabel = "正在阅读"
     let onSelect: (Int) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
@@ -1144,7 +1145,7 @@ struct ReaderTableOfContents: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).lineLimit(2)
                     if current {
-                        Text("正在阅读")
+                        Text(currentLabel)
                             .font(.caption)
                             .foregroundStyle(ReadingTheme.accent)
                     }

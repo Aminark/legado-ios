@@ -27,6 +27,26 @@ import Testing
         return value
     }
 
+    @Test func highlightSurvivesArchiveExportAndMergeIntoExistingSQLiteLibrary() async throws {
+        let original = try Fixture()
+        let target = try Fixture()
+        defer { original.cleanup(); target.cleanup() }
+        var value = snapshot()
+        value.bookmarks[0].bookText = "海上🌙"
+        value.bookmarks[0].highlightColor = .lavender
+        value.bookmarks[0].selectionLength = 4
+        value.bookmarks[0].content = "夜读笔记"
+        try await original.service.apply(value, expected: original.service.snapshot())
+        let local = Bookmark(time: 1, bookName: "本机书签")
+        try await target.database.replaceBookmarks([local])
+        let url = try await original.service.export(includeLocalBooks: false)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let prepared = try await target.service.prepare(url)
+        defer { try? FileManager.default.removeItem(at: prepared.directory) }
+        try await target.service.restore(prepared)
+        #expect(try await target.database.loadBookmarks() == [local] + value.bookmarks)
+    }
+
     @Test func localEPUBArchivePreservesBytesAndRetargetsChapterURLs() async throws {
         let original = try Fixture(); let target = try Fixture()
         defer { original.cleanup(); target.cleanup() }
@@ -90,6 +110,7 @@ import Testing
             let backupURL = sameURL ? localFile.absoluteString : backupFile.absoluteString
             var incoming = local
             incoming.books[0].bookUrl = backupURL; incoming.books[0].tocUrl = backupURL
+            incoming.books[0].remark = "附件自带备注"
             incoming.books[0].durChapterTime = 200; incoming.books[0].durChapterPos = 12
             incoming.books[0].readConfig?.epubLocation = fileExtension == "epub" ? "backup-locator" : nil
             incoming.chapters = [backupURL: [.init(url: backupURL + "#one", title: "第一章", bookUrl: backupURL, index: 0)]]
@@ -104,6 +125,7 @@ import Testing
             #expect(restored.books.count == 1)
             #expect(book.bookUrl == localFile.absoluteString)
             #expect(book.tocUrl == localFile.absoluteString)
+            #expect(book.remark == "附件自带备注")
             #expect(book.durChapterTime == (backupIsNewer ? 200 : 300))
             #expect(book.durChapterPos == (backupIsNewer ? 12 : 0))
             #expect(book.readConfig?.epubLocation == (backupIsNewer ? incoming : local).books[0].readConfig?.epubLocation)
@@ -160,7 +182,9 @@ import Testing
         var value = snapshot()
         value.records = [
             .init(deviceId: "phone", bookName: value.books[0].name, readTime: 180_000, lastRead: 200,
-                  dailyReadTimes: ["2026-10-27": 60_000, "2026-10-28": 120_000]),
+                  dailyReadTimes: ["2026-10-27": 60_000, "2026-10-28": 120_000],
+                  chapterEvents: [.init(dayKey: "2026-10-28", chapterIndex: 0, chapterTitle: "第一章",
+                                        readTime: 120_000, lastRead: 200)]),
             .init(deviceId: "tablet", bookName: value.books[0].name, readTime: 30_000, lastRead: 100,
                   dailyReadTimes: ["2026-10-28": 30_000])
         ]
@@ -182,6 +206,34 @@ import Testing
         #expect(statistics.todayReadTime == 150_000)
         #expect(statistics.currentStreak == 2)
         #expect(statistics.bookCount == 1)
+    }
+
+    @Test func mergingChapterHistoryPreservesNewestEventsAndIsIdempotent() throws {
+        let day = "2026-10-28"
+        func event(_ index: Int, time: Int64 = 1, lastRead: Int64? = nil) -> ReadChapterEvent {
+            .init(dayKey: day, chapterIndex: index, chapterTitle: "章节 \(index)",
+                  readTime: time, lastRead: lastRead ?? Int64(index))
+        }
+        var local = LibrarySnapshot()
+        local.records = [.init(deviceId: "手机", bookName: "测试", readTime: 309, lastRead: 299,
+                               dailyReadTimes: [day: 309], chapterEvents: (0..<299).map { event($0) } + [event(299, time: 10)])]
+        var incoming = LibrarySnapshot()
+        incoming.records = [
+            .init(deviceId: "手机", bookName: "测试", readTime: 8, lastRead: 302,
+                  dailyReadTimes: [day: 8], chapterEvents: [event(299, time: 6, lastRead: 302), event(300), event(301)]),
+            .init(deviceId: "平板", bookName: "测试", readTime: 1, lastRead: 299,
+                  dailyReadTimes: [day: 1], chapterEvents: [event(299)])
+        ]
+
+        let merged = local.merging(incoming)
+        let phone = try #require(merged.records.first { $0.deviceId == "手机" })
+        try #require(phone.chapterEvents.count == 300)
+        #expect(phone.chapterEvents.first == event(299, time: 10, lastRead: 302))
+        #expect(phone.chapterEvents[1] == event(301))
+        #expect(phone.chapterEvents.last == event(2))
+        #expect(phone.dailyReadTimes[day] == 309)
+        #expect(merged.records.last == incoming.records.last)
+        #expect(merged.merging(incoming) == merged)
     }
 
     @Test func restoringOlderArchivePreservesLocalStatisticsAndHistory() async throws {
@@ -226,6 +278,10 @@ import Testing
             LibraryBackupManifest(createdAt: Date(), snapshot: snapshot(), attachments: []))) as? [String: Any])
         var oldSnapshot = try #require(manifest["snapshot"] as? [String: Any])
         oldSnapshot.removeValue(forKey: "searchKeywords"); oldSnapshot.removeValue(forKey: "rssReadRecords")
+        let oldRecord: [String: Any] = [
+            "deviceId": "旧设备", "bookName": "旧书", "readTime": 60_000, "dailyReadTimes": ["2026-10-28": 60_000]
+        ]
+        oldSnapshot["records"] = [oldRecord]
         manifest["snapshot"] = oldSnapshot
         let data = try JSONSerialization.data(withJSONObject: manifest)
         var length = UInt64(data.count).bigEndian
@@ -238,8 +294,12 @@ import Testing
         defer { try? FileManager.default.removeItem(at: prepared.directory) }
         #expect(prepared.manifest.snapshot.searchKeywords.isEmpty)
         #expect(prepared.manifest.snapshot.rssReadRecords.isEmpty)
+        let legacyRecord = try #require(prepared.manifest.snapshot.records.first)
+        #expect(legacyRecord.dailyReadTimes == ["2026-10-28": 60_000])
+        #expect(legacyRecord.chapterEvents.isEmpty)
         try await fixture.service.restore(prepared)
         let restored = try await fixture.service.snapshot()
+        #expect(restored.records == [legacyRecord])
         #expect(restored.searchKeywords == value.searchKeywords)
         #expect(restored.rssReadRecords == value.rssReadRecords)
     }
@@ -264,7 +324,14 @@ import Testing
     }
 
     @Test func invalidStatisticsAreRejectedBeforeAnyRestoreMutation() async throws {
+        func chapterRecord(_ deviceID: String, time: Int64) -> ReadRecord {
+            .init(deviceId: deviceID, bookName: "测试", chapterEvents: [
+                .init(dayKey: "2026-10-28", chapterIndex: 0, chapterTitle: "序", readTime: time, lastRead: 1)
+            ])
+        }
         let invalidRecords: [[ReadRecord]] = [
+            [chapterRecord("A", time: -1)],
+            [chapterRecord("A", time: Int64.max), chapterRecord("B", time: 1)],
             [.init(deviceId: "A", bookName: "测试", readTime: -1)],
             [.init(deviceId: "A", bookName: "测试", dailyReadTimes: ["2026-10-28": -1])],
             [.init(deviceId: "A", bookName: "测试", readTime: Int64.max), .init(deviceId: "B", bookName: "测试", readTime: 1)],
@@ -321,6 +388,25 @@ import Testing
         try await fixture.database.replaceBooks([newer])
         await #expect(throws: LibraryBackupError.changed) { try await fixture.service.apply(snapshot(), expected: old) }
         #expect(try await fixture.database.loadBooks() == [newer])
+    }
+
+    @Test(arguments: [true, false])
+    func mergingBackupsKeepsLocalRemarkAndRestoresMissingOne(sameURL: Bool) {
+        var local = snapshot()
+        local.books[0].remark = "本机备注"
+        var backup = snapshot()
+        backup.chapters = [:]
+        if !sameURL { backup.books[0].bookUrl = "https://other.example/book" }
+        backup.books[0].durChapterTime = 200
+        #expect(local.merging(backup).books[0].remark == "本机备注")
+        backup.books[0].remark = "旧设备的备注"
+        #expect(local.merging(backup).books[0].remark == "本机备注")
+        local.books[0].durChapterTime = 300
+        local.books[0].remark = " \n"
+        let restored = local.merging(backup)
+        #expect(restored.books.map(\.id) == local.books.map(\.id))
+        #expect(restored.books[0].remark == "旧设备的备注")
+        #expect(restored.merging(backup) == restored)
     }
 
     @Test func restoreRetainsNewerProgressAndExistingAlternateSource() {

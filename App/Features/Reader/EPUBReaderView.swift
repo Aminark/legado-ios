@@ -42,7 +42,16 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
     @Published private(set) var location: Locator?
     @Published private(set) var returnLocation: Locator?
     private var isJumping = false
-    @Published private(set) var currentChapter: BookChapter?
+    @Published private(set) var currentChapter: BookChapter? {
+        willSet {
+            // Readium can resolve a new section within the same spine resource
+            // after the initial location callback.
+            if let currentChapter, currentChapter.index != newValue?.index {
+                onChapterWillChange?(currentChapter)
+            }
+        }
+    }
+    var onChapterWillChange: ((BookChapter) -> Void)?
     private var visibleChapterTask: Task<Void, Never>?
     @Published private(set) var tableOfContents: [TOCEntry] = []
     @Published private(set) var errorMessage: String?
@@ -129,7 +138,11 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
             )
             controller.delegate = self
             controller.view.accessibilityIdentifier = "reader.epub"
-            let adapter = DirectionalNavigationAdapter()
+            // Keep Readium's edge taps. Route keys through the shared reader
+            // bridge so its focus checks and the paging preference also apply.
+            let adapter = DirectionalNavigationAdapter(
+                keyboardPolicy: .init(handleArrowKeys: false, handleSpaceKey: false)
+            )
             adapter.bind(to: controller)
             navigationAdapter = adapter
             var entries: [TOCEntry] = []
@@ -287,6 +300,9 @@ struct EPUBReaderView: View {
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var activity: ReadingActivityModel
     @StateObject private var model: EPUBReaderModel
+    @StateObject private var hardwareInput = ReaderPageInput()
+    @AppStorage("readerHardwarePaging") private var hardwarePaging = true
+    @State private var readerVisible = false
     private var readingPalette = ReadingPalettePreference()
     @State private var showsTOC = false
     @State private var showsSettings = false
@@ -298,6 +314,7 @@ struct EPUBReaderView: View {
     @State private var sliderProgress = 0.0
     @State private var previewProgress: Double?
     @State private var saveTask: Task<Void, Never>?
+    @AppStorage("enableReadRecord") private var enableReadRecord = true
     @AppStorage("epubFontScale") private var fontScale = 1.0
     @AppStorage("epubScroll") private var scroll = false
     @AppStorage("epubPublisherStyles") private var publisherStyles = true
@@ -372,6 +389,33 @@ struct EPUBReaderView: View {
         )
     }
 
+    private var hardwarePagingActive: Bool {
+        hardwarePaging && readerVisible && scenePhase == .active &&
+            !showsTOC && !showsSettings && !showsBookmarks && model.errorMessage == nil &&
+            !switchingToText && textPositionTask == nil && previewProgress == nil
+    }
+
+    private func hardwareControls(for navigator: EPUBNavigatorViewController) -> some View {
+        ReaderHardwareInputView(
+            input: hardwareInput, isActive: hardwarePagingActive,
+            reversedHorizontal: navigator.presentation.readingProgression == .rtl
+        )
+        .frame(width: 1, height: 1)
+        .onAppear {
+            hardwareInput.turn = { [weak navigator] direction in
+                Task { @MainActor [weak navigator] in
+                    if direction > 0 { _ = await navigator?.goForward() }
+                    else { _ = await navigator?.goBackward() }
+                }
+            }
+            readerVisible = true
+        }
+        .onDisappear {
+            readerVisible = false
+            hardwareInput.turn = nil
+        }
+    }
+
     var body: some View {
         ZStack {
             pageCanvasBackground.ignoresSafeArea()
@@ -382,6 +426,7 @@ struct EPUBReaderView: View {
                     // or clips bottom lines.
                     EPUBNavigatorHost(navigator: navigator)
                         .ignoresSafeArea(edges: .horizontal)
+                        .background { hardwareControls(for: navigator) }
                 } else if let error = model.errorMessage {
                     VStack(spacing: 16) {
                         Text("无法打开 EPUB").font(.headline)
@@ -428,13 +473,14 @@ struct EPUBReaderView: View {
                     await library.updateProgress(for: model.book, chapter: chapter, epubLocation: try? locator.jsonString())
                 }
             }
-            activity.beginReading(model.book)
+            updateReadingActivity(active: scenePhase == .active)
             if model.navigator == nil { await model.open(preferences: preferences) }
         }
         .onChange(of: preferences) { model.apply($0) }
+        .onChange(of: enableReadRecord) { _ in updateReadingActivity(active: scenePhase == .active) }
         .onChange(of: scenePhase) { phase in
-            if phase != .active { saveProgress(); Task { await activity.endReading(model.book) } }
-            else { activity.beginReading(model.book) }
+            if phase != .active { saveProgress() }
+            updateReadingActivity(active: phase == .active)
         }
         .onDisappear {
             textPositionTask?.cancel()
@@ -443,7 +489,7 @@ struct EPUBReaderView: View {
             model.onLocationChanged = nil
             if !switchingToText {
                 saveProgress()
-                Task { await activity.endReading(model.book) }
+                updateReadingActivity(active: false)
             }
         }
         .fullScreenCover(isPresented: $showsTOC) { tocSheet }
@@ -454,12 +500,32 @@ struct EPUBReaderView: View {
         } message: { Text(model.errorMessage ?? "") }
     }
 
+    private func updateReadingActivity(active: Bool) {
+        model.onChapterWillChange = nil
+        if !enableReadRecord {
+            activity.cancelReading(model.book)
+        } else if active {
+            activity.beginReading(model.book)
+            model.onChapterWillChange = { [activity, book = model.book] chapter in
+                Task { [now = Date()] in
+                    await activity.checkpoint(book, chapterIndex: chapter.index, chapterTitle: chapter.title, now: now)
+                }
+            }
+        } else {
+            Task { [activity, book = model.book, chapter = model.currentChapter, now = Date()] in
+                await activity.endReading(book, chapterIndex: chapter?.index, chapterTitle: chapter?.title, now: now)
+            }
+        }
+    }
+
     private func switchToTextMode(autoStartSpeech: Bool) {
         guard !switchingToText, textPositionTask == nil else { return }
         textPositionTask = Task {
             let position = await model.textReaderPosition()
             guard !Task.isCancelled else { return }
             switchingToText = true
+            if let chapter = model.currentChapter { model.onChapterWillChange?(chapter) }
+            model.onChapterWillChange = nil
             model.onLocationChanged = nil
             saveTask?.cancel()
             onReadText(position.index, position.progression, autoStartSpeech)

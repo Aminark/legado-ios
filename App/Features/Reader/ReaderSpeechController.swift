@@ -253,6 +253,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         remoteCommandTargets.removeAll()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         audioSessionActive = false
+        ReaderAudioFocus.release(self)
     }
 
     func beginContinuation() {
@@ -418,6 +419,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func activateAudioSession() {
+        ReaderAudioFocus.claim(self)
         if notificationTokens.isEmpty {
             observeAudioSession()
         }
@@ -710,7 +712,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func updateNowPlaying() {
-        guard !preview else { return }
+        guard audioSessionActive, !preview else { return }
         guard isSpeaking || isPaused else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return

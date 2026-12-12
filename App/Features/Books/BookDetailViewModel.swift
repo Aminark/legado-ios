@@ -13,16 +13,17 @@ final class BookDetailViewModel: ObservableObject {
     @Published private(set) var state: State = .idle
     @Published private(set) var book: Book {
         didSet {
-            if book.intro != oldValue.intro {
-                cleanedIntro = Self.cleanIntro(book.intro)
+            if book.displayIntro != oldValue.displayIntro {
+                introContent = Self.parseIntro(book.displayIntro)
             }
         }
     }
-    @Published private(set) var cleanedIntro: String?
+    @Published private(set) var introContent: BookIntroContent?
     @Published private(set) var chapters: [BookChapter] = []
     @Published private(set) var diagnostics: [RuleDiagnostic] = []
     @Published private(set) var isCaching = false
     @Published private(set) var cacheCompleted = 0
+    @Published private(set) var cacheFailed = 0
     @Published private(set) var cacheTotal = 0
 
     @Published private(set) var source: BookSource
@@ -44,6 +45,7 @@ final class BookDetailViewModel: ObservableObject {
         source: BookSource,
         service: NetworkBookService = .init(),
         chapterRepository: any BookChapterRepository = AppBookChapterRepository.live(),
+        chapterCache: ChapterContentCache = .live(),
         sourceSwitchService: BookSourceSwitchService? = nil
     ) {
         self.searchBook = searchBook
@@ -51,7 +53,7 @@ final class BookDetailViewModel: ObservableObject {
         self.service = service
         let chapters = chapterRepository
         updateCoordinator = BookUpdateCoordinator(repository: chapters, loader: service)
-        contentCoordinator = ChapterContentCoordinator(loader: service)
+        contentCoordinator = ChapterContentCoordinator(loader: service, cache: chapterCache)
         self.sourceSwitchService = sourceSwitchService ?? BookSourceSwitchService(
             detailLoader: service,
             chapterLoader: service,
@@ -68,13 +70,13 @@ final class BookDetailViewModel: ObservableObject {
         book.intro = searchBook.intro
         book.kind = searchBook.kind
         self.book = book
-        cleanedIntro = Self.cleanIntro(book.intro)
+        introContent = Self.parseIntro(book.displayIntro)
     }
 
     init(book: Book, source: BookSource, service: NetworkBookService = .init()) {
         searchBook = nil
         self.book = book
-        cleanedIntro = Self.cleanIntro(book.intro)
+        introContent = Self.parseIntro(book.displayIntro)
         self.source = source
         self.service = service
         let chapters = AppBookChapterRepository.live()
@@ -90,7 +92,7 @@ final class BookDetailViewModel: ObservableObject {
     init(demoBook: Book, source: BookSource, chapters: [BookChapter]) {
         searchBook = nil
         book = demoBook
-        cleanedIntro = Self.cleanIntro(demoBook.intro)
+        introContent = Self.parseIntro(demoBook.displayIntro)
         self.source = source
         service = .init()
         updateCoordinator = .init()
@@ -103,8 +105,13 @@ final class BookDetailViewModel: ObservableObject {
         cacheTotal = chapters.filter { !$0.isVolume }.count
     }
 
-    private static func cleanIntro(_ intro: String?) -> String? {
-        MetadataTextSanitizer().clean(intro)
+    private static func parseIntro(_ intro: String?) -> BookIntroContent? {
+        guard let intro else { return nil }
+        let content = BookIntroContent.parse(intro)
+        switch content {
+        case .plain(""), .html(""), .web(html: ""), .markdown(""): return nil
+        default: return content
+        }
     }
 
     func load(in library: BookLibraryModel, sources: [BookSource], forceRefresh: Bool = false) async {
@@ -252,6 +259,9 @@ final class BookDetailViewModel: ObservableObject {
         cacheTask?.cancel()
         cacheTask = nil
         isCaching = false
+        cacheCompleted = 0
+        cacheFailed = 0
+        cacheTotal = 0
     }
 
     func applySourceSwitch(_ report: BookSourceSwitchReport, source: BookSource) {
@@ -290,6 +300,7 @@ final class BookDetailViewModel: ObservableObject {
               let stored = books.first(where: { $0.bookUrl == (switchedShelfURL ?? book.bookUrl) }),
               stored.bookUrl != book.bookUrl || stored.origin != book.origin,
               let source = sources.first(where: { $0.id == stored.origin }) else { return }
+        cancelCaching()
         switchedShelfURL = nil
         book = stored
         self.source = source
@@ -306,6 +317,7 @@ final class BookDetailViewModel: ObservableObject {
         book.customTag = stored.customTag
         book.customCoverUrl = stored.customCoverUrl
         book.customIntro = stored.customIntro
+        book.remark = stored.remark
         book.canUpdate = stored.canUpdate
         book.readConfig = stored.readConfig
         book.syncTime = stored.syncTime
@@ -347,7 +359,6 @@ final class BookDetailViewModel: ObservableObject {
         guard !jobs.isEmpty else { return }
 
         isCaching = true
-        cacheCompleted = 0
         cacheTotal = jobs.count
         let coordinator = contentCoordinator
         let currentBook = book
@@ -361,21 +372,25 @@ final class BookDetailViewModel: ObservableObject {
                     next += 1
                     group.addTask {
                         guard !Task.isCancelled else { return false }
-                        return await coordinator.prefetch(
+                        let result = await coordinator.load(
                             book: currentBook,
                             chapter: job.chapter,
                             source: currentSource,
                             nextChapterURL: job.nextChapterURL
                         )
+                        // Both cache hits and successful writes have a stamp.
+                        // Downloaded text alone may be partial or fail to save.
+                        return result.stamp != nil
                     }
                 }
                 for _ in 0..<min(3, jobs.count) { enqueue() }
-                while await group.next() != nil {
+                while let cached = await group.next() {
                     guard !Task.isCancelled else {
                         group.cancelAll()
                         break
                     }
-                    self?.cacheCompleted += 1
+                    if cached { self?.cacheCompleted += 1 }
+                    else { self?.cacheFailed += 1 }
                     enqueue()
                 }
             }

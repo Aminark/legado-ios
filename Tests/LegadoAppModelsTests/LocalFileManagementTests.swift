@@ -5,6 +5,59 @@ import LegadoCore
 
 @MainActor
 struct LocalFileManagementTests {
+    @Test func failedInitialLoadCannotReplaceUnreadShelfWithImportedBook() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("新书.txt")
+        try Data("第一章\n正文".utf8).write(to: input)
+        let shelfFile = root.appendingPathComponent("books.json")
+        let unreadable = Data("incomplete backup".utf8)
+        try unreadable.write(to: shelfFile)
+        let repository = FileBookRepository(fileURL: shelfFile)
+        let model = BookLibraryModel(repository: repository, localDirectory: root.appendingPathComponent("managed"),
+                                     chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        #expect(model.errorMessage != nil)
+
+        await model.importLocalFiles([input])
+
+        #expect(model.errorMessage != nil)
+        #expect(model.books.isEmpty)
+        #expect(try Data(contentsOf: shelfFile) == unreadable)
+        #expect(try await model.localFiles.list().isEmpty)
+
+        let previous = Book(bookUrl: "old", name: "原书")
+        try await repository.save([previous])
+        await model.importLocalFiles([input])
+        #expect(model.errorMessage == nil)
+        #expect(try await repository.load().map(\.name) == ["原书", "新书"])
+    }
+
+    @Test func missingShelfFileKeepsItsIdentityWhenImportingOrRenamingAnotherBook() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let managed = root.appendingPathComponent("managed", isDirectory: true)
+        let source = root.appendingPathComponent("同名.txt")
+        try Data("第一章\n新书内容".utf8).write(to: source)
+        let missing = managed.appendingPathComponent("同名.txt")
+        let old = Book(bookUrl: missing.absoluteString, name: "丢失的旧书", origin: "local")
+        let repository = InMemoryBookRepository(books: [old])
+        let model = BookLibraryModel(repository: repository, localDirectory: managed,
+                                     chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+
+        await model.importLocalFiles([source])
+
+        let copy = managed.appendingPathComponent("同名 (2).txt")
+        #expect(model.books.map(\.bookUrl) == [old.bookUrl, copy.absoluteString])
+        #expect(!FileManager.default.fileExists(atPath: missing.path))
+        await #expect(throws: LocalFileError.alreadyExists) { try await model.renameLocalFile(at: copy, to: "同名") }
+        #expect(await repository.load().map(\.bookUrl) == [old.bookUrl, copy.absoluteString])
+        #expect(try Data(contentsOf: copy) == Data(contentsOf: source))
+    }
+
     @Test func localImportUsesLatestManagedTocRulesAndPersistsTheSelection() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

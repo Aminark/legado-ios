@@ -445,7 +445,7 @@ public struct RuleEngine: Sendable {
         do {
             // A discovery script produces URL templates for a subsequent request.
             // Interpreting their braces inside the JavaScript string changes its source.
-            let rendered = execution.isGeneratingExploreKinds
+            let rendered = execution.explore.map { $0.mode != .request } == true
                 ? (rule: pipeline.script, context: execution, captureLiteral: false)
                 : try renderDynamicRule(pipeline.script, result: scriptInput, context: execution)
             let result = try javaScript.evaluate(

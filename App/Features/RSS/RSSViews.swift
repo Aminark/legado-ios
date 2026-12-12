@@ -48,7 +48,9 @@ struct RSSHomeView: View {
             if case .failure(let error) = result { library.errorMessage = error.localizedDescription }
         })
         let sheets = AnyView(importing
-            .sheet(isPresented: $showsTextImport) { RSSImportSheet() }
+            .sheet(isPresented: $showsTextImport) {
+                RuleTextImportSheet(title: "导入RSS源") { await library.importText($0, reportError: false) }
+            }
             .sheet(item: $editingStar) { value in
                 RSSStarEditSheet(star: value, save: { updated in
                     Task { await library.saveStar(updated) }
@@ -89,7 +91,7 @@ struct RSSHomeView: View {
     private var sourceList: some View {
         List {
             if filteredSources.isEmpty {
-                ReadingUnavailableView("还没有RSS源", systemImage: "dot.radiowaves.left.and.right", description: Text("从文件、URL或剪贴板导入 RSS 源。"))
+                ReadingUnavailableView("还没有RSS源", systemImage: "dot.radiowaves.left.and.right", description: Text("支持 JSON、URL 或阅读口令"))
             }
             ForEach(filteredSources) { source in
                 NavigationLink { RSSSourceDestinationView(sourceURL: source.sourceUrl) } label: {
@@ -613,22 +615,6 @@ private final class RSSSpeechController: NSObject, ObservableObject, AVSpeechSyn
     func stop() { synthesizer.stopSpeaking(at: .immediate); isSpeaking = false }
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { Task { @MainActor in self.isSpeaking = false } }
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { Task { @MainActor in self.isSpeaking = false } }
-}
-
-private struct RSSImportSheet: View {
-    @EnvironmentObject private var library: RSSLibraryModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var text = ""
-    var body: some View {
-        ReadingNavigationStack {
-            TextEditor(text: $text).font(.system(.body, design: .monospaced)).padding()
-                .navigationTitle("导入RSS源")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                    ToolbarItem(placement: .confirmationAction) { Button("导入") { Task { await library.importText(text); dismiss() } }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
-                }
-        }
-    }
 }
 
 private struct RSSExportDocument: FileDocument {

@@ -21,6 +21,7 @@ final class ReplaceRuleLibraryModel: ObservableObject {
     private var saveTask: Task<Result<Void, Error>, Never>?
     private var saveGeneration = 0
     private var persistedRules: [ReplaceRule] = []
+    private var hasLoadedRules = false
 
     init(repository: any ReplaceRuleRepository) { self.repository = repository }
 
@@ -37,12 +38,23 @@ final class ReplaceRuleLibraryModel: ObservableObject {
     }
 
     func load() async {
-        do { rules = try await repository.load(); persistedRules = rules }
+        do { try await loadRules(force: true) }
         catch { notice = .init(kind: .error, title: "净化规则读取失败", detail: error.localizedDescription) }
+    }
+
+    private func loadRules(force: Bool = false) async throws {
+        guard force || !hasLoadedRules else { return }
+        let generation = saveGeneration
+        let loaded = try await repository.load()
+        guard generation == saveGeneration, saveTask == nil else { return }
+        rules = loaded
+        persistedRules = loaded
+        hasLoadedRules = true
     }
 
     func importFiles(_ urls: [URL]) async {
         do {
+            try await loadRules()
             var updated = rules
             var count = 0
             for url in urls {
@@ -61,22 +73,19 @@ final class ReplaceRuleLibraryModel: ObservableObject {
 
     func importRemoteURL(_ value: String) async { await importText(value) }
 
-    func importText(_ value: String) async {
+    @discardableResult
+    func importText(_ value: String, report: Bool = true) async -> Notice {
+        let result: Notice
         do {
             let input = try RuleImportInput.parse(value, kind: "replaceRule")
-            let data: Data
-            switch input {
-            case .json(let value): data = Data(value.utf8)
-            case .remote:
-                let (body, response) = try await URLSessionHTTPTransport.shared.download(for: input.request()!)
-                if let response = response as? HTTPURLResponse, !(200...299).contains(response.statusCode) { throw URLError(.badServerResponse) }
-                data = body
-            }
-            let incoming = try importer.decode(data)
+            let incoming = try importer.decode(await input.documentData())
+            try await loadRules()
             let updated = importer.merge(incoming, into: rules)
             try await saveRules(updated)
-            notice = .init(kind: .success, title: "净化规则已导入", detail: "本次读取 \(incoming.count) 条，当前共 \(rules.count) 条。")
-        } catch { notice = .init(kind: .error, title: "净化规则导入失败", detail: error.localizedDescription) }
+            result = .init(kind: .success, title: "净化规则已导入", detail: "本次读取 \(incoming.count) 条，当前共 \(rules.count) 条。")
+        } catch { result = .init(kind: .error, title: "净化规则导入失败", detail: error.localizedDescription) }
+        if report { notice = result }
+        return result
     }
 
     func newRule(copying original: ReplaceRule? = nil) -> ReplaceRule {
@@ -93,20 +102,27 @@ final class ReplaceRuleLibraryModel: ObservableObject {
     func save(_ rule: ReplaceRule) async -> Bool {
         do { try ReplaceRuleValidator.validate(rule) }
         catch { notice = .init(kind: .error, title: "规则无效", detail: error.localizedDescription); return false }
+        do { try await loadRules() }
+        catch { notice = .init(kind: .error, title: "净化规则读取失败", detail: error.localizedDescription); return false }
         return await persist(importer.merge([rule], into: rules))
     }
 
     func move(from offsets: IndexSet, to destination: Int) async {
+        guard !offsets.isEmpty, offsets.allSatisfy(rules.indices.contains), (0...rules.count).contains(destination) else { return }
         var updated = rules
         updated.move(fromOffsets: offsets, toOffset: destination)
         for index in updated.indices { updated[index].sortOrder = index }
         await persist(updated)
     }
 
-    func remove(id: Int64) async { await persist(rules.filter { $0.id != id }) }
+    func remove(id: Int64) async {
+        guard rules.contains(where: { $0.id == id }) else { return }
+        await persist(rules.filter { $0.id != id })
+    }
 
     func applySilentSubscription(_ data: Data) async throws {
         let incoming = try importer.decode(data)
+        try await loadRules()
         let changed = incoming.filter { value in
             guard let old = rules.first(where: { $0.id == value.id }) else { return true }
             return old.pattern != value.pattern || old.replacement != value.replacement
@@ -124,6 +140,7 @@ final class ReplaceRuleLibraryModel: ObservableObject {
     }
 
     func remove(at offsets: IndexSet) async {
+        guard !offsets.isEmpty, offsets.allSatisfy(rules.indices.contains) else { return }
         var updated = rules
         updated.remove(atOffsets: offsets)
         await persist(updated)

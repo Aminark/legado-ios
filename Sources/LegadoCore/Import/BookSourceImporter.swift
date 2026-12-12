@@ -11,6 +11,7 @@ public enum DuplicatePolicy: Sendable {
 public enum BookSourceImportError: Error, Equatable, LocalizedError {
     case emptyDocument
     case invalidDocument(String)
+    case invalidShibboleth(String)
     case invalidSources([BookSourceIssue])
     case duplicate(String)
 
@@ -20,6 +21,8 @@ public enum BookSourceImportError: Error, Equatable, LocalizedError {
             return "导入内容为空"
         case .invalidDocument(let detail):
             return "无法解析书源 JSON：\(detail)"
+        case .invalidShibboleth(let message):
+            return message
         case .invalidSources(let issues):
             return issues.map(\.message).joined(separator: "；")
         case .duplicate(let url):
@@ -107,7 +110,9 @@ public struct BookSourceImporter: Sendable {
 
     public func normalizedData(_ data: Data) throws -> Data {
         guard data.count <= Self.maximumDocumentBytes else { throw BookSourceImportError.invalidDocument("书源文件超过 50 MB") }
-        let cleaned = decodeText(stripUTF8BOM(decompressIfGzip(data)))
+        // Decoding UTF-16 with explicit byte order preserves its BOM as U+FEFF.
+        // Strip it after transcoding so the preview receives plain UTF-8 JSON.
+        let cleaned = stripUTF8BOM(decodeText(decompressIfGzip(data)))
         guard cleaned.count <= Self.maximumDocumentBytes else { throw BookSourceImportError.invalidDocument("解压后书源超过 50 MB") }
         guard !String(decoding: cleaned, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw BookSourceImportError.emptyDocument

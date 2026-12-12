@@ -3,6 +3,16 @@ import Testing
 @testable import LegadoCore
 
 struct ReplaceRuleRepositoryTests {
+    @Test func rulesWithoutIdentifiersSurviveBatchImportAndRepeatedImports() throws {
+        let data = Data(#"[{"name":"去广告","pattern":"ad"},{"name":"去空行","pattern":"blank"}]"#.utf8)
+        let importer = ReplaceRuleImporter()
+        let rules = try importer.decode(data)
+        let merged = importer.merge(rules, into: [])
+        #expect(merged.map(\.name) == ["去广告", "去空行"])
+        let reordered = Data(#"[{"pattern":"blank","name":"去空行"},{"pattern":"ad","name":"去广告"}]"#.utf8)
+        #expect(try importer.merge(importer.decode(reordered), into: merged) == merged)
+    }
+
     @Test func decodesOrderFieldAndDefaults() throws {
         let data = Data(#"{"id":9,"name":"广告","pattern":"ad","replacement":"","order":12}"#.utf8)
         let rule = try #require(ReplaceRuleImporter().decode(data).first)

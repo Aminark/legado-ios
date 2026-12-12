@@ -61,7 +61,7 @@ struct ContentWebViewTests {
         #expect(request.value(forHTTPHeaderField: "X-Token") == "token")
     }
 
-    @Test func syntheticVolumeReturnsTagWithoutNetworkAndAudioFailureIsExplicit() async {
+    @Test func syntheticVolumeAndDirectAudioSkipNetworkRequests() async {
         let sourceID = "https://content-web.test"
         var source = BookSource(bookSourceUrl: sourceID, bookSourceName: "正文网页")
         let book = Book(bookUrl: sourceID + "/book", name: "书", origin: source.id)
@@ -74,9 +74,10 @@ struct ContentWebViewTests {
         #expect(result.diagnostics.isEmpty)
         #expect(await transport.requests.isEmpty)
         source.bookSourceType = 1
-        volume.isVolume = false
-        let audio = await service.loadContent(book: book, chapter: volume, source: source)
-        #expect(audio.content.isEmpty)
-        #expect(audio.diagnostics.contains { $0.code == "content.media_unsupported" })
+        let chapter = BookChapter(url: sourceID + "/1.m4a", title: "第一集", bookUrl: book.bookUrl, index: 1)
+        let audio = await service.loadContent(book: book, chapter: chapter, source: source)
+        #expect(audio.content == chapter.url)
+        #expect(audio.diagnostics.isEmpty)
+        #expect(await transport.requests.isEmpty)
     }
 }

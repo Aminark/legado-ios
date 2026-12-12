@@ -1,14 +1,26 @@
 import Foundation
 
 public struct ExploreKind: Codable, Hashable, Identifiable, Sendable {
+    public enum ControlKind: String, Sendable {
+        case url, groupHeader, text, button, toggle, select
+    }
+
     public var title: String
     public var url: String?
     public var type: String
     public var action: String?
     public var chars: [String?]?
     public var defaultValue: String?
+    public var viewName: String?
 
-    public var id: String { "\(title)\u{0}\(url ?? "")" }
+    public var id: String { "\(type)\u{0}\(title)\u{0}\(url ?? "")" }
+
+    public var controlKind: ControlKind {
+        if let control = ControlKind(rawValue: type.lowercased()), control != .url { return control }
+        return navigableURL == nil ? .groupHeader : .url
+    }
+
+    public var options: [String] { chars?.compactMap { $0 } ?? [] }
 
     public var navigableURL: String? {
         guard type.caseInsensitiveCompare("url") == .orderedSame,
@@ -18,7 +30,7 @@ public struct ExploreKind: Codable, Hashable, Identifiable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case title, url, type, action, chars
+        case title, url, type, action, chars, viewName
         case defaultValue = "default"
     }
 
@@ -28,7 +40,8 @@ public struct ExploreKind: Codable, Hashable, Identifiable, Sendable {
         type: String = "url",
         action: String? = nil,
         chars: [String?]? = nil,
-        defaultValue: String? = nil
+        defaultValue: String? = nil,
+        viewName: String? = nil
     ) {
         self.title = title
         self.url = url
@@ -36,6 +49,7 @@ public struct ExploreKind: Codable, Hashable, Identifiable, Sendable {
         self.action = action
         self.chars = chars
         self.defaultValue = defaultValue
+        self.viewName = viewName
     }
 
     public init(from decoder: Decoder) throws {
@@ -45,6 +59,7 @@ public struct ExploreKind: Codable, Hashable, Identifiable, Sendable {
         type = values.lossyString(forKey: .type) ?? "url"
         action = values.lossyString(forKey: .action)
         defaultValue = values.lossyString(forKey: .defaultValue)
+        viewName = values.lossyString(forKey: .viewName)
         if let decoded = try? values.decodeIfPresent([JSONValue].self, forKey: .chars) {
             chars = decoded.map { value in
                 if case .null = value { return nil }
@@ -56,6 +71,13 @@ public struct ExploreKind: Codable, Hashable, Identifiable, Sendable {
             chars = nil
         }
     }
+}
+
+public struct ExploreActionResult: Sendable {
+    public var infoMap: [String: String]
+    public var shouldRefreshExplore = false
+    public var toastMessage: String?
+    public var diagnostics: [RuleDiagnostic] = []
 }
 
 private extension KeyedDecodingContainer where Key == ExploreKind.CodingKeys {
@@ -74,9 +96,11 @@ private extension KeyedDecodingContainer where Key == ExploreKind.CodingKeys {
 public struct ExploreKindsReport: Sendable {
     public var kinds: [ExploreKind]
     public var diagnostics: [RuleDiagnostic]
+    public var infoMap: [String: String]
 
-    public init(kinds: [ExploreKind] = [], diagnostics: [RuleDiagnostic] = []) {
+    public init(kinds: [ExploreKind] = [], diagnostics: [RuleDiagnostic] = [], infoMap: [String: String] = [:]) {
         self.kinds = kinds
         self.diagnostics = diagnostics
+        self.infoMap = infoMap
     }
 }

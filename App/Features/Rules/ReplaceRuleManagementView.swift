@@ -111,7 +111,7 @@ private struct ReplaceRuleTextImportView: View {
     var body: some View {
         ReadingNavigationStack {
             VStack(alignment: .leading, spacing: 12) {
-                Text("粘贴净化规则 JSON、HTTP(S) 链接或 Legado 净化规则深链。").font(.footnote).foregroundStyle(.secondary)
+                Text("支持 JSON、URL 或阅读口令，也可粘贴 Legado 净化规则深链。").font(.footnote).foregroundStyle(.secondary)
                 SyntaxCodeEditor(text: $value, language: .json)
             }.padding()
             .navigationTitle("导入净化规则").navigationBarTitleDisplayMode(.inline)

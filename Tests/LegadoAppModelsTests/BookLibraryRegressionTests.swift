@@ -17,6 +17,71 @@ struct BookLibraryRegressionTests {
         return (book, chapters)
     }
 
+    @Test func addingBookBeforeInitialLoadPreservesExistingShelfAndDirectory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try LegadoDatabase(url: root.appendingPathComponent("books.sqlite3"))
+        let shelf = SQLiteBookRepository(database: db)
+        let directory = SQLiteBookChapterRepository(database: db)
+        let (original, chapters) = fixture()
+        try await shelf.save([original])
+        try await directory.save(chapters, bookURL: original.bookUrl)
+        let model = BookLibraryModel(repository: shelf, chapterRepository: directory)
+        let incoming = Book(bookUrl: "new", name: "新书", origin: source.id)
+
+        #expect(await model.addOrUpdate(incoming))
+
+        #expect(model.books.map(\.bookUrl) == [original.bookUrl, incoming.bookUrl])
+        #expect(try await shelf.load() == model.books)
+        #expect(try await directory.load(bookURL: original.bookUrl) == chapters)
+    }
+
+    @Test func simultaneousInitialAdditionsKeepEveryBook() async {
+        let (original, _) = fixture()
+        let shelf = InMemoryBookRepository(books: [original])
+        let model = BookLibraryModel(repository: shelf, chapterRepository: InMemoryBookChapterRepository())
+        let first = Book(bookUrl: "first", name: "第一本")
+        let second = Book(bookUrl: "second", name: "第二本")
+        let additions = [first, second].map { book in Task { await model.addOrUpdate(book) } }
+        for addition in additions { #expect(await addition.value) }
+        #expect(Set(model.books.map(\.bookUrl)) == [original.bookUrl, first.bookUrl, second.bookUrl])
+        #expect(await shelf.load() == model.books)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["rename", "delete", "import"])
+    func failedFileMutationCannotLeakIntoNextShelfWrite(operation: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let managed = root.appendingPathComponent("managed", isDirectory: true)
+        try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = (operation == "import" ? root : managed).appendingPathComponent("书.txt")
+        try Data("第一章\n正文内容".utf8).write(to: input)
+        let local = try LocalBookService().openTextFile(at: input).book
+        let original = operation == "import" ? [] : [local]
+        let shelf = SuspendedFailOnceBookRepository(books: original)
+        let model = BookLibraryModel(repository: shelf, localDirectory: managed, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        let change = Task {
+            switch operation {
+            case "rename": try? await model.renameLocalFile(at: input, to: "新名")
+            case "delete": try? await model.deleteLocalFile(at: input)
+            default: await model.importLocalFiles([input])
+            }
+        }
+        await shelf.waitForSave()
+        let other = Book(bookUrl: "other", name: "另一本")
+        var adding = false
+        let add = Task { adding = true; return await model.addOrUpdate(other) }
+        while !adding { await Task.yield() }
+        await shelf.finishSave()
+        await change.value
+        #expect(await add.value)
+        #expect(model.books == original + [other])
+        #expect(await shelf.load() == model.books)
+        let fileURLs = try await model.localFiles.list().map(\.url.absoluteString)
+        #expect(fileURLs == original.map(\.bookUrl))
+    }
+
     @Test func delayedProgressFromPreviousSourceCannotOverwriteSameURLReplacement() async {
         let (original, chapters) = fixture()
         var replacement = original
@@ -65,6 +130,65 @@ struct BookLibraryRegressionTests {
         #expect(await model.setCustomCover("cover", for: book) == false)
         #expect(model.errorMessage != nil)
         #expect(model.books == [book])
+    }
+
+    @Test func remarkPersistsOnlyTheEditedFieldAndClearsWhitespace() async {
+        let (snapshot, chapters) = fixture()
+        let repository = InMemoryBookRepository(books: [snapshot])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        await model.updateProgress(for: snapshot, chapter: chapters[1], position: 42)
+        var expected = model.books[0]
+        expected.remark = "重读序章\n留意伏笔"
+        #expect(await model.updateRemark(" \n重读序章\n留意伏笔\t ", for: snapshot))
+        await model.load()
+        #expect(model.books == [expected])
+        #expect(await model.addOrUpdate(snapshot, chapters: chapters))
+        #expect(await repository.load() == [expected])
+
+        #expect(await model.updateRemark(" \t\n ", for: snapshot))
+        #expect(model.books.first?.remark == nil)
+        #expect(await model.addOrUpdate(expected))
+        expected.remark = nil
+        #expect(await repository.load() == [expected])
+        #expect(await model.updateRemark("新备注", for: snapshot))
+        #expect(await model.updateRemark(nil, for: snapshot))
+        #expect(await repository.load() == [expected])
+    }
+
+    @Test func remarkRejectsStaleSourceAndRestoresPreviousValueOnFailure() async {
+        var book = fixture().0
+        book.remark = "已保存"
+        let repository = FailingBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository)
+        await model.load()
+        var stale = book
+        stale.origin = "old"
+        #expect(await model.updateRemark("过期", for: stale) == false)
+        #expect(await model.updateRemark("未入架", for: Book(bookUrl: "other", name: "预览")) == false)
+        #expect(model.errorMessage == nil)
+        #expect(await model.updateRemark("修改", for: book) == false)
+        #expect(model.errorMessage != nil)
+        #expect(model.books == [book])
+        #expect(await repository.load() == [book])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func failedRemarkCannotLeakIntoConcurrentShelfWrite() async {
+        let (book, _) = fixture()
+        let repository = SuspendedFailOnceBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository)
+        await model.load()
+        let edit = Task { await model.updateRemark("保存失败", for: book) }
+        await repository.waitForSave()
+        var groupStarted = false
+        let group = Task { groupStarted = true; await model.setBook(book, groupIDs: [4]) }
+        while !groupStarted { await Task.yield() }
+        await repository.finishSave()
+        #expect(await edit.value == false)
+        await group.value
+        #expect(model.books.first?.remark == nil)
+        #expect(model.books.first?.group == 4)
+        #expect(await repository.load() == model.books)
     }
 
     @Test func customCoverPersistsAcrossReloadAndCanBeRestoredToSourceCover() async throws {
@@ -154,6 +278,80 @@ struct BookLibraryRegressionTests {
         #expect(model.books.first?.readConfig?.ttsEngine == "saved-engine")
         #expect(model.books.first?.readConfig?.reSegment == true)
         #expect(await repository.load() == model.books)
+    }
+
+    @Test func audioSettingsAndMillisecondProgressSurviveShelfReloadPerBook() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try LegadoDatabase(url: root.appendingPathComponent("books.sqlite3"))
+        let repository = SQLiteBookRepository(database: database)
+        let directory = SQLiteBookChapterRepository(database: database)
+        var (book, chapters) = fixture()
+        book.type = 1
+        var other = Book(bookUrl: book.bookUrl + "/other", name: "另一本", origin: book.origin)
+        other.type = 1
+        try await repository.save([book, other])
+        let model = BookLibraryModel(repository: repository, chapterRepository: directory)
+        await model.load()
+
+        var settings = model.audioConfig(for: book)
+        settings.playSpeed = 1.75
+        settings.playMode = AudioPlayMode.listLoop.rawValue
+        #expect(await model.saveAudioConfig(settings, for: book))
+        await model.updateProgress(for: book, chapter: chapters[1], position: 83_456)
+        settings.openCredits = 25
+        settings.closeCredits = 12
+        #expect(await model.saveAudioConfig(settings, for: book))
+
+        let restored = BookLibraryModel(repository: repository, chapterRepository: directory)
+        await restored.load()
+        let current = try #require(restored.books.first)
+        let config = try #require(current.readConfig)
+        #expect(config.playSpeed == 1.75)
+        #expect(config.playMode == AudioPlayMode.listLoop.rawValue)
+        #expect(config.openCredits == 25)
+        #expect(config.closeCredits == 12)
+        #expect(current.durChapterIndex == chapters[1].index)
+        #expect(current.durChapterTitle == chapters[1].title)
+        #expect(current.durChapterPos == 83_456)
+        #expect(restored.books.last == other)
+    }
+
+    @Test func audioPreviewRemembersSettingsUntilAddedToShelf() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let repository = InMemoryBookRepository()
+        let directory = InMemoryBookChapterRepository()
+        var (book, chapters) = fixture()
+        book.type = 1
+        book.readConfig = BookReadConfig()
+        book.readConfig?.reverseToc = true
+        let model = BookLibraryModel(repository: repository, chapterRepository: directory, progressDefaults: defaults)
+        await model.load()
+        var settings = BookReadConfig()
+        settings.playSpeed = 1.25
+        settings.playMode = AudioPlayMode.singleLoop.rawValue
+        settings.openCredits = 9
+        settings.closeCredits = 16
+        #expect(await model.saveAudioConfig(settings, for: book))
+        await model.updateProgress(for: book, chapter: chapters[1], position: 26_789)
+        #expect(await repository.load().isEmpty)
+
+        let reopened = BookLibraryModel(repository: repository, chapterRepository: directory, progressDefaults: defaults)
+        await reopened.load()
+        var expected = settings
+        expected.reverseToc = true
+        #expect(reopened.audioConfig(for: book) == expected)
+        var alternate = book
+        alternate.origin = "https://another-source.test"
+        #expect(reopened.audioConfig(for: alternate) == book.readConfig)
+        #expect(await reopened.addOrUpdate(book, chapters: chapters))
+        let stored = try #require(await repository.load().first)
+        #expect(stored.readConfig == expected)
+        #expect(stored.durChapterPos == 26_789)
+        #expect(await reopened.saveAudioConfig(BookReadConfig(), for: alternate) == false)
+        #expect(reopened.audioConfig(for: book) == expected)
     }
 
     @Test func readerSettingDoesNotInsertPreviewOrRestoreStaleSource() async {
@@ -269,6 +467,7 @@ struct BookLibraryRegressionTests {
         await model.load()
         await model.updateProgress(for: old, chapter: chapters[1], position: 77)
         await model.setBook(old, groupIDs: [8])
+        #expect(await model.updateRemark("更新发生时添加的备注", for: old))
         var prepared = old; prepared.name = "规则更名"; prepared.group = 4; prepared.bookUrl += "/new"
         let updated = chapters.map { chapter in var value = chapter; value.bookUrl = prepared.bookUrl; return value }
         #expect(await model.commitPreparedUpdate(requestedBook: old, report: .init(book: prepared, chapters: updated, addedChapterCount: 1)))
@@ -276,6 +475,7 @@ struct BookLibraryRegressionTests {
         #expect(model.books.first?.group == 8)
         #expect(model.books.first?.durChapterIndex == 1)
         #expect(model.books.first?.durChapterPos == 77)
+        #expect(model.books.first?.remark == "更新发生时添加的备注")
     }
 
     @Test func delayedOldSourceRefreshCannotOverwriteSameURLSourceSwitchDirectory() async {
@@ -356,9 +556,11 @@ struct BookLibraryRegressionTests {
         let directories = InMemoryBookChapterRepository(values: [old.bookUrl: oldChapters])
         let model = BookLibraryModel(repository: repository, chapterRepository: directories)
         await model.load()
+        #expect(await model.updateRemark("预览后编辑", for: old))
         let succeeded = await model.commitSourceSwitch(oldBookURL: old.bookUrl,
             report: .init(book: replacement, chapters: newChapters, exactChapterMatch: true))
         #expect(succeeded)
+        replacement.remark = "预览后编辑"
         #expect(await repository.load() == [replacement])
         #expect(model.books == [replacement])
         #expect(await directories.load(bookURL: replacement.bookUrl) == newChapters)
@@ -615,6 +817,67 @@ struct BookLibraryRegressionTests {
         #expect(model.books == expectedBooks)
         #expect(await directory.load(bookURL: book.bookUrl) == expectedChapters)
         #expect(model.updateMessage?.contains("跳过") == true)
+    }
+
+    @Test func smartFiltersRespectReadingBoundariesAndGroupMembershipWithoutChangingMasks() async {
+        let all = BookGroup(groupId: BookGroup.idAll, groupName: "全部")
+        let custom = BookGroup(groupId: 4, groupName: "收藏")
+        let other = BookGroup(groupId: 8, groupName: "备选")
+        var unread = Book(bookUrl: "unread", name: "单章未读", origin: source.id)
+        unread.totalChapterNum = 1
+        unread.remark = "\t \n"
+        unread.group = 4
+        var indexed = Book(bookUrl: "index", name: "按章在读", origin: source.id)
+        indexed.durChapterIndex = 1
+        indexed.totalChapterNum = 3
+        indexed.lastCheckCount = 2
+        indexed.remark = "留着重读"
+        indexed.group = 4 | 8
+        var positioned = Book(bookUrl: "position", name: "本地未知总章数")
+        positioned.durChapterPos = 8
+        positioned.lastCheckCount = 9
+        positioned.group = 4
+        var timed = Book(bookUrl: "time", name: "仅有阅读时间", origin: source.id)
+        timed.durChapterTime = 1
+        timed.totalChapterNum = 2
+        timed.group = 8
+        var finished = Book(bookUrl: "end", name: "读到最后一章", origin: source.id)
+        finished.durChapterIndex = 1
+        finished.totalChapterNum = 2
+        finished.lastCheckCount = 1
+        finished.group = 8
+        var single = Book(bookUrl: "single", name: "单章已读完")
+        single.totalChapterNum = 1
+        single.durChapterTime = 10
+        single.remark = "短篇"
+
+        var shelf = [unread, indexed, positioned, timed, finished, single]
+        for index in shelf.indices { shelf[index].order = index }
+        let stored = Array(shelf.reversed())
+        let repository = InMemoryBookRepository(books: stored)
+        let groups = InMemoryBookGroupRepository(groups: [custom, other])
+        let model = BookLibraryModel(repository: repository, groupRepository: groups)
+        await model.load()
+
+        let expected: [BookshelfSmartFilter: [String]] = [
+            .all: shelf.map(\.id), .reading: ["index", "position", "time"], .unread: ["unread"],
+            .finished: ["end", "single"], .updated: ["index", "end"], .local: ["position", "single"],
+            .remarked: ["index", "single"]
+        ]
+        #expect(BookshelfSmartFilter.allCases.count == expected.count)
+        for group in [all, custom] {
+            let counts = model.smartFilterCounts(in: group)
+            for (filter, ids) in expected {
+                let matches = group == all ? ids : ids.filter { ["unread", "index", "position"].contains($0) }
+                let actual = model.books(in: group, smartFilter: filter, defaultSort: BookshelfSort.custom.rawValue)
+                #expect(actual.map(\.id) == matches)
+                #expect(counts[filter] == matches.count)
+            }
+        }
+        #expect(model.books == stored)
+        #expect(model.groups == [custom, other])
+        #expect(await repository.load() == model.books)
+        #expect(await groups.load() == model.groups)
     }
 
     @Test func groupSortingSupportsEveryAndroidModeAndGlobalFallback() async {

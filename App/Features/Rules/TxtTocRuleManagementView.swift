@@ -29,16 +29,19 @@ final class TxtTocRuleManagementModel: ObservableObject {
         if await persist(updated), report { message = "已恢复内置目录规则" }
     }
 
-    func save(_ rule: TxtTocRule) async -> Bool {
+    private func validationError(_ rule: TxtTocRule) -> String? {
         guard !rule.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !rule.rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || rule.id == -100 else {
-            message = "名称和正则不能为空"
-            return false
+            return "名称和正则不能为空"
         }
         guard rule.rule.isEmpty || (try? NSRegularExpression(pattern: rule.rule, options: .anchorsMatchLines)) != nil else {
-            message = "目录正则语法错误"
-            return false
+            return "目录正则语法错误"
         }
+        return nil
+    }
+
+    func save(_ rule: TxtTocRule) async -> Bool {
+        if let error = validationError(rule) { message = error; return false }
         var updated = rules
         if let index = updated.firstIndex(where: { $0.id == rule.id }) { updated[index] = rule }
         else { var value = rule; value.serialNumber = (updated.map(\.serialNumber).max() ?? 0) + 1; updated.append(value) }
@@ -60,26 +63,50 @@ final class TxtTocRuleManagementModel: ObservableObject {
         _ = await persist(updated)
     }
 
+    func importText(_ text: String) async -> String? {
+        do {
+            let input = try RuleImportInput.parse(text, kind: "textTocRule")
+            _ = try await merge(input.documentData())
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
     func importData(_ data: Data) async {
         do {
-            let decoded: [TxtTocRule]
-            if let values = try? JSONDecoder().decode([TxtTocRule].self, from: data) { decoded = values }
-            else { decoded = [try JSONDecoder().decode(TxtTocRule.self, from: data)] }
-            var merged = rules
-            for value in decoded {
-                if let index = merged.firstIndex(where: { $0.id == value.id }) { merged[index] = value }
-                else { merged.append(value) }
-            }
-            for index in merged.indices { merged[index].serialNumber = index + 1 }
-            if await persist(merged) { message = "已导入 \(decoded.count) 条目录规则" }
+            let count = try await merge(data)
+            message = "已导入 \(count) 条目录规则"
         } catch { message = error.localizedDescription }
     }
 
+    private struct InvalidRule: LocalizedError {
+        let errorDescription: String?
+    }
+
+    private func merge(_ data: Data) async throws -> Int {
+        let decoded: [TxtTocRule]
+        if let values = try? JSONDecoder().decode([TxtTocRule].self, from: data) { decoded = values }
+        else { decoded = [try JSONDecoder().decode(TxtTocRule.self, from: data)] }
+        guard !decoded.isEmpty else { throw InvalidRule(errorDescription: "目录规则内容为空") }
+        var merged = rules
+        for value in decoded {
+            if let error = validationError(value) { throw InvalidRule(errorDescription: error) }
+            if let index = merged.firstIndex(where: { $0.id == value.id }) { merged[index] = value }
+            else { merged.append(value) }
+        }
+        for index in merged.indices { merged[index].serialNumber = index + 1 }
+        try await saveRules(merged)
+        return decoded.count
+    }
+
+    private func saveRules(_ values: [TxtTocRule]) async throws {
+        guard let repository else { throw LegadoDatabaseError.open("无法打开目录规则数据库") }
+        try await repository.saveTxtTocRules(values)
+        rules = try await repository.loadTxtTocRules().sorted { $0.serialNumber < $1.serialNumber }
+    }
+
     private func persist(_ values: [TxtTocRule]) async -> Bool {
-        guard let repository else { message = "无法打开目录规则数据库"; return false }
         do {
-            try await repository.saveTxtTocRules(values)
-            rules = try await repository.loadTxtTocRules().sorted { $0.serialNumber < $1.serialNumber }
+            try await saveRules(values)
             return true
         } catch { message = error.localizedDescription; return false }
     }
@@ -89,6 +116,7 @@ struct TxtTocRuleManagementView: View {
     @StateObject private var model = TxtTocRuleManagementModel()
     @State private var editing: TxtTocRule?
     @State private var importing = false
+    @State private var showsTextImport = false
     @State private var exporting = false
 
     var body: some View {
@@ -122,6 +150,7 @@ struct TxtTocRuleManagementView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
+                    Button("粘贴 JSON、URL 或阅读口令", systemImage: "doc.on.clipboard") { showsTextImport = true }
                     Button("导入JSON", systemImage: "square.and.arrow.down") { importing = true }
                     Button("导出JSON", systemImage: "square.and.arrow.up") { exporting = true }
                         .disabled(model.rules.isEmpty)
@@ -133,6 +162,9 @@ struct TxtTocRuleManagementView: View {
             }
         }
         .task { await model.load() }
+        .sheet(isPresented: $showsTextImport) {
+            RuleTextImportSheet(title: "导入 TXT 目录规则", submit: model.importText)
+        }
         .sheet(item: $editing) { value in
             TxtTocRuleEditView(value: value) { await model.save($0) }
         }

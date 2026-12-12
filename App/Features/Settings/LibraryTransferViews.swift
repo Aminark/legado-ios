@@ -192,6 +192,8 @@ struct LibraryPassageView: View {
     struct Target {
         let book: Book
         let chapters: [BookChapter]
+        var displayed: [Int: String] = [:]
+        var converterMode: ChineseConverterMode = .off
     }
     var current: Target?
     var jump: ((Int, Int) -> Void)?
@@ -207,6 +209,12 @@ struct LibraryPassageView: View {
     @State private var issue: String?
     @State private var opening: Target?
     @State private var showReader = false
+
+    init(current: Target? = nil, initialQuery: String = "", jump: ((Int, Int) -> Void)? = nil) {
+        self.current = current
+        self.jump = jump
+        _query = State(initialValue: initialQuery)
+    }
 
     var body: some View {
         List {
@@ -273,7 +281,8 @@ struct LibraryPassageView: View {
                     if chapters.isEmpty && book.origin == "local" {
                         chapters = try await Task.detached { try LocalBookService.live().loadChapters(book: book).chapters }.value
                     }
-                    try await search.collect(book: book, chapters: chapters, rules: rules.rules)
+                    try await search.collect(book: book, chapters: chapters, rules: rules.rules,
+                                             displayed: current?.displayed ?? [:], converterMode: current?.converterMode ?? .off)
                 } catch { try Task.checkCancellation(); unavailable += 1 }
             }
             try Task.checkCancellation()

@@ -94,6 +94,29 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertEqual(Set(stored), Set(model.engines))
     }
 
+    func testEditingAndDeletingEnginesPreservesOtherChangesSinceLoading() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = try LegadoDatabase(url: directory.appendingPathComponent("reader.sqlite"))
+        let existing = HttpTTS(id: 7, name: "原有", url: "https://tts.example/keep")
+        try await db.replaceHttpTTS([existing])
+
+        let editor = HttpTTSLibraryModel { db }
+        let otherWindow = HttpTTSLibraryModel { db }
+        await otherWindow.load()
+        await editor.save(HttpTTS(id: 8, name: "新建", url: "https://tts.example/new"))
+        XCTAssertNil(editor.errorMessage)
+        XCTAssertEqual(Set(editor.engines.map(\.id)), [7, 8])
+
+        await otherWindow.delete(ids: [7])
+        XCTAssertNil(otherWindow.errorMessage)
+        XCTAssertEqual(otherWindow.engines.map(\.id), [8])
+        await editor.save(HttpTTS(id: 8, name: "改名", url: "https://tts.example/new"))
+        let stored = try await db.loadHttpTTS()
+        XCTAssertEqual(stored.map(\.name), ["改名"])
+        XCTAssertEqual(editor.engines, stored)
+    }
+
     func testImportReportsDirectoriesAndUnreadableFilesInChinese() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -489,6 +512,40 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("model/model.bin")), modelData)
     }
 
+    func testOfflineSynthesizerCancellationResetsStateToUnavailable() async throws {
+        let modelData = Data(repeating: 0x5A, count: 2048)
+        let files: [OfflineSpeechSynthesizer.ModelFile] = [
+            .init(path: "model.bin", bytes: Int64(modelData.count), checksum: sha256(modelData))
+        ]
+        let state = MockMeloServerState(tokenData: Data(), modelData: modelData, stallRequests: true)
+        MockMeloURLProtocol.state = state
+        defer { MockMeloURLProtocol.state = nil }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockMeloURLProtocol.self]
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("melo-cancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let synthesizer = OfflineSpeechSynthesizer(
+            directory: root.appendingPathComponent("model", isDirectory: true),
+            mirrors: [URL(string: "https://stalled.mirror.test/repo/")!],
+            files: files,
+            sessionConfiguration: config
+        )
+
+        let installTask = Task { try await synthesizer.install() }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await synthesizer.cancelInstallation()
+        do {
+            try await installTask.value
+            XCTFail("Expected installation to be cancelled")
+        } catch {
+            // Cancelled cleanly.
+        }
+        let currentState = await synthesizer.currentInstallationState()
+        XCTAssertEqual(currentState, .unavailable)
+    }
+
     private func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -498,13 +555,15 @@ private final class MockMeloServerState: @unchecked Sendable {
     private let lock = NSLock()
     let tokenData: Data
     let modelData: Data
+    let stallRequests: Bool
     let ignoreRangeWith200: Bool
     private var modelAttempts = 0
     private(set) var sawRangeRequest = false
 
-    init(tokenData: Data, modelData: Data, ignoreRangeWith200: Bool = false) {
+    init(tokenData: Data, modelData: Data, stallRequests: Bool = false, ignoreRangeWith200: Bool = false) {
         self.tokenData = tokenData
         self.modelData = modelData
+        self.stallRequests = stallRequests
         self.ignoreRangeWith200 = ignoreRangeWith200
     }
 
@@ -531,6 +590,8 @@ private final class MockMeloURLProtocol: URLProtocol, @unchecked Sendable {
         get { stateBox.current }
         set { stateBox.current = newValue }
     }
+    private let cancelLock = NSLock()
+    private var isCancelled = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -538,6 +599,17 @@ private final class MockMeloURLProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         guard let state = Self.state, let url = request.url else {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        if state.stallRequests {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self else { return }
+                self.cancelLock.lock()
+                let cancelled = self.isCancelled
+                self.cancelLock.unlock()
+                guard !cancelled else { return }
+                self.client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            }
             return
         }
         if url.host == "broken.mirror.test" {
@@ -589,7 +661,11 @@ private final class MockMeloURLProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        cancelLock.lock()
+        isCancelled = true
+        cancelLock.unlock()
+    }
 }
 
 private struct FailingStreamTransport: StreamingHTTPTransport {

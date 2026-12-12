@@ -249,7 +249,7 @@ struct ReadingToolbarIcon: View {
 
 enum BookReadingPresentation {
     static func hasStarted(_ book: Book) -> Bool {
-        book.durChapterIndex > 0 || book.durChapterPos > 0 || book.durChapterTime > 0
+        book.hasStartedReading
     }
 
     static func progress(_ book: Book) -> Double {

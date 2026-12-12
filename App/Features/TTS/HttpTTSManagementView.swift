@@ -41,15 +41,22 @@ final class HttpTTSLibraryModel: ObservableObject {
         }
         var value = value
         value.lastUpdateTime = Int64(Date().timeIntervalSince1970 * 1_000)
-        var values = engines.filter { $0.id != value.id }
-        values.append(value)
-        await persist(values)
+        do {
+            engines = sorted(try await openDatabase().importHttpTTS([value]))
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
-    func delete(at offsets: IndexSet) async {
-        var values = engines
-        values.remove(atOffsets: offsets)
-        await persist(values)
+    func delete(ids: Set<Int64>) async {
+        guard !ids.isEmpty else { return }
+        do {
+            engines = sorted(try await openDatabase().loadHttpTTS(retiring: [], deleting: ids))
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func importFile(_ file: SecurityScopedImportURL) async {
@@ -65,14 +72,26 @@ final class HttpTTSLibraryModel: ObservableObject {
         }
     }
 
+    func importText(_ text: String) async -> String? {
+        do {
+            let input = try RuleImportInput.parse(text, kind: "httpTTS")
+            try await merge(input.documentData())
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
     func importData(_ data: Data) async {
         do {
-            let imported = try await Task.detached(priority: .userInitiated) { try HttpTTSImporter.decode(data) }.value
-            engines = sorted(try await openDatabase().importHttpTTS(imported))
+            try await merge(data)
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func merge(_ data: Data) async throws {
+        let imported = try await Task.detached(priority: .userInitiated) { try HttpTTSImporter.decode(data) }.value
+        engines = sorted(try await openDatabase().importHttpTTS(imported))
     }
 
     func exportData() throws -> Data {
@@ -81,23 +100,14 @@ final class HttpTTSLibraryModel: ObservableObject {
         return try encoder.encode(engines)
     }
 
-    private func persist(_ values: [HttpTTS]) async {
-        do {
-            let values = sorted(values)
-            try await openDatabase().replaceHttpTTS(values)
-            engines = values
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
     private func sorted(_ values: [HttpTTS]) -> [HttpTTS] {
         values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }
 
 struct HttpTTSManagementView: View {
-    @StateObject private var model = HttpTTSLibraryModel()
+    @EnvironmentObject private var model: HttpTTSLibraryModel
+    @State private var showsTextImport = false
     @StateObject private var edgePreview = ReaderSpeechController()
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
     @AppStorage("edgeTtsVoice") private var edgeSpeechVoice = EdgeSpeechVoice.xiaoxiao
@@ -135,7 +145,8 @@ struct HttpTTSManagementView: View {
                 Text("下载一次即可离线朗读，书籍正文留在设备上。")
             }
             Section("自定义 HTTP TTS 引擎") {
-                ForEach(model.engines) { engine in
+                let engines = model.engines
+                ForEach(engines) { engine in
                     Button {
                         editing = engine
                     } label: {
@@ -145,9 +156,12 @@ struct HttpTTSManagementView: View {
                         }
                     }
                 }
-                .onDelete { offsets in Task { await model.delete(at: offsets) } }
+                .onDelete { offsets in
+                    let ids = Set(offsets.map { engines[$0].id })
+                    Task { await model.delete(ids: ids) }
+                }
                 if model.engines.isEmpty {
-                    Text("没有自定义 HTTP TTS 引擎，可新建或导入 JSON。")
+                    Text("没有自定义 HTTP TTS 引擎。导入支持 JSON、URL 或阅读口令。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -160,6 +174,7 @@ struct HttpTTSManagementView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("新建", systemImage: "plus") { editing = HttpTTS() }
                 Menu("更多", systemImage: "ellipsis.circle") {
+                    Button("粘贴 JSON、URL 或阅读口令", systemImage: "doc.on.clipboard") { showsTextImport = true }
                     Button("导入", systemImage: "square.and.arrow.down") {
                         ReadingDocumentPickerPresenter.present(
                             contentTypes: HttpTTSLibraryModel.importContentTypes,
@@ -188,6 +203,9 @@ struct HttpTTSManagementView: View {
             for await state in await OfflineSpeechSynthesizer.shared.installationUpdates() {
                 offlineInstallation = state
             }
+        }
+        .sheet(isPresented: $showsTextImport) {
+            RuleTextImportSheet(title: "导入朗读引擎", submit: model.importText)
         }
         .sheet(item: $editing) { engine in
             ReadingNavigationStack {
@@ -295,6 +313,9 @@ struct OfflineSpeechModelControls: View {
                         .monospacedDigit()
                 }
                 .progressViewStyle(.linear)
+                Button("取消下载", role: .destructive) {
+                    Task { await OfflineSpeechSynthesizer.shared.cancelInstallation() }
+                }
             case .verifying:
                 ProgressView("正在校验并安装 MeloTTS…")
             case .unavailable, .failed:

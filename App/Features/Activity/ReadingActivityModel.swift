@@ -4,9 +4,70 @@ import Combine
 import LegadoCore
 #endif
 
+struct BookmarkSection: Identifiable, Sendable {
+    struct ID: Hashable, Sendable {
+        let name: String
+        let author: String
+    }
+
+    let id: ID
+    var bookmarks: [Bookmark]
+
+    static func grouped(_ bookmarks: [Bookmark]) -> [BookmarkSection] {
+        var sections: [BookmarkSection] = []
+        var indices: [ID: Int] = [:]
+        for bookmark in bookmarks {
+            let id = ID(name: bookmark.bookName, author: bookmark.bookAuthor)
+            if let index = indices[id] {
+                sections[index].bookmarks.append(bookmark)
+            } else {
+                indices[id] = sections.count
+                sections.append(.init(id: id, bookmarks: [bookmark]))
+            }
+        }
+        return sections
+    }
+}
+
+struct BookmarkListState: Sendable {
+    // Folding a search result must leave the original list's disclosure state intact.
+    private var collapsedBooks = Set<BookmarkSection.ID>()
+    private var collapsedMatches = Set<BookmarkSection.ID>()
+    var searchText = "" {
+        didSet {
+            if searchText != oldValue { collapsedMatches.removeAll() }
+        }
+    }
+
+    var isSearching: Bool { searchText.contains { !$0.isWhitespace } }
+
+    var collapsed: Set<BookmarkSection.ID> {
+        get { isSearching ? collapsedMatches : collapsedBooks }
+        set {
+            if isSearching { collapsedMatches = newValue }
+            else { collapsedBooks = newValue }
+        }
+    }
+}
+
 @MainActor
 final class ReadingActivityModel: ObservableObject {
-    @Published private(set) var bookmarks: [Bookmark] = []
+    private struct HighlightKey: Hashable {
+        let name: String
+        let author: String
+        let chapter: Int
+    }
+
+    // A scrolling window requests each visible chapter on every position update.
+    // Build the index on edits and restores, including a failed save's rollback.
+    private var highlightIndex: [HighlightKey: [Bookmark]] = [:]
+    @Published private(set) var bookmarks: [Bookmark] = [] {
+        didSet {
+            highlightIndex = Dictionary(grouping: bookmarks.lazy.filter(\.isHighlight)) {
+                HighlightKey(name: $0.bookName, author: $0.bookAuthor, chapter: $0.chapterIndex)
+            }
+        }
+    }
     @Published private(set) var readRecords: [ReadRecord] = []
     @Published private(set) var errorMessage: String?
 
@@ -14,12 +75,14 @@ final class ReadingActivityModel: ObservableObject {
     private let service = ReadingActivityService()
     private let deviceID: String
     private var sessions: [String: Date] = [:]
-    private var bookmarkSaveTask: Task<Void, Never>?
+    private var bookmarkSaveTask: Task<Bool, Never>?
     private var bookmarkSaveGeneration = 0
     private var persistedBookmarks: [Bookmark] = []
+    private var hasLoadedBookmarks = false
     private var recordSaveTask: Task<Void, Never>?
     private var recordSaveGeneration = 0
     private var persistedRecords: [ReadRecord] = []
+    private var hasLoadedRecords = false
 
     init(repository: any ReadingActivityRepository, deviceID: String) {
         self.repository = repository
@@ -62,30 +125,63 @@ final class ReadingActivityModel: ObservableObject {
         service.displayedSummaries(readRecords, searchKey: searchKey, sortMode: sortMode)
     }
 
+    func heatmapDays(weeks: Int = 16) -> [ReadingHeatmapDay] {
+        service.heatmapDays(readRecords, weeks: weeks)
+    }
+
+    func timelineDays(dayKey: String? = nil, searchKey: String = "") -> [ReadingTimelineDay] {
+        service.timelineDays(readRecords, dayKey: dayKey, searchKey: searchKey)
+    }
+
     func waitForLibraryWrites() async {
-        await bookmarkSaveTask?.value
+        _ = await bookmarkSaveTask?.value
         await recordSaveTask?.value
     }
 
     func load() async {
-        let bookmarkGeneration = bookmarkSaveGeneration
-        let recordGeneration = recordSaveGeneration
+        async let bookmarksLoaded = loadBookmarks(force: true)
+        async let recordsLoaded = loadRecords(force: true)
+        _ = await (bookmarksLoaded, recordsLoaded)
+    }
+
+    // Each write replaces one complete collection. Load its baseline before
+    // editing, even if the reader was opened while startup was still running.
+    private func loadBookmarks(force: Bool = false) async -> Bool {
+        if hasLoadedBookmarks && !force { return true }
+        let generation = bookmarkSaveGeneration
         do {
-            async let storedBookmarks = repository.loadBookmarks()
-            async let storedRecords = repository.loadReadRecords()
-            let loadedBookmarks = try await storedBookmarks
-            let loadedRecords = try await storedRecords
-            if bookmarkGeneration == bookmarkSaveGeneration, bookmarkSaveTask == nil {
+            let loadedBookmarks = try await repository.loadBookmarks()
+            if generation == bookmarkSaveGeneration, bookmarkSaveTask == nil {
                 bookmarks = service.sortedBookmarks(loadedBookmarks)
                 persistedBookmarks = bookmarks
-            }
-            if recordGeneration == recordSaveGeneration, recordSaveTask == nil {
-                readRecords = loadedRecords
-                persistedRecords = loadedRecords
+                hasLoadedBookmarks = true
             }
         } catch {
+            if generation == bookmarkSaveGeneration { hasLoadedBookmarks = false }
             errorMessage = error.localizedDescription
         }
+        return hasLoadedBookmarks
+    }
+
+    private func loadRecords(force: Bool = false) async -> Bool {
+        if hasLoadedRecords && !force { return true }
+        let generation = recordSaveGeneration
+        do {
+            let loadedRecords = try await repository.loadReadRecords()
+            if generation == recordSaveGeneration, recordSaveTask == nil {
+                readRecords = loadedRecords
+                persistedRecords = loadedRecords
+                hasLoadedRecords = true
+            }
+        } catch {
+            if generation == recordSaveGeneration { hasLoadedRecords = false }
+            errorMessage = error.localizedDescription
+        }
+        return hasLoadedRecords
+    }
+
+    func filteredBookmarks(query: String) -> [Bookmark] {
+        service.filteredBookmarks(bookmarks, query: query)
     }
 
     func bookmarks(for book: Book) -> [Bookmark] {
@@ -96,18 +192,40 @@ final class ReadingActivityModel: ObservableObject {
             }
     }
 
-    func addBookmark(book: Book, chapter: BookChapter, position: Int, content: String, epubLocation: String? = nil) async {
+    func highlights(for book: Book, chapterIndex: Int) -> [Bookmark] {
+        highlightIndex[HighlightKey(name: book.name, author: book.author, chapter: chapterIndex)] ?? []
+    }
+
+    private func newBookmark(book: Book, chapter: BookChapter, position: Int) -> Bookmark {
         var timestamp = Int64(Date().timeIntervalSince1970 * 1_000)
         while bookmarks.contains(where: { $0.time == timestamp }) { timestamp += 1 }
         var bookmark = Bookmark(time: timestamp, bookName: book.name, bookAuthor: book.author)
         bookmark.chapterIndex = chapter.index
         bookmark.chapterPosition = max(position, 0)
         bookmark.chapterName = chapter.title
+        return bookmark
+    }
+
+    func addBookmark(book: Book, chapter: BookChapter, position: Int, content: String, epubLocation: String? = nil) async {
+        guard await loadBookmarks() else { return }
+        var bookmark = newBookmark(book: book, chapter: chapter, position: position)
         bookmark.bookText = excerpt(content, around: position)
         bookmark.epubLocation = epubLocation
-        var updated = bookmarks
-        updated.append(bookmark)
-        await persistBookmarks(updated)
+        await persistBookmarks(bookmarks + [bookmark])
+    }
+
+    @discardableResult
+    func addHighlight(book: Book, chapter: BookChapter, position: Int, length: Int, quote: String,
+                      color: BookmarkHighlightColor, note: String = "") async -> Bookmark? {
+        guard position >= 0, length > 0, length <= Int.max - position,
+              !quote.isEmpty, quote.utf16.count <= length, await loadBookmarks() else { return nil }
+        var bookmark = newBookmark(book: book, chapter: chapter, position: position)
+        bookmark.bookText = quote
+        bookmark.selectionLength = length
+        bookmark.highlightColor = color
+        bookmark.content = note
+        guard await persistBookmarks(bookmarks + [bookmark]) else { return nil }
+        return bookmark
     }
 
     func removeBookmark(_ bookmark: Bookmark) async {
@@ -115,11 +233,13 @@ final class ReadingActivityModel: ObservableObject {
     }
 
     func removeBookmarks(_ removed: [Bookmark]) async {
+        guard await loadBookmarks() else { return }
         let ids = Set(removed.map(\.id))
         await persistBookmarks(bookmarks.filter { !ids.contains($0.id) })
     }
 
     func updateBookmark(_ bookmark: Bookmark) async {
+        guard await loadBookmarks() else { return }
         var updated = bookmarks
         if let index = updated.firstIndex(where: { $0.id == bookmark.id }) {
             updated[index] = bookmark
@@ -133,44 +253,68 @@ final class ReadingActivityModel: ObservableObject {
         sessions[book.bookUrl] = sessions[book.bookUrl] ?? now
     }
 
-    func checkpoint(_ book: Book, now: Date = Date()) async {
-        guard let start = sessions[book.bookUrl] else {
-            sessions[book.bookUrl] = now
-            return
-        }
-        sessions[book.bookUrl] = now
-        await record(book: book, elapsed: now.timeIntervalSince(start), now: now)
+    func moveReadingSession(from previousURL: String, to newURL: String) {
+        guard previousURL != newURL, let start = sessions.removeValue(forKey: previousURL) else { return }
+        sessions[newURL] = sessions[newURL] ?? start
     }
 
-    func endReading(_ book: Book, now: Date = Date()) async {
-        guard let start = sessions.removeValue(forKey: book.bookUrl) else { return }
-        await record(book: book, elapsed: now.timeIntervalSince(start), now: now)
+    func checkpoint(
+        _ book: Book, chapterIndex: Int? = nil, chapterTitle: String? = nil, now: Date = Date()
+    ) async {
+        guard let start = sessions[book.bookUrl] else {
+            // Retain the legacy implicit start, but a queued chapter callback
+            // must not reopen a session after changing books or disabling history.
+            if chapterIndex == nil && chapterTitle == nil { sessions[book.bookUrl] = now }
+            return
+        }
+        guard now >= start else { return }
+        sessions[book.bookUrl] = now
+        await record(book: book, chapterIndex: chapterIndex, chapterTitle: chapterTitle, start: start, now: now)
+    }
+
+    func endReading(
+        _ book: Book, chapterIndex: Int? = nil, chapterTitle: String? = nil, now: Date = Date()
+    ) async {
+        guard let start = sessions[book.bookUrl], now >= start else { return }
+        sessions.removeValue(forKey: book.bookUrl)
+        await record(book: book, chapterIndex: chapterIndex, chapterTitle: chapterTitle, start: start, now: now)
     }
 
     func cancelReading(_ book: Book) {
         sessions.removeValue(forKey: book.bookUrl)
     }
 
+    /// Playback supplies intervals of audible time, independent of foreground reading sessions.
+    func recordListening(to book: Book, chapter: BookChapter, from start: Date, to end: Date) async {
+        await record(book: book, chapterIndex: chapter.index, chapterTitle: chapter.title, start: start, now: end)
+    }
+
     func removeHistory(bookName: String) async {
+        guard await loadRecords() else { return }
         let updated = readRecords.filter { $0.bookName != bookName }
         await persistRecords(updated)
     }
 
     func clearHistory() async {
+        guard await loadRecords() else { return }
         await persistRecords([])
     }
 
     func clearError() { errorMessage = nil }
 
-    private func record(book: Book, elapsed: TimeInterval, now: Date) async {
-        let milliseconds = Int64(max(elapsed, 0) * 1_000)
-        guard milliseconds > 0 else { return }
+    private func record(book: Book, chapterIndex: Int?, chapterTitle: String?, start: Date, now: Date) async {
+        // Use the same millisecond boundary for the end of one chapter and the start of the next.
+        let end = Int64(now.timeIntervalSince1970 * 1_000)
+        let milliseconds = end - Int64(start.timeIntervalSince1970 * 1_000)
+        guard milliseconds > 0, await loadRecords() else { return }
         let updated = service.addingReadTime(
             milliseconds,
             deviceID: deviceID,
             bookName: book.name,
-            now: Int64(now.timeIntervalSince1970 * 1_000),
-            to: readRecords
+            now: end,
+            to: readRecords,
+            chapterIndex: chapterIndex,
+            chapterTitle: chapterTitle
         )
         // Keep elapsed time in memory after a failed checkpoint so the next
         // successful checkpoint can retry it instead of silently losing time.
@@ -179,25 +323,29 @@ final class ReadingActivityModel: ObservableObject {
 
     // Publish each change before suspension, and serialize full-snapshot writes
     // so rapid edits cannot overwrite one another or resurrect deleted history.
-    private func persistBookmarks(_ updated: [Bookmark]) async {
+    @discardableResult
+    private func persistBookmarks(_ updated: [Bookmark]) async -> Bool {
         bookmarks = service.sortedBookmarks(updated)
         bookmarkSaveGeneration &+= 1
         let generation = bookmarkSaveGeneration
         let previous = bookmarkSaveTask
         let save = Task { @MainActor [weak self, repository] in
-            await previous?.value
+            _ = await previous?.value
             do {
                 try await repository.saveBookmarks(updated)
                 self?.persistedBookmarks = updated
+                return true
             } catch {
-                guard let self else { return }
+                guard let self else { return false }
                 if bookmarkSaveGeneration == generation { bookmarks = service.sortedBookmarks(persistedBookmarks) }
                 errorMessage = error.localizedDescription
+                return false
             }
         }
         bookmarkSaveTask = save
-        await save.value
+        let saved = await save.value
         if bookmarkSaveGeneration == generation { bookmarkSaveTask = nil }
+        return saved
     }
 
     private func persistRecords(_ updated: [ReadRecord], preserveOnFailure: Bool = false) async {

@@ -234,4 +234,17 @@ public struct ChapterInlineMedia: Equatable, Sendable {
         }
         return original
     }
+
+    /// Unlike TextKit, quotes and search text omit the attachment character entirely.
+    /// Include images inside a match but exclude images touching its two outer edges.
+    static func sourceRange(forReadingRange range: NSRange, excluding images: [NSRange]) -> NSRange {
+        var start = range.location
+        var end = NSMaxRange(range)
+        for image in images {
+            guard image.location < end else { break }
+            if image.location <= start { start += image.length }
+            end += image.length
+        }
+        return NSRange(location: start, length: end - start)
+    }
 }

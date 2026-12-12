@@ -38,7 +38,7 @@ public struct BookUpdateMerger: Sendable {
     public init() {}
 
     /// Apply prepared metadata only where the shelf has not been edited since
-    /// the request started. Reading progress is always taken from the shelf.
+    /// the request started. Reading progress and remarks always come from the shelf.
     public func applyingPreparation(original: Book, current: Book, prepared: Book) -> Book {
         var merged = current
         func apply<Value: Equatable>(_ path: WritableKeyPath<Book, Value>) {
@@ -137,10 +137,11 @@ public actor BookUpdateCoordinator {
         persistDirectory: Bool = true, runPreUpdateScript: Bool = true, isFromBookInfo: Bool = false
     ) async -> BookUpdateReport {
         let old = (try? await repository.load(bookURL: book.bookUrl)) ?? []
-        let prepared: BookDetailReport
+        var prepared: BookDetailReport
         if let preparer = loader as? any BookUpdatePreparing {
             prepared = await preparer.prepareUpdate(book: book, source: source,
                                                    runPreUpdateScript: runPreUpdateScript, isFromBookInfo: isFromBookInfo)
+            prepared.book.remark = book.remark
         } else { prepared = .init(book: book) }
         guard !Task.isCancelled, !prepared.diagnostics.contains(where: { $0.severity == .error }) else {
             return .init(book: book, chapters: old, addedChapterCount: 0, diagnostics: prepared.diagnostics, refreshed: false)

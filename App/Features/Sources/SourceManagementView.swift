@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 
 struct SourceManagementView: View {
     @EnvironmentObject private var library: SourceLibraryModel
+    @EnvironmentObject private var clipboard: ShibbolethClipboard
+    @State private var showsGenerator = false
     @State private var showsImporter = false
     @State private var pickedImportFiles: [SourceImportFile] = []
     @State private var importPickerHasDismissed = true
@@ -64,13 +66,13 @@ struct SourceManagementView: View {
                 ReadingIllustratedEmptyState(
                     artwork: "SourceEmptyArtwork",
                     title: "还没有书源",
-                    message: "新建书源，或从文件、链接、JSON、二维码导入",
+                    message: "新建书源，或从文件、链接、JSON、二维码、阅读口令导入",
                     bottomBalance: 116
                 ) {
                     Menu {
                         Button("新建书源", systemImage: "plus") { showsNewSource = true }
                         Button("从文件导入", systemImage: "doc.badge.plus", action: presentFileImporter)
-                        Button("URL 或粘贴 JSON", systemImage: "link.badge.plus") { showsTextImporter = true }
+                        textImportActions
                         Button("二维码导入", systemImage: "qrcode.viewfinder") { showsQRImporter = true }
                     } label: {
                         Label("导入书源", systemImage: "plus")
@@ -212,7 +214,7 @@ struct SourceManagementView: View {
                     Button("新建书源", systemImage: "plus") { showsNewSource = true }
                     Button("二维码导入", systemImage: "qrcode.viewfinder") { showsQRImporter = true }
                     Button("从文件导入", systemImage: "doc.badge.plus", action: presentFileImporter)
-                    Button("URL 或粘贴 JSON", systemImage: "link.badge.plus") { showsTextImporter = true }
+                    textImportActions
                     Divider()
                     Button("测试书源", systemImage: "checkmark.circle") { showsBatchTest = true }
                     Button("管理分组", systemImage: "folder.badge.gearshape") { showsGroupManager = true }
@@ -275,6 +277,7 @@ struct SourceManagementView: View {
             Text("将删除已选的 \(selectedSourceIDs.count) 个书源，无法撤销。")
         }
         .sheet(isPresented: $showsNewSource) { SourceEditorView().environmentObject(library) }
+        .sheet(isPresented: $showsGenerator) { ShibbolethGenerator(allowsTypeSelection: false) }
         .sheet(isPresented: $showsQRImporter) {
             QRCodeImportView { value in Task { await library.previewInput(value) } }
         }
@@ -309,6 +312,12 @@ struct SourceManagementView: View {
                 showsImporter = false
             }
         }
+    }
+
+    @ViewBuilder private var textImportActions: some View {
+        Button("URL 或粘贴 JSON", systemImage: "link.badge.plus") { showsTextImporter = true }
+        Button("从剪贴板导入口令", systemImage: "doc.on.clipboard") { clipboard.read(for: .bookSource) }
+        Button("生成阅读口令", systemImage: "square.and.arrow.up") { showsGenerator = true }
     }
 
     private func presentFileImporter() {
@@ -379,7 +388,7 @@ private struct SourceTextImportView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Section(mode == 0 ? "书源 URL" : "书源 JSON") {
+                Section(mode == 0 ? "书源 URL 或阅读口令" : "书源 JSON") {
                     if mode == 0 {
                         TextField("https://example.com/sources.json", text: $value)
                             .textInputAutocapitalization(.never)
@@ -390,7 +399,7 @@ private struct SourceTextImportView: View {
                     }
                 }
                 Section {
-                    Text("导入前可预览并选择书源。地址相同的书源将被替换。")
+                    Text("支持 JSON、URL 或阅读口令。导入前可预览并选择书源，地址相同的书源将被替换。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }

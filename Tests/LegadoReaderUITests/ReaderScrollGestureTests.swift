@@ -322,7 +322,8 @@ final class ReaderScrollGestureTests: XCTestCase {
     func testComicImagesLoadInOrderAndFailedImageCanRetry() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-uiDemo", "-uiDemoReader", "-uiComicRegression", "-pageAnim", "3", "-themeMode", "1"]
+        app.launchArguments = ["-uiDemo", "-uiDemoReader", "-uiComicRegression", "-pageAnim", "3", "-themeMode", "1",
+                               "-comicReadingMode", "0"]
         app.launchEnvironment["COMIC_TEST_BASE_URL"] = "http://127.0.0.1:18089"
         app.launch()
         let reader = app.tables["reader.comic"]
@@ -350,6 +351,128 @@ final class ReaderScrollGestureTests: XCTestCase {
         app.buttons["上一章"].tap()
         XCTAssertTrue(app.images["reader.comic.image.1"].waitForExistence(timeout: 15))
         app.terminate()
+    }
+
+    func testMangaTapSwipeZoomAndLongPressAutoPaging() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoReader", "-uiComicRegression", "-comicReadingMode", "2",
+                               "-comicAutoScrollSpeed", "4", "-themeMode", "1"]
+        app.launchEnvironment["COMIC_TEST_BASE_URL"] = "http://127.0.0.1:18089"
+        app.launch()
+        defer { app.terminate() }
+        let reader = app.collectionViews["reader.comic"]
+        let first = app.images["reader.comic.image.1"]
+        let second = app.images["reader.comic.image.2"]
+        let auto = app.buttons["reader.comic.auto"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 15))
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        let center = reader.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5))
+        center.doubleTap()
+        let zoomed = expectation(for: NSPredicate { _, _ in first.frame.width > reader.frame.width * 1.5 },
+                                 evaluatedWith: nil)
+        wait(for: [zoomed], timeout: 4)
+        center.doubleTap()
+        reader.coordinate(withNormalizedOffset: .init(dx: 0.15, dy: 0.5)).tap()
+        let retry = app.buttons["reader.comic.retry.2"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        retry.tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 10))
+        reader.swipeLeft()
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        center.press(forDuration: 0.7)
+        XCTAssertEqual(auto.label, "暂停自动翻页")
+        XCTAssertTrue(second.waitForExistence(timeout: 8))
+        reader.swipeRight()
+        XCTAssertTrue(app.images["reader.comic.image.3"].waitForExistence(timeout: 5))
+        XCTAssertEqual(auto.label, "自动翻页")
+        center.tap()
+        XCTAssertTrue(app.buttons["目录"].waitForExistence(timeout: 5))
+    }
+
+    func testHighlightNoteAndQuoteCardInPagedAndContinuousReaders() throws {
+        continueAfterFailure = false
+        for mode in ["0", "3"] {
+            let app = XCUIApplication()
+            app.launchArguments = [
+                "-uiDemo", "-uiDemoReader", "-uiScrollRegression", "-uiShortChapters", "-pageAnim", mode,
+                "-readerTextSelection", "YES", "-readerPageLayoutMode", "single", "-themeMode", "1",
+                "-titleMode", "2", "-textSize", "24", "-letterSpacing", "0", "-paragraphIndent", "　",
+                "-paddingLeft", "16", "-paddingTop", "0", "-readerFullJustify", "NO",
+                "-footerMode", "0", "-tipFooterRight", "4", "-clickActionMiddleRight", "1"
+            ]
+            app.launchEnvironment["LEGADO_TEST_CHAPTER"] = String(repeating: "春水照山河。\n", count: 120)
+            app.launch()
+            let continuous = mode == "3"
+            let reader = continuous ? app.collectionViews["reader.continuous"] : app.textViews["reader.text"]
+            XCTAssertTrue(reader.waitForExistence(timeout: 15))
+            let page = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]+/[0-9]+")).firstMatch
+            if continuous {
+                expectation(for: NSPredicate(format: "value CONTAINS 'chapter=20 '"), evaluatedWith: reader)
+            } else {
+                expectation(for: NSPredicate(format: "label BEGINSWITH '1/'"), evaluatedWith: page)
+            }
+            waitForExpectations(timeout: 10)
+            let position = continuous ? try value("position", in: reader) : 0
+            let pageLabel = continuous ? "" : page.label
+
+            // Hit the first line in the same TextKit coordinates in either mode.
+            let word = reader.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 100, dy: 15))
+            let amber = app.buttons["reader.highlight.amber"]
+            let delete = app.buttons["删除划线"]
+            func waitUntilGone(_ control: XCUIElement) {
+                expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: control)
+                waitForExpectations(timeout: 5)
+            }
+            word.press(forDuration: 0.6)
+            XCTAssertTrue(amber.waitForExistence(timeout: 5))
+            XCTAssertFalse(delete.exists)
+            amber.tap()
+            waitUntilGone(amber)
+
+            word.tap()
+            XCTAssertTrue(delete.waitForExistence(timeout: 5))
+            app.buttons["批注"].tap()
+            let editor = app.textViews["reader.highlight.note"]
+            XCTAssertTrue(editor.waitForExistence(timeout: 5))
+            editor.tap()
+            editor.typeText("2026")
+            let note = app.navigationBars["划线批注"]
+            note.buttons["保存"].tap()
+            waitUntilGone(note)
+
+            word.tap()
+            XCTAssertTrue(delete.waitForExistence(timeout: 5))
+            app.buttons["金句图"].tap()
+            let preview = app.images["reader.quoteCard.preview"]
+            XCTAssertTrue(preview.waitForExistence(timeout: 5))
+            XCTAssertTrue(preview.label.contains("2026"))
+            XCTAssertTrue(app.buttons["保存相册"].exists)
+            XCTAssertTrue(app.buttons["分享"].exists)
+            attachScreenshot(app)
+            let card = app.navigationBars["金句图"]
+            card.buttons["关闭"].tap()
+            waitUntilGone(card)
+
+            word.tap()
+            XCTAssertTrue(delete.waitForExistence(timeout: 5))
+            delete.tap()
+            waitUntilGone(delete)
+            word.press(forDuration: 0.6)
+            XCTAssertTrue(amber.waitForExistence(timeout: 5))
+            XCTAssertFalse(delete.exists)
+            // The blank right margin is normally the next-page tap zone.
+            reader.coordinate(withNormalizedOffset: .init(dx: 0.88, dy: 0.5)).tap()
+            waitUntilGone(amber)
+            XCTAssertFalse(app.buttons["目录"].exists)
+            if continuous {
+                XCTAssertEqual(try value("chapter", in: reader), 20)
+                XCTAssertEqual(try value("position", in: reader), position)
+            } else {
+                XCTAssertEqual(page.label, pageLabel)
+            }
+            app.terminate()
+        }
     }
 
     func testResegmentationCanBeToggledInPagedAndContinuousReaders() throws {

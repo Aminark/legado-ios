@@ -259,8 +259,7 @@ public struct BookSearchService: Sendable {
                 await withTaskGroup(of: (SourceSearchOutcome, TimeInterval).self) { group in
                     var complexRunning = 0
                     let complexLimit = min(concurrency, complexCap)
-                    func isComplex(_ source: BookSource) -> Bool { Self.isComplexSource(source) }
-                    let complexIDs = Set(ordered.filter(isComplex).map(\.id))
+                    let complexIDs = Set(ordered.filter(Self.isComplexSource).map(\.id))
                     let normal = ordered.enumerated().filter { !complexIDs.contains($0.element.id) }.map(\.offset)
                     let complex = ordered.enumerated().filter { complexIDs.contains($0.element.id) }.map(\.offset)
                     var normalIndex = 0
@@ -387,7 +386,6 @@ public struct BookSearchService: Sendable {
             let prepCancellation = RuleExecutionCancellation()
             var prepared = try await withTaskCancellationHandler {
                 try await RuleExecutionWorker.run {
-                    defer { RuleExecutionWorker.recycleVirtualMachineIfNeeded() }
                     let headers = try BookSourceHeaderResolver().resolve(
                         source,
                         cancellation: prepCancellation,
@@ -398,12 +396,14 @@ public struct BookSearchService: Sendable {
                     templateContext.cancellation = prepCancellation
                     templateContext.requestTimeout = timeoutLimit
                     templateContext.maximumResponseBytes = maximumResponseBytes
-                    return try urlBuilder.prepare(
+                    let prepared = try urlBuilder.prepare(
                         template,
                         context: templateContext,
                         baseURL: URL(string: source.bookSourceUrl),
                         defaultHeaders: headers
                     )
+                    RuleExecutionWorker.recycleVirtualMachineIfNeeded()
+                    return prepared
                 }
             } onCancel: {
                 prepCancellation.cancel()
@@ -538,7 +538,6 @@ public struct BookSearchService: Sendable {
                         var parsed: [SearchBook] = []
                         var itemDiagnostics: [RuleDiagnostic] = []
                         parsed.reserveCapacity(orderedItems.count)
-                        let sanitizer = MetadataTextSanitizer()
                         for item in orderedItems {
                             try cancellation.check()
                             // Drain JavaScriptCore temporaries after each result.
@@ -554,8 +553,7 @@ public struct BookSearchService: Sendable {
                                     page: page,
                                     cancellation: cancellation,
                                     requestTimeout: timeoutLimit,
-                                    maximumResponseBytes: maximumResponseBytes,
-                                    sanitizer: sanitizer
+                                    maximumResponseBytes: maximumResponseBytes
                                 )
                             }
                             RuleExecutionWorker.recycleVirtualMachineIfNeeded()
@@ -611,8 +609,7 @@ public struct BookSearchService: Sendable {
         page: Int,
         cancellation: RuleExecutionCancellation,
         requestTimeout: TimeInterval,
-        maximumResponseBytes: Int,
-        sanitizer: MetadataTextSanitizer
+        maximumResponseBytes: Int
     ) -> FieldEvaluation {
         var result = FieldEvaluation()
         var currentBook = Book(bookUrl: baseURL, name: "", origin: source.bookSourceUrl)
@@ -651,7 +648,7 @@ public struct BookSearchService: Sendable {
         context.book?.latestChapterTitle = lastChapter.joinedString
         let intro = evaluateSynchronously(rules.intro, item: item, baseURL: baseURL, context: context)
         context.variables = intro.variables
-        let cleanedIntro = sanitizer.clean(intro.joinedString)
+        let cleanedIntro = BookIntroContent.clean(intro.joinedString)
         context.book?.intro = cleanedIntro
         let coverURL = evaluateSynchronously(rules.coverUrl, item: item, baseURL: baseURL, context: context)
         context.variables = coverURL.variables

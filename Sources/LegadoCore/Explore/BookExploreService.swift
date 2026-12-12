@@ -1,5 +1,49 @@
 import Foundation
 
+/// The map lives for a single rule pipeline, including chained <js> blocks.
+/// Only value snapshots cross from the JavaScript worker to the caller.
+final class ExploreScriptState: @unchecked Sendable {
+    enum Mode: Sendable { case kinds, action, viewName, request }
+
+    let mode: Mode
+    private let lock = NSLock()
+    private var result: ExploreActionResult
+    private var saveSeconds: Int32 = 0
+    private var needsSave: Bool?
+
+    init(_ mode: Mode, infoMap: [String: String]) {
+        self.mode = mode
+        result = .init(infoMap: infoMap)
+    }
+
+    var snapshot: ExploreActionResult { lock.withLock { result } }
+    var canPersist: Bool { mode == .action || mode == .kinds }
+    func update(_ map: [String: String]) { lock.withLock { result.infoMap = map } }
+    func showMessage(_ text: String) { lock.withLock { result.toastMessage = text } }
+    func refresh() { lock.withLock { result.shouldRefreshExplore = true } }
+
+    func scheduleSave(seconds: Int32, need: Bool) {
+        lock.withLock {
+            saveSeconds = seconds
+            needsSave = need
+        }
+    }
+
+    /// A script may opt out of automatic persistence or commit an intermediate
+    /// value with saveNow(). A later save() can schedule another write.
+    func persist(_ map: [String: String], sourceID: String, immediately: Bool = false, byDefault: Bool = false) {
+        guard canPersist else { return }
+        let seconds: Int32? = lock.withLock {
+            guard immediately || (needsSave ?? byDefault) else { return nil }
+            needsSave = false
+            return saveSeconds
+        }
+        if let seconds {
+            BookSourceRuntimeStore.shared.saveExploreInfoMap(map, sourceID: sourceID, seconds: seconds)
+        }
+    }
+}
+
 public struct BookExploreService: Sendable {
     private let transport: any HTTPTransport
     private let urlBuilder: LegadoURLBuilder
@@ -21,51 +65,116 @@ public struct BookExploreService: Sendable {
         self.webViewExecutor = webViewExecutor
     }
 
-    public func kinds(for source: BookSource) async -> ExploreKindsReport {
+    public func loadExploreInfoMap(for source: BookSource) -> [String: String] {
+        let json = BookSourceRuntimeStore.shared.get(sourceID: source.id, key: "exploreInfoMap")
+        guard !json.isEmpty else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: Data(json.utf8))) ?? [:]
+    }
+
+    public func saveExploreInfoMap(_ map: [String: String], for source: BookSource) {
+        BookSourceRuntimeStore.shared.saveExploreInfoMap(map, sourceID: source.id)
+    }
+
+    public func evaluateViewName(
+        for kind: ExploreKind, source: BookSource, infoMap: [String: String]
+    ) async -> String {
+        // Sigma's short quoted labels are literals even when jsLib cannot run.
+        if let label = kind.viewName, (3...19).contains(label.utf16.count),
+           label.first == "'", label.last == "'" {
+            let text = label.dropFirst().dropLast()
+            if !text.contains("'"), !text.contains("\\") { return String(text) }
+        }
+        guard let rule = scriptRule(kind.viewName) else { return kind.title }
+        var context = RuleExecutionContext(baseURL: source.bookSourceUrl, source: source)
+        context.explore = ExploreScriptState(.viewName, infoMap: infoMap)
+        let evaluation = await engine.evaluate(rule, in: .string(infoMap[kind.title] ?? ""), context: context)
+        return evaluation.firstString ?? kind.title
+    }
+
+    public func executeAction(
+        for kind: ExploreKind, source: BookSource, infoMap: [String: String]
+    ) async -> ExploreActionResult {
+        let state = ExploreScriptState(.action, infoMap: infoMap)
+        var result = state.snapshot
+        if let rule = scriptRule(kind.action) {
+            var context = RuleExecutionContext(baseURL: source.bookSourceUrl, source: source)
+            context.explore = state
+            let evaluation = await engine.evaluate(rule, in: .string(infoMap[kind.title] ?? ""), context: context)
+            result = state.snapshot
+            result.diagnostics = evaluation.diagnostics
+        }
+        if !Task.isCancelled { state.persist(result.infoMap, sourceID: source.id, byDefault: true) }
+        return result
+    }
+
+    private func scriptRule(_ script: String?) -> String? {
+        guard let raw = script?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let prefix = raw.prefix(4).lowercased()
+        return prefix == "@js:" || prefix == "<js>" ? raw : "@js:" + raw
+    }
+
+    public func kinds(for source: BookSource, infoMap current: [String: String]? = nil) async -> ExploreKindsReport {
         guard let rule = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rule.isEmpty else { return .init() }
         var diagnostics: [RuleDiagnostic] = []
         let rendered: String
+        let initial = current ?? loadExploreInfoMap(for: source)
+        let state = ExploreScriptState(.kinds, infoMap: initial)
+        var infoMap = initial
         if rule.lowercased().hasPrefix("@js:") || rule.lowercased().hasPrefix("<js>") {
             var context = RuleExecutionContext(baseURL: source.bookSourceUrl, source: source)
-            context.isGeneratingExploreKinds = true
+            context.explore = state
             let result = await engine.evaluate(rule, in: .null, context: context)
             diagnostics = result.diagnostics
             rendered = result.values.first?.stringValue ?? ""
+            infoMap = state.snapshot.infoMap
         } else {
             rendered = rule
         }
         do {
-            return .init(kinds: try parseKinds(rendered), diagnostics: diagnostics)
+            let kinds = try parseKinds(rendered)
+            for kind in kinds where kind.controlKind == .toggle || kind.controlKind == .select {
+                if infoMap[kind.title]?.isEmpty != false {
+                    infoMap[kind.title] = kind.defaultValue ?? kind.options.first
+                }
+            }
+            if !Task.isCancelled { state.persist(infoMap, sourceID: source.id, byDefault: infoMap != initial) }
+            return .init(kinds: kinds, diagnostics: diagnostics, infoMap: infoMap)
         } catch let error as RuleEngineError {
-            return .init(diagnostics: diagnostics + [error.diagnostic])
+            return .init(diagnostics: diagnostics + [error.diagnostic], infoMap: initial)
         } catch {
             return .init(diagnostics: diagnostics + [.init(
                 severity: .error,
                 code: "explore.kinds",
                 message: error.localizedDescription,
                 rule: rule
-            )])
+            )], infoMap: initial)
         }
     }
 
     public func explore(
         source: BookSource,
         kind: ExploreKind,
-        page: Int = 1
+        page: Int = 1,
+        infoMap: [String: String]? = nil
     ) async -> SourceSearchOutcome {
         guard let template = kind.navigableURL else {
             return failure(source, code: "explore.url", message: "发现分类缺少 URL", rule: kind.title)
         }
         let rules = resolvedRules(source) ?? .init()
         let listRule = rules.bookList ?? ""
+        let explore = ExploreScriptState(.request, infoMap: infoMap ?? loadExploreInfoMap(for: source))
         do {
             let prepared = try await RuleExecutionWorker.run {
-                try urlBuilder.prepare(
+                var context = URLTemplateContext(page: page, source: source)
+                context.explore = explore
+                return try urlBuilder.prepare(
                     template,
-                    context: .init(page: page, source: source),
+                    context: context,
                     baseURL: URL(string: source.bookSourceUrl),
-                    defaultHeaders: BookSourceHeaderResolver().resolve(source)
+                    defaultHeaders: BookSourceHeaderResolver().resolve(
+                        source, cancellation: nil, requestTimeout: nil, explore: explore
+                    )
                 )
             }
             let timeout = min(max(Double(source.respondTime) / 1_000, 5), 180)
@@ -83,6 +192,7 @@ public struct BookExploreService: Sendable {
                 page: page,
                 source: source
             )
+            context.explore = explore
             let list = if listRule.isEmpty {
                 RuleEvaluation(variables: context.variables)
             } else if let root {
@@ -119,7 +229,6 @@ public struct BookExploreService: Sendable {
                         var parsed: [SearchBook] = []
                         var itemDiagnostics: [RuleDiagnostic] = []
                         parsed.reserveCapacity(items.count)
-                        let sanitizer = MetadataTextSanitizer()
                         for item in items {
                             try cancellation.check()
                             let fields = evaluateFieldsSynchronously(
@@ -131,7 +240,7 @@ public struct BookExploreService: Sendable {
                                 variables: listVariables,
                                 page: page,
                                 cancellation: cancellation,
-                                sanitizer: sanitizer
+                                explore: explore
                             )
                             itemDiagnostics += fields.diagnostics
                             guard let name = fields.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
@@ -236,7 +345,7 @@ public struct BookExploreService: Sendable {
         variables: [String: String],
         page: Int,
         cancellation: RuleExecutionCancellation,
-        sanitizer: MetadataTextSanitizer
+        explore: ExploreScriptState
     ) -> Fields {
         var book = Book(bookUrl: baseURL, name: "", origin: source.bookSourceUrl)
         book.originName = source.bookSourceName
@@ -251,6 +360,7 @@ public struct BookExploreService: Sendable {
             isHTMLFragment: true
         )
         context.cancellation = cancellation
+        context.explore = explore
         var result = Fields()
         let name = evaluateSynchronously(rules.name, item: item, baseURL: baseURL, context: context)
         context.variables = name.variables
@@ -272,7 +382,7 @@ public struct BookExploreService: Sendable {
         context.book?.latestChapterTitle = lastChapter.joinedString
         let intro = evaluateSynchronously(rules.intro, item: item, baseURL: baseURL, context: context)
         context.variables = intro.variables
-        let cleanedIntro = sanitizer.clean(intro.joinedString)
+        let cleanedIntro = BookIntroContent.clean(intro.joinedString)
         context.book?.intro = cleanedIntro
         let cover = evaluateSynchronously(rules.coverUrl, item: item, baseURL: baseURL, context: context)
         context.variables = cover.variables

@@ -35,10 +35,11 @@ struct ReaderScrollView: UIViewRepresentable {
         var parent: ReaderScrollView
         private(set) var blocks: [ReaderScrollBlock] = []
         private var chapterLayouts: [Int: ReaderScrollChapterLayout] = [:]
+        private let selectionController = ReaderSelectionController()
         private weak var view: ReaderScrollCollectionView?
         var displayLink: CADisplayLink?
         private var lastTimestamp: CFTimeInterval = 0
-        private var styleKey = ""
+        private var styleKey: (shared: String, highlights: [Int: [ReaderHighlightSpan]])?
         private var viewportHeight: CGFloat = 0
         private var revision: Int?
         private var restored = false
@@ -75,6 +76,9 @@ struct ReaderScrollView: UIViewRepresentable {
             let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
             tap.delegate = self
             collection.addGestureRecognizer(tap)
+            selectionController.install(on: collection, tap: tap) { [weak self] in
+                self?.selectionFragments() ?? []
+            }
             collection.viewportChanged = { [weak self, weak collection] in
                 guard let self, let collection else { return }
                 self.update(collection)
@@ -89,7 +93,7 @@ struct ReaderScrollView: UIViewRepresentable {
 
         func update(_ view: ReaderScrollCollectionView) {
             let config = parent.configuration
-            let shouldAnimate = config.isAutoReading && !config.isAutoReadPaused && !config.holdsDisplayedPage
+            let shouldAnimate = config.isAutoReading && !config.isAutoReadPaused && !config.holdsDisplayedPage && config.selection == nil
             if displayLink?.isPaused != !shouldAnimate {
                 displayLink?.isPaused = !shouldAnimate
                 if !shouldAnimate { lastTimestamp = 0 }
@@ -98,8 +102,8 @@ struct ReaderScrollView: UIViewRepresentable {
             applying = true
             defer { applying = false }
             let overlap = CGFloat(config.headerInset + config.footerInset) + CGFloat(config.fontSize * 2)
-            config.hardwareInput?.turn = { [weak view] direction in
-                guard let view else { return }
+            config.hardwareInput?.turn = { [weak self, weak view] direction in
+                guard let self, let view, !self.selectionController.isActive else { return }
                 let bottom = max(0, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
                 let stride = max(1, view.bounds.height - overlap)
                 let y = min(max(0, view.contentOffset.y + CGFloat(direction) * stride), bottom)
@@ -123,9 +127,14 @@ struct ReaderScrollView: UIViewRepresentable {
                 requestedBehind = nil
                 lastPageKey = ""
             }
-            let newStyleKey = config.scrollTypographyKey + "|\(config.media.revision)|\(view.bounds.width)"
-            let styleChanged = styleKey != newStyleKey
-            let changedChapters = Set(parent.chapters.filter { chapterLayouts[$0.id]?.chapter != $0 }.map(\.id))
+            // A newly prefetched chapter can bring highlights of its own.
+            // Keep the other TextKit layouts alive during deceleration.
+            let shared = config.scrollTypographyKey + "|\(config.media.revision)|\(view.bounds.width)|\(config.usesDarkPaper)"
+            let highlights = Dictionary(grouping: config.highlights, by: \.chapterIndex)
+            let styleChanged = styleKey?.shared != shared
+            let changedChapters = Set(parent.chapters.filter {
+                chapterLayouts[$0.id]?.chapter != $0 || styleKey?.highlights[$0.id] != highlights[$0.id]
+            }.map(\.id))
             let contentChanged = styleChanged || viewportHeight != view.bounds.height || parent.chapters.count != chapterLayouts.count
                 || !changedChapters.isEmpty
             if contentChanged {
@@ -156,7 +165,7 @@ struct ReaderScrollView: UIViewRepresentable {
                 let insertions = newIDs.indices.filter { !oldSet.contains(newIDs[$0]) }.map { IndexPath(item: $0, section: 0) }
                 if !deletions.isEmpty { requestedAhead = nil; requestedBehind = nil }
                 chapterLayouts = layouts
-                styleKey = newStyleKey
+                styleKey = (shared, highlights)
                 viewportHeight = view.bounds.height
                 #if DEBUG
                 let wasDecelerating = view.isDecelerating
@@ -214,6 +223,11 @@ struct ReaderScrollView: UIViewRepresentable {
                     seek(chapter: parent.activeIndex, position: position, includeHeading: position == 0)
                 }
             } else { jumpKey = nil }
+            selectionController.update(config)
+            // Never reset the collection view's pan during ordinary scrolling.
+            if view.panGestureRecognizer.isEnabled == selectionController.isActive {
+                view.panGestureRecognizer.isEnabled = !selectionController.isActive
+            }
             scheduleReport()
         }
 
@@ -231,7 +245,8 @@ struct ReaderScrollView: UIViewRepresentable {
                 tint: parent.configuration.foregroundColor,
                 backgroundColor: parent.configuration.backgroundColor
             ) { [weak self] index in
-                self?.parent.onOpenComments(index)
+                guard let self, !self.selectionController.dismiss() else { return }
+                self.parent.onOpenComments(index)
             }
         }
 
@@ -385,20 +400,37 @@ struct ReaderScrollView: UIViewRepresentable {
             return true
         }
 
+        private func selectionFragments() -> [ReaderTextFragment] {
+            guard !parent.configuration.holdsDisplayedPage, let view,
+                  let layout = view.collectionViewLayout as? ReaderContinuousLayout,
+                  let first = layout.row(at: view.bounds.minY), let last = layout.row(at: view.bounds.maxY) else { return [] }
+            return (first...last).compactMap { row in
+                guard blocks.indices.contains(row) else { return nil }
+                let block = blocks[row], layoutFrame = layout.frames[row]
+                let chapter = block.chapter
+                guard chapter.chapter.error == nil, !chapter.chapter.content.isEmpty else { return nil }
+                return ReaderTextFragment(chapterIndex: chapter.chapter.id, text: chapter.chapter.content,
+                                          inline: chapter.inline, bodyStart: chapter.bodyStart,
+                                          manager: chapter.manager, container: chapter.container,
+                                          origin: CGPoint(x: chapter.left, y: layoutFrame.minY - block.top),
+                                          frame: layoutFrame.intersection(view.bounds))
+            }
+        }
+
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
             guard let view, !view.isDragging, !view.isDecelerating else { return }
             let point = gesture.location(in: view)
-            if let row = (view.collectionViewLayout as? ReaderContinuousLayout)?.row(at: point.y),
-               blocks[row].chapter.chapter.error != nil {
-                parent.configuration.onTapAction(0)
-                return
-            }
             if let layout = view.collectionViewLayout as? ReaderContinuousLayout, let row = layout.row(at: point.y),
                blocks.indices.contains(row) {
                 let block = blocks[row]
+                if block.chapter.chapter.error != nil {
+                    if !selectionController.dismiss() { parent.configuration.onTapAction(0) }
+                    return
+                }
                 let local = CGPoint(x: point.x - block.chapter.left, y: point.y - layout.frames[row].minY + block.top)
                 if parent.configuration.media.activate(at: local, manager: block.chapter.manager, container: block.chapter.container) { return }
             }
+            if selectionController.tapped(at: point) { return }
             let x = point.x - view.bounds.minX, y = point.y - view.bounds.minY
             let column = min(max(Int(x / max(view.bounds.width / 3, 1)), 0), 2)
             let row = min(max(Int(y / max(view.bounds.height / 3, 1)), 0), 2)
@@ -410,7 +442,8 @@ struct ReaderScrollView: UIViewRepresentable {
 
         @objc private func step(_ link: CADisplayLink) {
             defer { lastTimestamp = link.timestamp }
-            guard !parent.configuration.holdsDisplayedPage, let view, lastTimestamp > 0, parent.configuration.isAutoReading,
+            guard !parent.configuration.holdsDisplayedPage, !selectionController.isActive,
+                  let view, lastTimestamp > 0, parent.configuration.isAutoReading,
                   !parent.configuration.isAutoReadPaused, !view.isDragging, !view.isDecelerating else { return }
             let elapsed = min(link.timestamp - lastTimestamp, 0.1)
             let maximum = max(view.contentSize.height - view.bounds.height, 0)
@@ -493,7 +526,11 @@ final class ReaderContinuousLayout: UICollectionViewLayout {
     }
 
     override func layoutAttributesForItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
-        guard frames.indices.contains(indexPath.item) else { return nil }
+        // During batch insertion UIKit can still query the previous item count
+        // after the geometry for the incoming chapter has been installed.
+        guard indexPath.section == 0, frames.indices.contains(indexPath.item),
+              let collectionView, collectionView.numberOfSections > 0,
+              indexPath.item < collectionView.numberOfItems(inSection: 0) else { return nil }
         let attributes = UICollectionViewLayoutAttributes(forCellWith: indexPath)
         attributes.frame = frames[indexPath.item]
         return attributes
@@ -544,6 +581,9 @@ final class ReaderScrollChapterLayout {
         inline = configuration.media.document(body, chapter: chapter.id)
         attributed.append(configuration.media.render(body, inline: inline, attributes: typography.bodyAttributes,
                                                       width: textWidth, chapter: chapter.id))
+        if chapter.error == nil, !chapter.content.isEmpty {
+            configuration.applyHighlights(to: attributed, chapter: chapter.id, text: body, bodyStart: bodyStart, inline: inline)
+        }
         storage = NSTextStorage(attributedString: attributed)
         storage.addLayoutManager(manager)
         manager.addTextContainer(container)

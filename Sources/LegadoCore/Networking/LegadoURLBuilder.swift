@@ -7,6 +7,7 @@ public enum HTTPMethod: String, Codable, Sendable {
 }
 
 public struct URLTemplateContext: Sendable {
+    var explore: ExploreScriptState?
     var cancellation: RuleExecutionCancellation?
     var nestedRuleDepth = 0
     var requestTimeout: TimeInterval?
@@ -47,6 +48,7 @@ public struct URLTemplateContext: Sendable {
 }
 
 public struct PreparedRequest: Sendable {
+    var explore: ExploreScriptState?
     var redirectOrigin: URL?
     var maximumResponseBytes: Int?
     var webViewCookies: [HTTPCookie] = []
@@ -344,7 +346,7 @@ public struct LegadoURLBuilder: Sendable {
                 headers["Content-Type"] = "application/x-www-form-urlencoded; charset=\(charsetName)"
             }
         }
-        return .init(
+        var prepared = PreparedRequest(
             ruleURL: template,
             url: url,
             method: options.method,
@@ -369,6 +371,8 @@ public struct LegadoURLBuilder: Sendable {
             suppressesUserAgent: suppressesUserAgent,
             resolvedRuleURL: Self.resolve(rendered, against: baseURL ?? url)
         )
+        prepared.explore = context.explore
+        return prepared
     }
 
     private static let queryDelimiters: CharacterSet = {
@@ -537,6 +541,7 @@ public struct LegadoURLBuilder: Sendable {
                 rssArticle: context.rssArticle
             )
         execution.cancellation = context.cancellation
+        execution.explore = context.explore
         execution.nestedRuleDepth = context.nestedRuleDepth
         execution.requestTimeout = context.requestTimeout
         execution.maximumResponseBytes = context.maximumResponseBytes

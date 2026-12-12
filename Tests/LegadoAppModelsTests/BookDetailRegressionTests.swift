@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 import LegadoCore
@@ -5,6 +6,75 @@ import LegadoCore
 
 @MainActor
 struct BookDetailRegressionTests {
+    @Test func detailReparsesRichIntroWhenRestoringAndClearingUserSettings() {
+        let source = BookSource(bookSourceUrl: "https://intro.test", bookSourceName: "源")
+        var search = SearchBook(bookURL: source.id + "/book", origin: source.id, originName: "源", type: 0, name: "书")
+        search.intro = "<md>**原简介**</md>"
+        let model = BookDetailViewModel(searchBook: search, source: source, chapterRepository: InMemoryBookChapterRepository())
+        #expect(model.introContent == .markdown("**原简介**"))
+        var stored = model.book
+        stored.customIntro = "<usehtml><i>自定义</i></usehtml>"
+        model.restoreUserSettings(from: stored)
+        #expect(model.introContent == .html("<i>自定义</i>"))
+        stored.customIntro = nil
+        model.restoreUserSettings(from: stored)
+        #expect(model.introContent == .markdown("**原简介**"))
+        stored.intro = "<useweb><p>更新</p></useweb>"
+        model.restoreLibraryBook(from: stored)
+        #expect(model.introContent == .web(html: "<p>更新</p>"))
+        stored.intro = "<p>普通</p>"
+        model.restoreLibraryBook(from: stored)
+        #expect(model.introContent == .plain("普通"))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func detailCacheCountsOnlyReadableHitsAndSuccessfulWrites(blockWrites: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChapterContentCache(directory: directory)
+        var source = BookSource(bookSourceUrl: "https://cache-detail.test", bookSourceName: "测试源")
+        var content = ContentRule()
+        content.content = "@CSS:h1@text"
+        source.ruleContent = content
+        let search = SearchBook(bookURL: source.id + "/novel", origin: source.id, originName: "测试源", type: 0, name: "书")
+        let model = BookDetailViewModel(searchBook: search, source: source,
+                                        service: NetworkBookService(transport: DetailTransport()),
+                                        chapterRepository: InMemoryBookChapterRepository(), chapterCache: cache)
+        let chapters = ["cached", "book", "missing"].enumerated().map { index, path in
+            BookChapter(url: source.id + "/" + path, title: path, bookUrl: search.bookURL, index: index)
+        }
+        let report = BookSourceSwitchReport(book: model.book, chapters: chapters, exactChapterMatch: true)
+        model.applySourceSwitch(report, source: source)
+        if blockWrites {
+            try Data().write(to: directory)
+        } else {
+            try await cache.save(.init(bookURL: search.bookURL, chapterURL: chapters[0].url, content: "已下载", sourceID: source.id))
+        }
+
+        model.cacheRemaining()
+        for await active in model.$isCaching.values where !active { break }
+
+        #expect(model.cacheTotal == 3)
+        #expect(model.cacheCompleted == (blockWrites ? 0 : 2))
+        #expect(model.cacheFailed == (blockWrites ? 3 : 1))
+        if !blockWrites {
+            #expect(try await cache.load(bookURL: search.bookURL, chapterURL: chapters[1].url) != nil)
+            #expect(try await cache.load(bookURL: search.bookURL, chapterURL: chapters[2].url) == nil)
+        }
+        model.applySourceSwitch(report, source: source)
+        #expect(model.cacheTotal == 0 && model.cacheCompleted == 0 && model.cacheFailed == 0)
+    }
+
+    @Test func cancellingPartialCacheDoesNotLeaveACompletionCard() {
+        let book = Book(bookUrl: "book", name: "书", origin: "source")
+        let chapters = (0..<5).map { BookChapter(url: "\($0)", title: "章", bookUrl: book.bookUrl, index: $0) }
+        let model = BookDetailViewModel(demoBook: book, source: .init(bookSourceUrl: "source", bookSourceName: "源"), chapters: chapters)
+        #expect(model.isCaching && model.cacheCompleted > 0 && model.cacheCompleted < model.cacheTotal)
+        model.cancelCaching()
+        #expect(!model.isCaching)
+        #expect(model.cacheTotal == 0 && model.cacheCompleted == 0 && model.cacheFailed == 0)
+    }
+
     @Test func shelvedSearchResultUsesStoredDirectoryUntilExplicitRefresh() async throws {
         var source = BookSource(bookSourceUrl: "https://detail-regression.test", bookSourceName: "源")
         var info = BookInfoRule()
@@ -330,6 +400,7 @@ struct BookDetailRegressionTests {
         stored.customTag = "自定义标签"
         stored.customCoverUrl = "https://custom.test/cover"
         stored.customIntro = "自定义简介"
+        stored.remark = "读到这里再回看序章"
         var config = BookReadConfig()
         config.pageAnim = 3
         config.ttsEngine = "custom-tts"
@@ -359,6 +430,7 @@ struct BookDetailRegressionTests {
         #expect(model.book.customTag == stored.customTag)
         #expect(model.book.customCoverUrl == stored.customCoverUrl)
         #expect(model.book.customIntro == stored.customIntro)
+        #expect(model.book.remark == stored.remark)
         #expect(model.book.readConfig == stored.readConfig)
         #expect(model.book.syncTime == 900)
         #expect(model.book.durChapterIndex == 1)
@@ -368,12 +440,14 @@ struct BookDetailRegressionTests {
         #expect(model.book.totalChapterNum == 2)
 
         stored.group = 16
+        stored.remark = nil
         stored.canUpdate = true
         stored.durChapterPos = 321
         stored.durChapterTime = 600
         model.restoreUserSettings(from: stored)
         model.restoreReadingProgress(from: stored)
         #expect(model.book.group == 16)
+        #expect(model.book.remark == nil)
         #expect(model.book.canUpdate)
         #expect(model.book.durChapterPos == 321)
         #expect(model.book.totalChapterNum == 2)

@@ -326,6 +326,7 @@ public actor LibraryBackupService {
             guard var existing = localByID[book.id] ?? localByWork[[book.name, book.author]] else { continue }
             // Keep the local file and metadata; the normal merge still chooses progress by its timestamp.
             existing.copyProgress(from: book)
+            existing.mergeRemark(from: book)
             existing.group |= book.group
             incoming.relocateLocalBook(at: index, to: existing.bookUrl)
             incoming.books[index] = existing

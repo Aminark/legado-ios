@@ -42,11 +42,14 @@ public actor LocalFileService {
         ).compactMap { url in
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
             guard values.isRegularFile == true, values.isSymbolicLink != true, LocalBookService.supports(url) else { return nil }
-            return .init(url: url, bytes: Int64(values.fileSize ?? 0), modified: values.contentModificationDate)
+            // Directory enumeration can expand /var to /private/var. Keep the
+            // same URL used by import, shelf identity and subsequent validation.
+            let managedURL = directory.appendingPathComponent(url.lastPathComponent, isDirectory: false)
+            return .init(url: managedURL, bytes: Int64(values.fileSize ?? 0), modified: values.contentModificationDate)
         }.sorted { $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
     }
 
-    public func importFile(from source: URL) throws -> URL {
+    public func importFile(from source: URL, reserving reservedNames: Set<String> = []) throws -> URL {
         guard LocalBookService.supports(source) else { throw LocalBookError.unsupportedFormat }
         var coordinationError: NSError?
         var result: Result<URL, Error>?
@@ -58,6 +61,7 @@ public actor LocalFileService {
                 // File providers can preserve the extension's case differently between
                 // imports. Reserve names case-insensitively before asking Cocoa to copy.
                 let occupiedNames = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path).map { $0.lowercased() })
+                    .union(reservedNames.map { $0.lowercased() })
                 let stem = source.deletingPathExtension().lastPathComponent
                 var target = directory.appendingPathComponent(source.lastPathComponent)
                 var suffix = 2
@@ -74,7 +78,7 @@ public actor LocalFileService {
         return try result.get()
     }
 
-    public func rename(_ source: URL, to name: String) throws -> URL {
+    public func rename(_ source: URL, to name: String, reserving reservedNames: Set<String> = []) throws -> URL {
         try validate(source)
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.hasPrefix("."),
@@ -86,7 +90,8 @@ public actor LocalFileService {
         guard filename.utf8.count <= 255 else { throw LocalFileError.invalidName }
         let target = directory.appendingPathComponent(filename)
         if source.standardizedFileURL == target.standardizedFileURL { return source }
-        guard !FileManager.default.fileExists(atPath: target.path) else { throw LocalFileError.alreadyExists }
+        guard !reservedNames.contains(where: { $0.caseInsensitiveCompare(filename) == .orderedSame }),
+              !FileManager.default.fileExists(atPath: target.path) else { throw LocalFileError.alreadyExists }
         try FileManager.default.moveItem(at: source, to: target)
         return target
     }

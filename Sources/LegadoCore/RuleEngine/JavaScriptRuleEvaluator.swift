@@ -7,7 +7,7 @@ import SwiftSoup
 public struct RuleExecutionContext: Sendable {
     var nestedRuleDepth = 0
     var replacesEachListItem = false
-    var isGeneratingExploreKinds = false
+    var explore: ExploreScriptState?
     var cancellation: RuleExecutionCancellation?
     var requestTimeout: TimeInterval?
     var maximumResponseBytes: Int?
@@ -403,15 +403,19 @@ public struct JavaScriptRuleEvaluator: Sendable {
         try await RuleExecutionWorker.run {
             let variables = book.variable.flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) } ?? [:]
             let result = try RuleExecutionWorker.withVirtualMachine { virtualMachine in
-                try evaluate(
+                // preUpdateJs receives a Codable snapshot. Keep personal notes out of source scripts.
+                var metadata = book
+                metadata.remark = nil
+                return try evaluate(
                     script: script + "\n;JSON.stringify(book)", result: .null,
-                    executionContext: .init(variables: variables, baseURL: book.bookUrl, source: source, book: book),
+                    executionContext: .init(variables: variables, baseURL: book.bookUrl, source: source, book: metadata),
                     virtualMachine: virtualMachine, stringifyResult: false, bookRefresher: refresher
                 )
             }
             var updated: Book
             do { updated = try JSONDecoder().decode(Book.self, from: Data(result.value.stringValue.utf8)) }
             catch { throw RuleEngineError.invalidInput(rule: script, expected: "更新前脚本产生了无效书籍字段：\(error.localizedDescription)") }
+            updated.remark = book.remark
             updated.variable = result.variables.isEmpty ? nil : String(decoding: try JSONEncoder().encode(result.variables), as: UTF8.self)
             return updated
         }
@@ -544,6 +548,9 @@ public struct JavaScriptRuleEvaluator: Sendable {
         if let source = executionContext.source { installCache(in: context, sourceID: source.id) }
         installJavaImporterCompatibility(in: context)
         installSource(in: context, source: executionContext.source, variables: box)
+        if let explore = executionContext.explore {
+            installExploreInfoMap(explore, sourceID: executionContext.source?.id, in: context)
+        }
         installBook(in: context, book: executionContext.book)
         if let bookRefresher, let book = executionContext.book {
             try installUpdatableBook(in: context, book: book, variables: box, refresher: bookRefresher)
@@ -629,6 +636,10 @@ public struct JavaScriptRuleEvaluator: Sendable {
         }
         guard value.stringValue.utf8.count <= maximumResultLength else {
             throw RuleEngineError.resourceLimit(rule: script, detail: "JavaScript 结果超过长度上限")
+        }
+        if let explore = executionContext.explore, explore.canPersist {
+            let map = try exploreValues(context.objectForKeyedSubscript("infoMap")?.toObject(), script: script)
+            explore.update(map)
         }
         if let error = box.error { throw error }
         try executionContext.checkCancellation()
@@ -1079,7 +1090,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
         java?.setObject(ajaxAll, forKeyedSubscript: "ajaxAll" as NSString)
         java?.setObject(connect, forKeyedSubscript: "connect" as NSString)
         java?.setObject(directRequest, forKeyedSubscript: "__directRequest" as NSString)
-        if let interaction {
+        if let explore = executionContext.explore, explore.mode == .action {
+            let message: @convention(block) (String) -> Void = { explore.showMessage($0) }
+            let refresh: @convention(block) () -> Void = { explore.refresh() }
+            java?.setObject(message, forKeyedSubscript: "toast" as NSString)
+            java?.setObject(message, forKeyedSubscript: "longToast" as NSString)
+            java?.setObject(refresh, forKeyedSubscript: "refreshExplore" as NSString)
+        } else if let interaction {
             let browse: @convention(block) (String, String, Bool) -> [String: String] = { address, title, waits in
                 interaction.browse(address, title: title, waitsForDismissal: waits)
             }
@@ -1213,7 +1230,8 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 $0,
                 cancellation: executionContext.cancellation,
                 requestTimeout: executionContext.requestTimeout,
-                maximumResponseBytes: executionContext.maximumResponseBytes
+                maximumResponseBytes: executionContext.maximumResponseBytes,
+                explore: executionContext.explore
             )
         } ?? [:]
         requestHeaders.merge(headers) { _, explicit in explicit }
@@ -1265,7 +1283,8 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 $0,
                 cancellation: executionContext.cancellation,
                 requestTimeout: executionContext.requestTimeout,
-                maximumResponseBytes: executionContext.maximumResponseBytes
+                maximumResponseBytes: executionContext.maximumResponseBytes,
+                explore: executionContext.explore
             )
         } ?? [:]
         headers.merge(extraHeaders) { _, extra in extra }
@@ -1277,6 +1296,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             source: source, book: executionContext.book, chapter: executionContext.chapter, rssArticle: executionContext.rssArticle
         )
         requestContext.cancellation = executionContext.cancellation
+        requestContext.explore = executionContext.explore
         requestContext.nestedRuleDepth = executionContext.nestedRuleDepth
         requestContext.requestTimeout = executionContext.requestTimeout
         requestContext.maximumResponseBytes = executionContext.maximumResponseBytes
@@ -1354,6 +1374,57 @@ public struct JavaScriptRuleEvaluator: Sendable {
             }
         }
         throw lastError
+    }
+
+    private func exploreValues(_ input: Any?, script: String) throws -> [String: String] {
+        let map = JSONValue.bridge(input)
+        guard case .object(let values) = map else {
+            throw RuleEngineError.invalidInput(rule: script, expected: "发现 infoMap 必须为对象")
+        }
+        guard map.stringValue.utf8.count <= maximumResultLength else {
+            throw RuleEngineError.resourceLimit(rule: script, detail: "发现控件数据超过长度上限")
+        }
+        return values.mapValues(\.stringValue)
+    }
+
+    private func installExploreInfoMap(_ state: ExploreScriptState, sourceID: String?, in context: JSContext) {
+        context.setObject(state.snapshot.infoMap, forKeyedSubscript: "infoMap" as NSString)
+        if state.canPersist, let sourceID {
+            let save: @convention(block) (Int32, Bool) -> Void = { state.scheduleSave(seconds: $0, need: $1) }
+            let saveNow: @convention(block) (Any?) -> Bool = { value in
+                guard let map = try? self.exploreValues(value, script: "infoMap.saveNow()") else { return false }
+                state.persist(map, sourceID: sourceID, immediately: true)
+                return true
+            }
+            context.setObject(save, forKeyedSubscript: "__scheduleExploreSave" as NSString)
+            context.setObject(saveNow, forKeyedSubscript: "__commitExploreSave" as NSString)
+        }
+        // Prototype methods stay out of for-in, JSON.stringify and the persisted map.
+        context.evaluateScript("""
+            (function (schedule, commit) {
+              class InfoMap {
+                get(key) { return arguments.length ? (this.containsKey(key) ? this[key] : null) : this; }
+                put(key, value) { const old = this.get(key); this[key] = String(value); return old; }
+                remove(key) { const old = this.get(key); delete this[key]; return old; }
+                putAll(other) {
+                  for (const key of Object.keys(other)) {
+                    if (typeof other[key] !== 'function') this.put(key, other[key]);
+                  }
+                }
+                set(other) { this.clear(); this.putAll(other); }
+                containsKey(key) { return Object.prototype.hasOwnProperty.call(this, key); }
+                containsValue(value) { return Object.values(this).includes(value); }
+                isEmpty() { return Object.keys(this).length === 0; }
+                size() { return Object.keys(this).length; }
+                clear() { for (const key of Object.keys(this)) delete this[key]; }
+                save(time = 0, need = true) { if (schedule) schedule(time, need); }
+                saveNow() { if (commit && !commit(this)) throw new Error('发现控件数据无效或超过长度上限'); }
+              }
+              Object.setPrototypeOf(infoMap, InfoMap.prototype);
+            })(this.__scheduleExploreSave, this.__commitExploreSave);
+            delete this.__scheduleExploreSave;
+            delete this.__commitExploreSave;
+            """)
     }
 
     private func installSource(in context: JSContext, source: BookSource?, variables: AnyObject) {
@@ -2262,6 +2333,8 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
     }
 
     public func get(sourceID: String, key: String) -> String {
+        // Keep discovery controls under the key cleared by deleteSourceVariables.
+        if key == "exploreInfoMap" { return persistent.get("infoMap_\(sourceID)") ?? "" }
         lock.lock()
         defer { lock.unlock() }
         if let value = values[sourceID]?[key] { return value }
@@ -2271,7 +2344,24 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
         return value
     }
 
+    func saveExploreInfoMap(_ map: [String: String], sourceID: String, seconds: Int32 = 0) {
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        let value = map.isEmpty ? "" : String(decoding: data, as: UTF8.self)
+        putExploreInfoMap(value, sourceID: sourceID, seconds: seconds)
+    }
+
+    private func putExploreInfoMap(_ value: String, sourceID: String, seconds: Int32) {
+        let cacheKey = "infoMap_\(sourceID)"
+        guard !value.isEmpty else { persistent.remove(cacheKey); return }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        persistent.put(cacheKey, value: value, deadline: seconds == 0 ? 0 : now + Int64(seconds) * 1_000)
+    }
+
     public func put(sourceID: String, key: String, value: String) {
+        if key == "exploreInfoMap" {
+            putExploreInfoMap(value, sourceID: sourceID, seconds: 0)
+            return
+        }
         lock.lock()
         if (key == "loginInfo" || key == "loginHeader"), values[sourceID]?[key] != value {
             loginRevisions[sourceID, default: 0] &+= 1

@@ -3,6 +3,24 @@ import Testing
 @testable import LegadoCore
 
 struct BookUpdateCoordinatorTests {
+    @Test func directoryRefreshKeepsShelfRemarkIncludingEditsDuringLoading() {
+        var original = Book(bookUrl: "book", name: "书", origin: "source")
+        original.remark = "原备注"
+        var prepared = original
+        prepared.remark = nil
+        prepared.tocUrl = "new-toc"
+        let merger = BookUpdateMerger()
+        let chapter = BookChapter(url: "1", title: "第一章", bookUrl: original.id, index: 0)
+        for text in [original.remark, "刚编辑的备注", nil] {
+            var current = original
+            current.remark = text
+            let merged = merger.applyingPreparation(original: original, current: current, prepared: prepared)
+            let result = merger.merge(book: merged, oldChapters: [], newChapters: [chapter], now: 123)
+            #expect(result.book.tocUrl == "new-toc")
+            #expect(result.book.remark == text)
+        }
+    }
+
     @Test func failedDirectorySaveKeepsPersistedProgressAndReportsFailure() async throws {
         let old = [BookChapter(url: "1", title: "第一章", bookUrl: "book", index: 0)]
         let incoming = old + [BookChapter(url: "2", title: "第二章", bookUrl: "book", index: 1)]

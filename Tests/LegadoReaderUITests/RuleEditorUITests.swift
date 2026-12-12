@@ -460,14 +460,20 @@ final class RuleEditorUITests: XCTestCase {
             json.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             XCTAssertFalse(open.exists && open.isEnabled, "JSON must not be selectable as a local book")
         }
-        txt.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
-        let uppercase = pickerFiles.matching(NSPredicate(format: "label BEGINSWITH %@", "TXT-Uppercase")).firstMatch
-        XCTAssertTrue(uppercase.waitForExistence(timeout: 5))
-        uppercase.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
         let epub = pickerFiles.matching(NSPredicate(format: "label BEGINSWITH %@", "EPUB-Book")).firstMatch
         XCTAssertTrue(epub.waitForExistence(timeout: 5))
         XCTAssertTrue(epub.isEnabled)
-        epub.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+        epub.tap()
+        txt.tap()
+        // Files exposes the last row to accessibility even when the floating
+        // tab bar covers its icon. Bring it into view before selecting it.
+        let uppercase = pickerFiles.matching(NSPredicate(format: "label BEGINSWITH %@", "TXT-Uppercase")).firstMatch
+        XCTAssertTrue(uppercase.waitForExistence(timeout: 5))
+        if !uppercase.isHittable || uppercase.frame.midY > app.frame.maxY - 100 {
+            app.collectionViews["File View"].swipeUp()
+        }
+        XCTAssertTrue(uppercase.isEnabled && uppercase.isHittable)
+        uppercase.tap()
         XCTAssertTrue(open.waitForExistence(timeout: 5))
         XCTAssertTrue(open.isEnabled)
         attach(app, name: "TXT selectable and JSON excluded")

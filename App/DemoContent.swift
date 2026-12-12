@@ -133,26 +133,40 @@ enum DemoContent {
     }()
 
     static let readRecords: [ReadRecord] = {
+        let service = ReadingActivityService()
         let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
-        func key(_ offset: Int) -> String {
-            let date = calendar.date(byAdding: .day, value: offset, to: today) ?? today
-            let components = calendar.dateComponents([.year, .month, .day], from: date)
-            return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
-        }
-        return [
-            .init(
-                deviceId: "ios-simulator",
-                bookName: books[0].name,
-                readTime: 5_460_000,
-                dailyReadTimes: [key(-2): 1_020_000, key(-1): 1_440_000, key(0): 1_260_000]
-            ),
-            .init(
-                deviceId: "ios-simulator",
-                bookName: books[1].name,
-                readTime: 2_220_000,
-                dailyReadTimes: [key(-4): 720_000, key(-1): 540_000]
+        let now = Date()
+        var records: [ReadRecord] = []
+
+        func read(_ book: Book, chapter: Int, title: String? = nil, daysAgo: Int, hour: Int, minutes: Int) {
+            guard let day = calendar.date(byAdding: .day, value: -daysAgo, to: now),
+                  let finish = calendar.date(bySettingHour: hour, minute: (chapter * 17) % 60, second: 0, of: day)
+            else { return }
+            let end = min(now, finish)
+            let available = Int(end.timeIntervalSince(calendar.startOfDay(for: day)) / 60)
+            records = service.addingReadTime(
+                Int64(min(minutes, available)) * 60_000, deviceID: "ios-simulator", bookName: book.name,
+                now: Int64(end.timeIntervalSince1970 * 1_000), to: records, calendar: calendar,
+                chapterIndex: chapter, chapterTitle: title
             )
-        ]
+        }
+
+        // A fixed rhythm that shifts from week to week, including days off.
+        let durations = [0, 34, 17, 0, 42, 12, 0, 26, 69, 0, 53, 9, 0, 0, 32, 25, 0, 65, 0]
+        var chapter = 0
+        for daysAgo in stride(from: 111, through: 5, by: -1) {
+            let minutes = durations[daysAgo % durations.count]
+            guard minutes > 0 else { continue }
+            read(books[1], chapter: chapter, daysAgo: daysAgo, hour: daysAgo.isMultiple(of: 3) ? 8 : 21, minutes: minutes)
+            chapter += 1
+        }
+        read(books[1], chapter: 62, title: "第六十三章 · 星图", daysAgo: 4, hour: 13, minutes: 12)
+        read(books[0], chapter: 0, title: readerChapters[0].title, daysAgo: 3, hour: 21, minutes: 37)
+        read(books[0], chapter: 1, title: readerChapters[1].title, daysAgo: 2, hour: 20, minutes: 17)
+        read(books[1], chapter: 63, title: "第六十四章 · 返航", daysAgo: 1, hour: 8, minutes: 9)
+        read(books[0], chapter: 2, title: readerChapters[2].title, daysAgo: 1, hour: 20, minutes: 14)
+        read(books[0], chapter: 3, title: readerChapters[3].title, daysAgo: 1, hour: 21, minutes: 10)
+        read(books[0], chapter: 4, title: readerChapters[4].title, daysAgo: 0, hour: 9, minutes: 21)
+        return records
     }()
 }

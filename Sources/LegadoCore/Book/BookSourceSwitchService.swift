@@ -103,6 +103,7 @@ public struct BookSourceProgressMapper: Sendable {
         migrated.customTag = current.customTag
         migrated.customCoverUrl = current.customCoverUrl
         migrated.customIntro = current.customIntro
+        migrated.remark = current.remark
         migrated.group = current.group
         migrated.order = current.order
         migrated.canUpdate = current.canUpdate
@@ -300,7 +301,10 @@ public actor BookSourceSwitchService {
     }
 
     public func candidateUpdates(for book: Book, sources: [BookSource]) -> AsyncStream<[BookSourceCandidate]> {
+        // Text offsets and audio milliseconds cannot be transferred between editions.
+        let audio = book.type == 1 || sources.contains { $0.id == book.origin && $0.bookSourceType == 1 }
         let eligible = sources.enumerated()
+            .filter { ($0.element.bookSourceType == 1) == audio }
             .filter { $0.element.enabled && $0.element.bookSourceUrl != book.origin && $0.element.searchUrl?.isEmpty == false }
             .sorted {
                 if $0.element.customOrder != $1.element.customOrder { return $0.element.customOrder < $1.element.customOrder }
@@ -431,6 +435,10 @@ public actor BookSourceSwitchService {
         }
         guard !content.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw SourcePreviewError.content(nil)
+        }
+        if source.bookSourceType == 1,
+           AudioBookSourceResolver().resolveStreams(rawContent: content.content, chapter: chapter, source: source).isEmpty {
+            throw SourcePreviewError.content("未找到可播放的音频地址。")
         }
         guard configuration == source.chapterConfiguration else { throw SourcePreviewError.configurationChanged }
         result.verifiedConfiguration = configuration
