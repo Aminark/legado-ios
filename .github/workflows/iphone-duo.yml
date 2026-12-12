@@ -1,0 +1,74 @@
+name: iPhone Duo
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/iphone-duo]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iphone-duo-reader-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reader:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode and iPhone Duo
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          xcrun swift --version
+          # A runner may have several Duo runtimes. Start the SDK-matched one while the app builds.
+          udid=$(xcrun simctl list devices available | awk -v sdk="$sdk" '
+            /^-- / { selected = ($0 == "-- iOS " sdk " --") }
+            selected && $1 == "iPhone" && $2 == "Duo" { gsub(/[()]/, "", $3); print $3; exit }
+          ')
+          test -n "$udid"
+          echo "iPhone Duo / iOS $sdk / $udid"
+          xcrun simctl boot "$udid"
+          echo "DUO_DESTINATION=platform=iOS Simulator,id=$udid" >> "$GITHUB_ENV"
+      - name: Run reader tests on iPhone Duo
+        run: |
+          xcodebuild test -quiet -collect-test-diagnostics never -project Legado.xcodeproj -scheme LegadoReaderTests \
+            -destination "$DUO_DESTINATION" \
+            -derivedDataPath DerivedData -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/Geometry.xcresult" \
+            -only-testing:LegadoReaderTests/ReaderPagingGeometryTests \
+            -only-testing:LegadoReaderTests/ReaderScrollGeometryTests \
+            -only-testing:LegadoReaderTests/ReaderComicGeometryTests \
+            -only-testing:LegadoReaderTests/BookshelfGridLayoutTests \
+            -only-testing:LegadoReaderTests/ReaderWindowLayoutTests \
+            COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGNING_ALLOWED=NO
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/Geometry.xcresult"
+      - name: Run reading flow on iPhone Duo
+        if: ${{ !cancelled() }}
+        run: |
+          xcodebuild test -quiet -collect-test-diagnostics never -project Legado.xcodeproj -scheme LegadoReaderUITests \
+            -destination "$DUO_DESTINATION" \
+            -derivedDataPath DerivedData -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/Reading.xcresult" \
+            -only-testing:LegadoReaderUITests/ReaderScrollGestureTests/testTabletopControlsStayBelowText \
+            -only-testing:LegadoReaderUITests/ReaderScrollGestureTests/testAdaptiveReadingLayoutAndMenu \
+            COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGNING_ALLOWED=NO
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/Reading.xcresult"
+      - name: Collect demo screenshots
+        if: ${{ !cancelled() }}
+        run: |
+          [ -d "$RUNNER_TEMP/Reading.xcresult" ] || exit 0
+          xcrun xcresulttool export attachments --path "$RUNNER_TEMP/Reading.xcresult" --output-path "$RUNNER_TEMP/screens"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: iphone-duo-demo
+          path: |
+            ${{ runner.temp }}/screens/*.png
+            ${{ runner.temp }}/screens/*.jpeg
+            ${{ runner.temp }}/screens/*.jpg
+          if-no-files-found: ignore
+          retention-days: 7

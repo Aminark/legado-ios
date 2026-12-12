@@ -488,6 +488,117 @@ final class ReaderPagingGeometryTests: XCTestCase {
         (view as? UIImageView) ?? view.subviews.lazy.compactMap { self.findImageView(in: $0) }.first
     }
 
+    func testResizeAndFacingPagesKeepTheOriginalPageAfterFolding() async throws {
+        let text = String(repeating: "风很轻，天很蓝，海边的小镇里又传来阵阵钟声。脚下的青石路通往远处的灯塔。\n", count: 60)
+        var ranges: [NSRange] = []
+        var page = 1, position = 0
+        var reader = pagedReader(text: text, title: "海边",
+                                 ranges: Binding(get: { ranges }, set: { ranges = $0 }),
+                                 currentPage: Binding(get: { page }, set: { page = $0 }),
+                                 position: Binding(get: { position }, set: { position = $0 }))
+        func surface(_ width: CGFloat) -> some View {
+            reader.frame(width: width, height: 600).ignoresSafeArea()
+        }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        let host = UIHostingController(rootView: surface(390))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        try await waitForPagination { ranges.count > 8 }
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        for _ in 0..<7 { coordinator.turnPage(1) }
+        let anchor = try XCTUnwrap(ranges.dropFirst(7).first).location
+        try await waitForPagination { page == 8 && position == anchor }
+        let originalOffset = view.contentOffset.y
+
+        // The eighth page becomes the right half of the fourth spread.
+        let layouts: [(CGFloat, CGFloat?)] = [(780, nil), (390, nil), (824, 44), (390, nil)]
+        for (width, gap) in layouts {
+            reader.spreadGap = gap
+            host.rootView = surface(width)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let expected = reader.speechPageRanges(viewport: CGSize(width: width, height: 600))
+            let index = try XCTUnwrap(expected.firstIndex { NSLocationInRange(anchor, $0) })
+            try await waitForPagination { ranges == expected && page == index + 1 }
+            XCTAssertEqual(view.bounds.width, width, accuracy: 0.5)
+            if gap != nil { XCTAssertEqual(page, 4) }
+            if width == 390 {
+                XCTAssertEqual(page, 8)
+                XCTAssertEqual(view.contentOffset.y, originalOffset, accuracy: 0.5)
+            }
+        }
+    }
+
+    func testFacingPageRangesRightPageJumpAndUnpairedLastPage() async throws {
+        let column = CGSize(width: 390, height: 600)
+        let text = String(repeating: "海边的灯塔🌊。\n", count: 100)
+        let single = pagedReader(text: text, title: "").speechPageRanges(viewport: column)
+        guard single.count >= 5 else { return XCTFail("Expected at least five pages") }
+        let chapter = (text as NSString).substring(to: NSMaxRange(single[4]))
+        let expected = [NSUnionRange(single[0], single[1]), NSUnionRange(single[2], single[3]), single[4]]
+        var ranges: [NSRange] = []
+        var page = 1, total = 1, position = 0
+        var reader = pagedReader(text: chapter, title: "",
+                                 ranges: Binding(get: { ranges }, set: { ranges = $0 }),
+                                 currentPage: Binding(get: { page }, set: { page = $0 }),
+                                 totalPages: Binding(get: { total }, set: { total = $0 }),
+                                 position: Binding(get: { position }, set: { position = $0 }))
+        reader.spreadGap = 44
+        let size = CGSize(width: 2 * column.width + 44, height: column.height)
+        XCTAssertEqual(reader.speechPageRanges(viewport: size), expected)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        let host = UIHostingController(rootView: reader.frame(width: size.width, height: size.height).ignoresSafeArea())
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        try await waitForPagination { ranges == expected && total == 3 }
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        func hasRightPage(_ node: UIView) -> Bool {
+            guard !node.isHidden else { return false }
+            return node.accessibilityIdentifier == "reader.text.spread.second" || node.subviews.contains(where: hasRightPage)
+        }
+        coordinator.scroll(to: single[3].location + 1, in: view)
+        try await waitForPagination { page == 2 }
+        XCTAssertTrue(hasRightPage(host.view))
+        coordinator.turnPage(1)
+        try await waitForPagination { page == 3 }
+        XCTAssertFalse(hasRightPage(host.view))
+        XCTAssertEqual(coordinator.contentCharacter(at: view.contentOffset, in: view), single[4].location)
+        coordinator.turnPage(-1)
+        try await waitForPagination { page == 2 }
+        XCTAssertTrue(hasRightPage(host.view))
+        XCTAssertEqual(coordinator.contentCharacter(at: view.contentOffset, in: view), single[2].location)
+
+        // A jump within the same spread has no visible scroll to trigger a progress update.
+        coordinator.scroll(to: single[3].location + 1, in: view)
+        coordinator.advancePagedAutoRead(in: view, elapsed: 0.1)
+        XCTAssertEqual(coordinator.positionForReflow(in: view), single[3].location + 1)
+        reader.spreadGap = nil
+        host.rootView = reader.frame(width: column.width, height: column.height).ignoresSafeArea()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try await waitForPagination { total == 5 && page == 4 && position == single[3].location + 1 }
+
+        coordinator.scroll(to: Int.max, in: view)
+        try await waitForPagination { page == 5 && position == chapter.utf16.count - 1 }
+    }
+
+    private func waitForPagination(file: StaticString = #filePath, line: UInt = #line,
+                                   _ ready: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if ready() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Pagination did not reach the expected state", file: file, line: line)
+    }
+
     private func findTextView(_ view: UIView) -> UITextView? {
         (view as? UITextView) ?? view.subviews.lazy.compactMap(findTextView).first
     }
@@ -498,6 +609,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
                              ranges: Binding<[NSRange]> = .constant([]),
                              currentPage: Binding<Int> = .constant(1),
                              totalPages: Binding<Int> = .constant(1),
+                             position: Binding<Int> = .constant(0),
                              onReachedEnd: @escaping (Int) -> Void = { _ in }) -> ReaderTextView {
         ReaderTextView(
             text: text, title: title, previousTitle: nil, previousText: "", isPreviousReady: false,
@@ -508,7 +620,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: false,
             fullJustify: true, pageAnimation: animation, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
             backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
-            renderRevision: 0, readerPosition: .constant(0), pageRanges: ranges,
+            renderRevision: 0, readerPosition: position, pageRanges: ranges,
             currentPage: currentPage,
             totalPages: totalPages, isAutoReading: false,
             isAutoReadPaused: false, isLoadingNextChapter: false, secondsPerScreen: 10,
@@ -841,6 +953,42 @@ final class ReaderScrollGeometryTests: XCTestCase {
         XCTAssertEqual(layout.frames[0].minY + newLineY - view.contentOffset.y, previousScreenY, accuracy: 1 / fixture.window.screen.scale)
     }
 
+    func testWidthChangesPreserveTheReadingAnchorUntilTheNextScroll() async throws {
+        let chapters = [chapter(0), chapter(1)]
+        let fixture = host(chapters: chapters, active: 0)
+        defer { fixture.coordinator.displayLink?.invalidate(); fixture.window.isHidden = true }
+        let coordinator = fixture.coordinator, view = fixture.view
+        let layout = try XCTUnwrap(view.collectionViewLayout as? ReaderContinuousLayout)
+        let pixel = 1 / max(view.traitCollection.displayScale, 1)
+        func resize(_ width: CGFloat) async {
+            view.frame.size.width = width
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
+            await Task.yield()
+            XCTAssertEqual(layout.frames[0].width, width, accuracy: pixel)
+        }
+
+        let chapterLayout = try XCTUnwrap(coordinator.blocks.first?.chapter)
+        let glyph = chapterLayout.manager.glyphIndexForCharacter(at: chapterLayout.bodyStart + 1000)
+        let lineY = chapterLayout.manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+        view.setContentOffset(CGPoint(x: 0, y: layout.frames[0].minY + lineY + 3), animated: false)
+        let narrowOffset = view.contentOffset.y
+        await resize(780)
+        XCTAssertLessThan(view.contentOffset.y, narrowOffset)
+        coordinator.parent = surface(chapters: chapters + [chapter(2)], active: 0)
+        coordinator.update(view)
+        await resize(390)
+        XCTAssertEqual(view.contentOffset.y, narrowOffset, accuracy: pixel)
+
+        await resize(780)
+        view.setContentOffset(CGPoint(x: 0, y: view.contentOffset.y + 350), animated: false)
+        let scrolledOffset = view.contentOffset.y
+        await resize(390)
+        XCTAssertGreaterThan(view.contentOffset.y, narrowOffset)
+        await resize(780)
+        XCTAssertEqual(view.contentOffset.y, scrolledOffset, accuracy: pixel)
+    }
+
     func testChunksCoverAllGlyphsAndDoNotRetainTheirChapter() async {
         weak var released: ReaderScrollChapterLayout?
         autoreleasepool {
@@ -1108,5 +1256,64 @@ extension ReaderInlineInteractionTests {
         let reply = try await job.value
         XCTAssertTrue(reply.value.stringValue.contains("account-ready"))
         XCTAssertFalse(session.isPresenting)
+    }
+}
+
+final class ReaderWindowLayoutTests: XCTestCase {
+    private func layout(_ width: CGFloat, _ height: CGFloat, hinge: CGRect? = nil,
+                        mode: ReaderPageLayoutMode = .automatic, allowsSpread: Bool = true,
+                        minimum: CGFloat = 240) -> ReaderWindowLayout {
+        ReaderWindowLayout(size: CGSize(width: width, height: height), hinge: hinge, mode: mode,
+                           allowsSpread: allowsSpread, minimumPageWidth: minimum)
+    }
+
+    func testAutomaticAndManualSpreadsRespectAvailableSpace() {
+        XCTAssertNotNil(layout(700, 450).spreadGap)
+        XCTAssertNil(layout(699, 600).spreadGap)
+        XCTAssertNil(layout(844, 390).spreadGap)
+        XCTAssertNotNil(layout(610, 390, mode: .double).spreadGap)
+        XCTAssertNil(layout(500, 700, mode: .double, minimum: 200).spreadGap)
+        XCTAssertNil(layout(610, 700, mode: .double, minimum: 320).spreadGap)
+        XCTAssertNil(layout(900, 700, mode: .double, allowsSpread: false).spreadGap)
+        XCTAssertEqual(layout(900, 700, mode: .single).reading, CGRect(x: 70, y: 0, width: 760, height: 700))
+    }
+
+    func testVerticalFoldCentersGutterOrKeepsSinglePageOnLargerSide() throws {
+        let fold = CGRect(x: 380, y: -20, width: 12, height: 740)
+        let spread = layout(900, 700, hinge: fold)
+        XCTAssertEqual(spread.reading.midX, fold.midX)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(spread.spreadGap), fold.width)
+        XCTAssertTrue(CGRect(x: 0, y: 0, width: 900, height: 700).contains(spread.reading))
+        let single = layout(900, 700, hinge: fold, minimum: 400)
+        XCTAssertNil(single.spreadGap)
+        XCTAssertEqual(single.reading, CGRect(x: 392, y: 0, width: 508, height: 700))
+        XCTAssertEqual(layout(360, 700, hinge: fold).reading.width, 360)
+    }
+
+    func testOpeningFlatKeepsTheGutterButReleasesTheControlsAndSinglePage() {
+        let size = CGSize(width: 900, height: 620)
+        let fold = CGRect(x: 400, y: 0, width: 40, height: 620)
+        func opened(_ mode: ReaderPageLayoutMode, _ hinge: CGRect) -> ReaderWindowLayout {
+            ReaderWindowLayout(size: size, hinge: hinge, hingeActive: false, mode: mode,
+                               allowsSpread: true, minimumPageWidth: 250)
+        }
+        let active = layout(900, 620, hinge: fold)
+        let open = opened(.automatic, fold)
+        XCTAssertEqual(open.reading, active.reading)
+        XCTAssertEqual(open.spreadGap, active.spreadGap)
+        XCTAssertLessThanOrEqual(active.controls.maxX, fold.minX)
+        XCTAssertEqual(open.controls.size, size)
+        XCTAssertEqual(opened(.single, fold).reading.midX, size.width / 2)
+        let horizontal = opened(.automatic, CGRect(x: 0, y: 290, width: 900, height: 40))
+        XCTAssertNil(horizontal.lowerPanel)
+        XCTAssertEqual(horizontal.reading.height, size.height)
+    }
+
+    func testHorizontalFoldSeparatesReadingAndControls() {
+        let fold = CGRect(x: 0, y: 320, width: 720, height: 20)
+        let result = layout(720, 700, hinge: fold, mode: .double)
+        XCTAssertNil(result.spreadGap)
+        XCTAssertEqual(result.reading, CGRect(x: 0, y: 0, width: 720, height: 320))
+        XCTAssertEqual(result.lowerPanel, CGRect(x: 0, y: 340, width: 720, height: 360))
     }
 }

@@ -1232,3 +1232,95 @@ struct ReaderChapterLoadingOverlay: View {
         }
     }
 }
+
+enum ReaderPageLayoutMode: String, CaseIterable {
+    case automatic, single, double
+
+    var title: String {
+        switch self {
+        case .automatic: "自动"
+        case .single: "单页"
+        case .double: "双页"
+        }
+    }
+}
+
+/// Coordinates are local to the reader's safe area, including in a resized window.
+struct ReaderWindowLayout {
+    let reading: CGRect
+    let spreadGap: CGFloat?
+    let lowerPanel: CGRect?
+    let controls: CGRect
+
+    init(size: CGSize, hinge: CGRect?, hingeActive: Bool = true, mode: ReaderPageLayoutMode,
+         allowsSpread: Bool, minimumPageWidth: CGFloat) {
+        let window = CGRect(origin: .zero, size: size)
+        let divider = hinge.map { window.intersection($0) } ?? .null
+        var page = window
+        var panel: CGRect?
+        var gap: CGFloat?
+        if hingeActive, !divider.isNull, divider.width >= divider.height, divider.width > 0 {
+            if divider.minY > 0 {
+                page.size.height = divider.minY
+                if divider.maxY < window.maxY {
+                    panel = CGRect(x: 0, y: divider.maxY, width: window.width, height: window.maxY - divider.maxY)
+                }
+            } else {
+                page = CGRect(x: 0, y: divider.maxY, width: window.width, height: window.maxY - divider.maxY)
+            }
+        } else {
+            // Leave the gutter in place when a partially folded device opens flat.
+            let divided = !divider.isNull && divider.height > divider.width
+                && divider.minX > 0 && divider.maxX < window.maxX
+            let center = divided ? divider.midX : window.midX
+            let gutter = divided ? max(44, divider.width + 4) : 24
+            // Match the two text containers even if the fold is off center.
+            let column = min(center, window.maxX - center) - gutter / 2
+            let automatic = window.height >= 450 && (divided || window.width >= 700)
+            if allowsSpread, mode != .single, mode == .double || automatic,
+               window.width > 500, column >= max(minimumPageWidth, 1) {
+                gap = gutter
+                page.origin.x = center - gutter / 2 - column
+                page.size.width = column * 2 + gutter
+            } else if hingeActive, !divider.isNull, divider.height > divider.width {
+                let right = window.maxX - divider.maxX
+                page.origin.x = right > divider.minX ? divider.maxX : 0
+                page.size.width = max(divider.minX, right)
+            }
+        }
+        if gap == nil, page.width > 760 {
+            page.origin.x = page.midX - 380
+            page.size.width = 760
+        }
+        reading = page
+        spreadGap = gap
+        lowerPanel = panel
+        if hingeActive, !divider.isNull, divider.height > divider.width {
+            // Keep the progress slider and individual buttons off the crease.
+            if let gap {
+                controls = CGRect(x: page.minX, y: 0, width: (page.width - gap) / 2, height: page.height)
+            } else {
+                controls = page
+            }
+        } else {
+            controls = panel ?? window
+        }
+    }
+}
+
+extension GeometryProxy {
+    var readerHinge: (frame: CGRect, active: Bool)? {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-uiTabletopRegression") {
+            return (CGRect(x: 0, y: size.height / 2 - 10, width: size.width, height: 20), true)
+        }
+        #endif
+        #if compiler(>=6.4) && !LEGADO_SDK_270000
+        if #available(iOS 27.1, *),
+           let division = reservedRegions(kind: .division, options: .includeInactive, layoutDirectionBehavior: .fixed).first {
+            return (division.frame, division.isActive)
+        }
+        #endif
+        return nil
+    }
+}

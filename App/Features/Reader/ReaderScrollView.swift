@@ -43,6 +43,7 @@ struct ReaderScrollView: UIViewRepresentable {
         private var revision: Int?
         private var restored = false
         private var jumpKey: String?
+        private var reflowAnchor: (anchor: Anchor, offsetY: CGFloat)?
         private var reporting = false
         private var applying = false
         private var requestedAhead: Int?
@@ -117,17 +118,18 @@ struct ReaderScrollView: UIViewRepresentable {
                 restored = false
                 view.contentInset.bottom = 0
                 jumpKey = nil
+                reflowAnchor = nil
                 requestedAhead = nil
                 requestedBehind = nil
                 lastPageKey = ""
             }
-            let anchor = reset ? nil : captureAnchor()
             let newStyleKey = config.scrollTypographyKey + "|\(config.media.revision)|\(view.bounds.width)"
             let styleChanged = styleKey != newStyleKey
             let changedChapters = Set(parent.chapters.filter { chapterLayouts[$0.id]?.chapter != $0 }.map(\.id))
             let contentChanged = styleChanged || viewportHeight != view.bounds.height || parent.chapters.count != chapterLayouts.count
                 || !changedChapters.isEmpty
             if contentChanged {
+                let anchor = reset ? nil : captureAnchor()
                 let oldIDs = blocks.map(\.id)
                 var layouts: [Int: ReaderScrollChapterLayout] = [:]
                 for chapter in parent.chapters {
@@ -173,6 +175,14 @@ struct ReaderScrollView: UIViewRepresentable {
                 if view.contentInset.bottom > 0 {
                     let beyondContent = max(view.bounds.maxY - geometry.size.height, 0)
                     view.contentInset.bottom = min(view.contentInset.bottom, beyondContent)
+                }
+                // The same character may now be in the middle of a wider line.
+                // Keep it across further reflows and chapter insertions until scrolling resumes.
+                if let anchor, targetY != nil, !changedChapters.contains(anchor.chapter),
+                   styleChanged || reflowAnchor != nil {
+                    reflowAnchor = (anchor, view.contentOffset.y)
+                } else {
+                    reflowAnchor = nil
                 }
                 #if DEBUG
                 if wasDecelerating, !insertions.isEmpty {
@@ -310,12 +320,16 @@ struct ReaderScrollView: UIViewRepresentable {
 
         private func captureAnchor() -> Anchor? {
             guard let view, !blocks.isEmpty else { return nil }
+            let scale = max(view.traitCollection.displayScale, 1)
+            if let reflowAnchor, abs(view.contentOffset.y - reflowAnchor.offsetY) <= 1 / scale {
+                return reflowAnchor.anchor
+            }
+            reflowAnchor = nil
             let layout = view.collectionViewLayout as! ReaderContinuousLayout
             // The reading position starts below the configured top padding.
             // Preserve that reference point when earlier chapters are inserted.
             let y = max(view.contentOffset.y + CGFloat(max(parent.configuration.paddingTop, 0)),
                         layout.frames.first?.minY ?? 0)
-            let scale = max(view.traitCollection.displayScale, 1)
             guard let row = layout.row(at: (y * scale).rounded() / scale) else { return nil }
             let block = blocks[row], chapter = block.chapter
             let localY = max(y - layout.frames[row].minY, 0) + block.top
@@ -355,6 +369,7 @@ struct ReaderScrollView: UIViewRepresentable {
             let top = includeHeading ? 0 : CGFloat(max(parent.configuration.paddingTop, 0))
             let anchor = Anchor(chapter: chapter, position: max(position, 0), titleOffset: includeHeading ? 0 : nil, screenY: top)
             guard let y = offset(for: anchor, blocks: blocks, frames: layout.frames) else { return }
+            reflowAnchor = nil
             // The following chapter may still be loading. Give the requested line
             // room to reach the top until the actual content fills the viewport.
             view.contentInset.bottom = max(y + view.bounds.height - layout.collectionViewContentSize.height, 0)

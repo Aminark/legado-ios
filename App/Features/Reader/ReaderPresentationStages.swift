@@ -51,6 +51,7 @@ struct ReaderSystemChromeStage: ViewModifier {
 /// presentation into an isolated generic stage.
 struct ReaderOverlayChromeStage<TopChrome: View, BottomChrome: View>: ViewModifier {
     let showsMenu: Bool
+    let hasLowerPanel: Bool
     @Binding var settingErrorPresented: Bool
     let settingErrorMessage: String
     let clearSettingError: () -> Void
@@ -66,7 +67,7 @@ struct ReaderOverlayChromeStage<TopChrome: View, BottomChrome: View>: ViewModifi
                 }
             }
             .overlay(alignment: .bottom) {
-                if showsMenu {
+                if showsMenu || hasLowerPanel {
                     bottomChrome()
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }

@@ -740,6 +740,105 @@ final class ReaderScrollGestureTests: XCTestCase {
         try exercisePagedReading(mode: "4", fontSize: "28")
     }
 
+    func testTabletopControlsStayBelowText() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-uiDemo", "-uiDemoReader", "-uiScrollRegression", "-uiLayoutRegression", "-uiPagingDiagnostics",
+            "-uiTabletopRegression", "-pageAnim", "0", "-clickActionMiddleRight", "1", "-themeMode", "1",
+            "-headerMode", "2", "-footerMode", "0", "-tipFooterLeft", "0", "-tipFooterMiddle", "0", "-tipFooterRight", "4"
+        ]
+        app.launch()
+        let reader = app.textViews["reader.text"]
+        let slider = app.sliders["reader.chapterSlider"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 20))
+        XCTAssertTrue(slider.waitForExistence(timeout: 5))
+        XCTAssertTrue(reader.label.contains("columns=1"))
+        XCTAssertGreaterThanOrEqual(slider.frame.minY, reader.frame.maxY)
+        let controls = slider.frame
+        reader.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        let second = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "2/[0-9]+")).firstMatch
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        XCTAssertTrue(slider.isHittable)
+        XCTAssertEqual(slider.frame, controls)
+        attachScreenshot(app)
+    }
+
+    func testAdaptiveReadingLayoutAndMenu() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-uiDemo", "-uiDemoReader", "-uiScrollRegression", "-uiLayoutRegression", "-uiPagingDiagnostics",
+            "-pageAnim", "4", "-themeMode", "1", "-textSize", "22", "-clickActionMiddleRight", "1",
+            "-headerMode", "2", "-footerMode", "0", "-tipFooterLeft", "0", "-tipFooterMiddle", "0", "-tipFooterRight", "4"
+        ]
+        app.launch()
+        let reader = app.textViews["reader.text"]
+        let slider = app.sliders["reader.chapterSlider"]
+        let appearance = app.buttons["外观"]
+        let picker = app.segmentedControls["reader.pageLayoutMode"]
+        func waitForDismissal(_ element: XCUIElement) {
+            let hidden = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: element)
+            wait(for: [hidden], timeout: 5)
+        }
+        func tapCenter() {
+            reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        func checkColumns(_ count: Int) {
+            let ready = expectation(for: NSPredicate(format: "label CONTAINS %@", "columns=\(count)"), evaluatedWith: reader)
+            wait(for: [ready], timeout: 5)
+        }
+
+        XCTAssertTrue(reader.waitForExistence(timeout: 20))
+        let first = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "1/([2-9]|[1-9][0-9]+)")).firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        reader.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        let second = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "2/[0-9]+")).firstMatch
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        let page = second.label
+        let viewport = reader.frame
+        let tabletop = slider.exists
+        let back = app.buttons["返回"]
+        if tabletop { XCTAssertGreaterThanOrEqual(slider.frame.minY, viewport.maxY) }
+        attachScreenshot(app)
+        tapCenter()
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        XCTAssertTrue(slider.waitForExistence(timeout: 5))
+        XCTAssertTrue(slider.isHittable)
+        XCTAssertEqual(reader.frame, viewport)
+        attachScreenshot(app)
+        tapCenter()
+        waitForDismissal(back)
+        if tabletop { XCTAssertTrue(slider.isHittable) }
+        else { waitForDismissal(slider) }
+        XCTAssertEqual(reader.frame, viewport)
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        XCTAssertEqual(second.label, page)
+
+        // Select automatic last so subsequent launches start with the default layout.
+        for choice in ["单页", "双页", "自动"] {
+            tapCenter()
+            XCTAssertTrue(appearance.waitForExistence(timeout: 5))
+            appearance.tap()
+            let done = app.buttons["完成"]
+            XCTAssertTrue(done.waitForExistence(timeout: 5))
+            let option = picker.buttons[choice]
+            for _ in 0..<3 where !option.exists || !option.isHittable { app.swipeUp() }
+            XCTAssertTrue(option.isHittable)
+            option.tap()
+            XCTAssertTrue(option.isSelected)
+            done.tap()
+            waitForDismissal(picker)
+            XCTAssertTrue(reader.waitForExistence(timeout: 5))
+            if tabletop || choice == "单页" || reader.frame.width <= 500 {
+                checkColumns(1)
+            } else if reader.frame.width >= 800 && reader.frame.height > 500 {
+                checkColumns(2)
+            }
+            attachScreenshot(app)
+        }
+    }
+
     func testLargeFontPagedReadingKeepsWholeLinesWhenTurningPages() throws {
         try exercisePagedReading(mode: "0", fontSize: "40")
     }

@@ -171,6 +171,23 @@ struct RootTabView: View {
     }
 }
 
+enum BookshelfGridLayout {
+    static let automatic = "gridAuto"
+    static let horizontalPadding: CGFloat = 24
+    static let spacing: CGFloat = 16
+
+    static func columnCount(for layout: String, width: CGFloat, accessibility: Bool) -> Int {
+        if accessibility { return 2 }
+        if layout != automatic {
+            return min(6, max(2, Int(layout.dropFirst(4)) ?? 3))
+        }
+        let minimumCoverWidth: CGFloat = 92
+        let contentWidth = width - 2 * horizontalPadding
+        let columns = (contentWidth + spacing) / (minimumCoverWidth + spacing)
+        return Int(min(6, max(2, columns)))
+    }
+}
+
 private struct BookshelfView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var library: BookLibraryModel
@@ -191,7 +208,7 @@ private struct BookshelfView: View {
     }
     @State private var showsGroupManager = false
     @State private var showsBookOrder = false
-    @AppStorage("bookshelfLayout") private var bookshelfLayout = "grid3"
+    @AppStorage("bookshelfLayout") private var bookshelfLayout = BookshelfGridLayout.automatic
     @AppStorage("bookshelfSort") private var bookshelfSort = 0
 
     private var selectedGroup: BookGroup {
@@ -241,7 +258,8 @@ private struct BookshelfView: View {
                             }
                             bookshelfSummary(group: currentGroup, count: books.count)
                             if bookshelfLayout.hasPrefix("grid") {
-                                LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 24) {
+                                let width = geometry.size.width - geometry.safeAreaInsets.leading - geometry.safeAreaInsets.trailing
+                                LazyVGrid(columns: gridColumns(width: width), alignment: .leading, spacing: 24) {
                                     ForEach(books) { book in
                                         BookshelfBookLink(book: book, compact: false, grid: true) { open(book) }
                                     }
@@ -258,7 +276,7 @@ private struct BookshelfView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, BookshelfGridLayout.horizontalPadding)
                     .padding(.bottom, 32)
                 }
                 .frame(maxWidth: .infinity)
@@ -360,7 +378,9 @@ private struct BookshelfView: View {
             }
             Spacer()
             HStack(spacing: 0) {
-                Button { bookshelfLayout = "grid3" } label: {
+                Button {
+                    if !bookshelfLayout.hasPrefix("grid") { bookshelfLayout = BookshelfGridLayout.automatic }
+                } label: {
                     Image(systemName: "square.grid.2x2.fill")
                         .foregroundStyle(bookshelfLayout.hasPrefix("grid") ? ReadingTheme.accent : .secondary)
                         .frame(width: 44, height: 44)
@@ -416,6 +436,7 @@ private struct BookshelfView: View {
                 Menu("书架布局", systemImage: "square.grid.2x2") {
                     layoutButton("列表", value: "list")
                     layoutButton("紧凑列表", value: "compact")
+                    layoutButton("自动列数", value: BookshelfGridLayout.automatic)
                     ForEach(2...6, id: \.self) { count in
                         layoutButton("\(count) 列宫格", value: "grid\(count)")
                     }
@@ -451,10 +472,11 @@ private struct BookshelfView: View {
         }
     }
 
-    private var gridColumns: [GridItem] {
-        let count = Int(bookshelfLayout.dropFirst(4)) ?? 3
-        let maximum = dynamicTypeSize.isAccessibilitySize ? 2 : 6
-        return Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top), count: max(2, min(count, maximum)))
+    private func gridColumns(width: CGFloat) -> [GridItem] {
+        let count = BookshelfGridLayout.columnCount(
+            for: bookshelfLayout, width: width, accessibility: dynamicTypeSize.isAccessibilitySize
+        )
+        return Array(repeating: GridItem(.flexible(), spacing: BookshelfGridLayout.spacing, alignment: .top), count: count)
     }
 
     @ViewBuilder

@@ -2,17 +2,42 @@ import SwiftUI
 import UIKit
 
 struct ReaderTextPage {
-    let offset: CGFloat
-    let height: CGFloat
-    let characterRange: NSRange
+    // One navigation step, bookmark range and speech unit per visible screen.
+    // Both columns share TextKit's document and its original character offsets.
+    struct Column {
+        let offset: CGFloat
+        let height: CGFloat
+        let characterRange: NSRange
+
+        @MainActor func draw(in context: CGContext, manager: NSLayoutManager, frame: CGRect, left: CGFloat) {
+            guard NSMaxRange(characterRange) <= (manager.textStorage?.length ?? 0) else { return }
+            let glyphs = manager.glyphRange(forCharacterRange: characterRange, actualCharacterRange: nil)
+            let origin = CGPoint(x: frame.minX + left, y: frame.minY - offset)
+            context.saveGState()
+            context.clip(to: CGRect(origin: frame.origin, size: CGSize(width: frame.width, height: min(height, frame.height))))
+            manager.drawBackground(forGlyphRange: glyphs, at: origin)
+            manager.drawGlyphs(forGlyphRange: glyphs, at: origin)
+            context.restoreGState()
+        }
+    }
+
+    let leading: Column
+    var trailing: Column?
+    var offset: CGFloat { leading.offset }
+    var height: CGFloat { leading.height }
+    var characterRange: NSRange {
+        guard let trailing else { return leading.characterRange }
+        return NSUnionRange(leading.characterRange, trailing.characterRange)
+    }
 
     /// TextKit line fragments include line/paragraph spacing and mixed fonts.
     /// A page break must fall between these fragments, never through a glyph.
-    @MainActor static func layout(in view: UITextView, height: CGFloat) -> [ReaderTextPage] {
-        layout(manager: view.layoutManager, container: view.textContainer, height: height)
+    @MainActor static func layout(in view: UITextView, height: CGFloat, paired: Bool = false) -> [ReaderTextPage] {
+        layout(manager: view.layoutManager, container: view.textContainer, height: height, paired: paired)
     }
 
-    @MainActor static func layout(manager: NSLayoutManager, container: NSTextContainer, height: CGFloat) -> [ReaderTextPage] {
+    @MainActor static func layout(manager: NSLayoutManager, container: NSTextContainer, height: CGFloat,
+                                  paired: Bool = false) -> [ReaderTextPage] {
         manager.ensureLayout(for: container)
         var pages: [ReaderTextPage] = []
         var startY: CGFloat = 0
@@ -23,7 +48,12 @@ struct ReaderTextPage {
             guard endGlyph > startGlyph else { return }
             let glyphs = NSRange(location: startGlyph, length: endGlyph - startGlyph)
             let characters = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-            pages.append(.init(offset: startY, height: endY - startY, characterRange: characters))
+            let column = Column(offset: startY, height: endY - startY, characterRange: characters)
+            if paired, let previous = pages.last, previous.trailing == nil {
+                pages[pages.count - 1].trailing = column
+            } else {
+                pages.append(.init(leading: column))
+            }
         }
         manager.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs)) {
             rect, _, _, glyphs, _ in
@@ -40,13 +70,42 @@ struct ReaderTextPage {
     }
 }
 
+private final class ReaderFacingPageView: UIView {
+    weak var reader: UITextView?
+    var column: ReaderTextPage.Column?
+
+    override func draw(_ rect: CGRect) {
+        guard let reader, let column, let context = UIGraphicsGetCurrentContext() else { return }
+        column.draw(in: context, manager: reader.layoutManager, frame: bounds, left: reader.textContainerInset.left)
+    }
+}
+
 private final class ReaderLayoutTextView: UITextView {
+    private var margins = UIEdgeInsets.zero
+    private var spreadGap: CGFloat?
+
+    func configure(margins: UIEdgeInsets, spreadGap: CGFloat?) {
+        self.margins = margins
+        self.spreadGap = spreadGap
+        updateColumnWidth()
+    }
+
+    // Keep a full-width hit target, but let TextKit wrap at the first column.
+    private func updateColumnWidth() {
+        var insets = margins
+        if let spreadGap, bounds.width > spreadGap {
+            insets.right += (bounds.width + spreadGap) / 2
+        }
+        if textContainerInset != insets { textContainerInset = insets }
+    }
+
     var onLayout: ((UITextView) -> Void)?
     private var reportedSize = CGSize.zero
     private var reportedContentSize = CGSize.zero
     private var pendingLayoutFlush = false
 
     override func layoutSubviews() {
+        updateColumnWidth()
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0,
               bounds.size != reportedSize || contentSize != reportedContentSize else { return }
@@ -127,6 +186,13 @@ struct ReaderTextView: UIViewRepresentable {
     let onTapAction: (Int) -> Void
     var holdsDisplayedPage = false
     var chapterGeneration = 0
+    var spreadGap: CGFloat?
+    var confinesTurnToReader = false
+
+    private func columnWidth(_ width: CGFloat) -> CGFloat {
+        guard let spreadGap else { return width }
+        return max(1, (width - spreadGap) / 2)
+    }
 
     var media = ReaderMediaPresentation()
     var chapterIndex = 0
@@ -153,13 +219,13 @@ struct ReaderTextView: UIViewRepresentable {
         guard viewport.width > 0, viewport.height > 0 else { return [] }
         let view = Self.makeLayoutView()
         view.frame.size = viewport
-        view.textContainerInset = textInsets
+        view.configure(margins: textInsets, spreadGap: spreadGap)
         let rendered = NSMutableAttributedString(string: "")
-        let body = appendCurrentChapter(to: rendered, typography: ReaderTypography(configuration: self), width: viewport.width)
+        let body = appendCurrentChapter(to: rendered, typography: ReaderTypography(configuration: self), width: columnWidth(viewport.width))
         view.textStorage.setAttributedString(rendered)
         view.layoutIfNeeded()
         let height = max(viewport.height - textInsets.top - textInsets.bottom, 1)
-        return sourcePageRanges(ReaderTextPage.layout(in: view, height: height), inline: body.inline, bodyStart: body.start)
+        return sourcePageRanges(ReaderTextPage.layout(in: view, height: height, paired: spreadGap != nil), inline: body.inline, bodyStart: body.start)
     }
 
     private func appendCurrentChapter(to rendered: NSMutableAttributedString, typography: ReaderTypography,
@@ -207,6 +273,9 @@ struct ReaderTextView: UIViewRepresentable {
             guard let coordinator else { return }
             coordinator.cancelTurnIfGeometryChanged(in: view)
             guard !coordinator.parent.holdsDisplayedPage, !coordinator.isApplyingContent else { return }
+            if coordinator.needsMediaLayout(in: view) {
+                coordinator.parent.onDeferredRender()
+            }
             coordinator.restoreLayoutAnchor(in: view)
             coordinator.reportPage(in: view)
             coordinator.reportPageRanges(in: view)
@@ -234,7 +303,8 @@ struct ReaderTextView: UIViewRepresentable {
         let wasHoldingPage = context.coordinator.parent.holdsDisplayedPage
         let chapterChanged = context.coordinator.parent.chapterGeneration != chapterGeneration
         let paperChanged = context.coordinator.parent.paperColor != paperColor || context.coordinator.parent.paperImage !== paperImage
-        if paperChanged || context.coordinator.parent.turnStyle != turnStyle {
+        if paperChanged || context.coordinator.parent.turnStyle != turnStyle
+            || context.coordinator.parent.confinesTurnToReader != confinesTurnToReader {
             context.coordinator.cancelTurn()
             context.coordinator.chapterTurn = nil
         }
@@ -246,7 +316,7 @@ struct ReaderTextView: UIViewRepresentable {
         let viewportSizeChanged = view.bounds.size != .zero
             && context.coordinator.lastViewportSize != view.bounds.size
         if viewportSizeChanged {
-            context.coordinator.lastViewportSize = view.bounds.size
+            context.coordinator.viewportDidChange(in: view)
         }
         let effectivePageAnimation = isEInkMode ? 4 : pageAnimation
         view.isSelectable = false
@@ -285,16 +355,15 @@ struct ReaderTextView: UIViewRepresentable {
         }
         let adjacentContentKey = adjacentHasher.finalize()
         let displaysTitle = titleMode != 2 || isVolume
-        let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(fontRevision)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(foregroundColor.hash)"
+        let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(fontRevision)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(spreadGap ?? -1)|\(foregroundColor.hash)"
         if chapterChanged || context.coordinator.styleKey != styleKey || context.coordinator.mediaRevision != media.revision
-            || (viewportSizeChanged && !context.coordinator.inline.items.isEmpty) {
+            || context.coordinator.needsMediaLayout(in: view) {
             if context.coordinator.shouldDeferRender(in: view) {
                 context.coordinator.needsDeferredRender = true
                 return
             }
             let primaryContentChanged = chapterChanged || context.coordinator.primaryContentKey != primaryContentKey
-            let position = primaryContentChanged ? requestedPosition : context.coordinator.pendingPagePosition
-                ?? context.coordinator.contentCharacter(at: view.contentOffset, in: view)
+            let position = primaryContentChanged ? requestedPosition : context.coordinator.positionForReflow(in: view)
             context.coordinator.resetAutoReadForPageChange()
             context.coordinator.resetPageRangeRetry()
             context.coordinator.contentKey = contentKey
@@ -320,7 +389,9 @@ struct ReaderTextView: UIViewRepresentable {
                 rendered.append(NSAttributedString(string: "\n\n", attributes: bodyAttributes))
             }
             context.coordinator.currentSectionStart = rendered.length
-            let body = appendCurrentChapter(to: rendered, typography: typography, width: view.bounds.width)
+            let width = columnWidth(view.bounds.width)
+            let body = appendCurrentChapter(to: rendered, typography: typography, width: width)
+            context.coordinator.renderedColumnWidth = width
             context.coordinator.renderedPrefixLength = body.start
             context.coordinator.inline = body.inline
             context.coordinator.currentBodyEnd = rendered.length
@@ -338,7 +409,7 @@ struct ReaderTextView: UIViewRepresentable {
             context.coordinator.isApplyingContent = true
             // Changing the margins rewraps the old text immediately. Apply them
             // after capturing the visible character, together with the new text.
-            view.textContainerInset = textInsets
+            (view as? ReaderLayoutTextView)?.configure(margins: textInsets, spreadGap: spreadGap)
             view.textStorage.setAttributedString(rendered)
             context.coordinator.isApplyingContent = false
             context.coordinator.scroll(to: position, in: view)
@@ -349,7 +420,7 @@ struct ReaderTextView: UIViewRepresentable {
                 coordinator?.reportPageRanges(in: view)
             }
         } else if viewportSizeChanged {
-            context.coordinator.scroll(to: context.coordinator.pendingPagePosition ?? readerPosition, in: view)
+            context.coordinator.scroll(to: context.coordinator.positionForReflow(in: view), in: view)
             let generation = context.coordinator.layoutGeneration
             DispatchQueue.main.async { [weak coordinator = context.coordinator] in
                 guard coordinator?.layoutGeneration == generation else { return }
@@ -388,6 +459,12 @@ struct ReaderTextView: UIViewRepresentable {
         var primaryContentKey = 0
         var mediaRevision = -1
         var inline = ChapterInlineMedia()
+        var renderedColumnWidth: CGFloat = 0
+
+        func needsMediaLayout(in view: UITextView) -> Bool {
+            !inline.items.isEmpty && view.bounds.width > 0 && renderedColumnWidth != parent.columnWidth(view.bounds.width)
+        }
+
         var styleKey = ""
         var renderedPrefixLength = 0
         var currentSectionStart = 0
@@ -446,6 +523,7 @@ struct ReaderTextView: UIViewRepresentable {
         private var cachedPages: [ReaderTextPage] = []
         private var paginationKey = ""
         private let pageMask = CAShapeLayer()
+        private weak var facingPage: ReaderFacingPageView?
 
         init(parent: ReaderTextView) { self.parent = parent }
 
@@ -475,6 +553,7 @@ struct ReaderTextView: UIViewRepresentable {
             view.addGestureRecognizer(next)
             let previous = UISwipeGestureRecognizer(target: self, action: #selector(swiped(_:)))
             previous.direction = .right
+            previous.delegate = self
             view.addGestureRecognizer(previous)
             let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
             pan.maximumNumberOfTouches = 1
@@ -491,6 +570,12 @@ struct ReaderTextView: UIViewRepresentable {
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
             gestureRecognizer === readerTap || otherGestureRecognizer === readerTap
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            (gestureRecognizer === previousSwipe || gestureRecognizer === pagePan)
+                && (otherGestureRecognizer as? UIScreenEdgePanGestureRecognizer)?.edges.contains(.left) == true
         }
 
         func updateInteractionMode(on view: UITextView, isScrollMode: Bool) {
@@ -612,8 +697,10 @@ struct ReaderTextView: UIViewRepresentable {
             if parent.pageAnimation != 3 {
                 // Another layout pass may already be reading the visible page when
                 // this update returns. Apply the chapter position before that pass.
-                layoutAnchor = characterPosition
-                pendingPagePosition = characterPosition
+                // Previous-chapter navigation can request the end with Int.max.
+                let anchor = min(max(0, characterPosition), max(0, parent.text.utf16.count - 1))
+                layoutAnchor = anchor
+                pendingPagePosition = anchor
                 restorePendingPage(in: view)
                 if preserveTurnHandoff {
                     awaitingPreviewChapter = false
@@ -649,8 +736,22 @@ struct ReaderTextView: UIViewRepresentable {
             }
         }
 
+        func positionForReflow(in view: UITextView) -> Int {
+            pendingPagePosition ?? layoutAnchor ?? contentCharacter(at: view.contentOffset, in: view)
+        }
+
+        func viewportDidChange(in view: UITextView) {
+            lastViewportSize = view.bounds.size
+            cancelTurn()
+            resetAutoPage()
+            chapterTurn = nil
+            lastReportedPage = nil
+        }
+
         func restoreLayoutAnchor(in view: UITextView) {
-            guard parent.pageAnimation != 3, let layoutAnchor else { return }
+            guard parent.pageAnimation != 3 else { return }
+            if lastViewportSize != view.bounds.size { viewportDidChange(in: view) }
+            guard let layoutAnchor else { return }
             pendingPagePosition = layoutAnchor
             restorePendingPage(in: view)
         }
@@ -664,12 +765,13 @@ struct ReaderTextView: UIViewRepresentable {
                 if pendingPagePosition == nil { scrollViewDidScroll(view) }
             }
             let pages = pages(in: view)
-            guard let first = pages.first, let last = pages.last else { return }
+            guard !pages.isEmpty else { return }
             let location = ReaderPositionResolver.renderedLocation(
                 position: inline.displayedOffset(position), prefixLength: renderedPrefixLength, renderedLength: view.textStorage.length
             )
             // Chapter start includes the heading, even when it fills a page of its own.
-            let page = position == 0 ? first : pages.first { NSLocationInRange(location, $0.characterRange) } ?? last
+            let index = position == 0 ? 0 : pages.firstIndex { NSLocationInRange(location, $0.characterRange) } ?? pages.count - 1
+            let page = pages[index]
             lastViewportSize = view.bounds.size
             if isAutoReading, abs(view.contentOffset.y - page.offset) > 0.5 {
                 resetAutoPage()
@@ -742,7 +844,7 @@ struct ReaderTextView: UIViewRepresentable {
         private func pages(in view: UITextView) -> [ReaderTextPage] {
             let key = "\(mediaRevision)|\(styleKey)|\(view.bounds.size)|\(view.textContainerInset)|\(view.textContainer.size.width)"
             if paginationKey != key || cachedPages.isEmpty {
-                cachedPages = ReaderTextPage.layout(in: view, height: readingViewportHeight(for: view))
+                cachedPages = ReaderTextPage.layout(in: view, height: readingViewportHeight(for: view), paired: parent.spreadGap != nil)
                 paginationKey = key
             }
             // The last page also starts at a complete line, even when it
@@ -765,18 +867,43 @@ struct ReaderTextView: UIViewRepresentable {
         private func updatePageMask(in view: UITextView) {
             guard parent.pageAnimation != 3 else {
                 view.layer.mask = nil
+                facingPage?.isHidden = true
                 return
             }
             let pages = pages(in: view)
-            guard !pages.isEmpty else { return }
+            guard !pages.isEmpty else {
+                facingPage?.isHidden = true
+                return
+            }
             let page = pages[pageIndex(in: view, pages: pages)]
-            // UITextView lays out one continuous document. Hide neighboring
-            // lines in the per-page margins instead of showing partial lines.
-            let rect = CGRect(x: view.bounds.minX, y: page.offset + view.textContainerInset.top,
-                              width: view.bounds.width, height: min(page.height, readingViewportHeight(for: view)))
+            let width = parent.columnWidth(view.bounds.width)
+            let viewport = readingViewportHeight(for: view)
+            let y = page.offset + view.textContainerInset.top
+            // Crop the two columns independently so a taller right page cannot
+            // reveal an extra line below the left page.
+            let path = UIBezierPath(rect: CGRect(x: view.bounds.minX, y: y, width: width, height: min(page.height, viewport)))
+            if let trailing = page.trailing, let gap = parent.spreadGap {
+                let column = facingPage ?? ReaderFacingPageView()
+                if column.superview == nil {
+                    column.reader = view
+                    column.backgroundColor = .clear
+                    column.isOpaque = false
+                    column.isUserInteractionEnabled = false
+                    column.accessibilityIdentifier = "reader.text.spread.second"
+                    view.addSubview(column)
+                    facingPage = column
+                }
+                column.isHidden = false
+                column.column = trailing
+                column.frame = CGRect(x: width + gap, y: y, width: width, height: min(trailing.height, viewport))
+                column.setNeedsDisplay()
+                path.append(UIBezierPath(rect: column.frame))
+            } else {
+                facingPage?.isHidden = true
+            }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            pageMask.path = UIBezierPath(rect: rect).cgPath
+            pageMask.path = path.cgPath
             view.layer.mask = pageMask
             CATransaction.commit()
         }
@@ -824,17 +951,15 @@ struct ReaderTextView: UIViewRepresentable {
             }
             let metrics = pageMetrics(for: view)
             reportPage(in: view)
-            if let lastReportedPage, lastReportedPage != metrics.current {
-                self.lastReportedPage = metrics.current
-                let generation = layoutGeneration
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.layoutGeneration == generation else { return }
-                    self.parent.onPageChanged()
-                }
-            } else if lastReportedPage == nil {
-                lastReportedPage = metrics.current
+            let changed = lastReportedPage != nil && lastReportedPage != metrics.current
+            lastReportedPage = metrics.current
+            let visibleStart = contentCharacter(at: scrollView.contentOffset, in: view)
+            // A resize can move the original character to the right column.
+            // Never replace it with the start of the reflowed screen.
+            if parent.pageAnimation != 3, layoutAnchor == nil, textView === view {
+                layoutAnchor = visibleStart
             }
-            let contentCharacter = contentCharacter(at: scrollView.contentOffset, in: view)
+            let contentCharacter = layoutAnchor ?? visibleStart
             let renderedCharacter = renderedCharacter(at: scrollView.contentOffset, in: view)
             if let previousBodyStart,
                let previousBodyEnd,
@@ -874,11 +999,13 @@ struct ReaderTextView: UIViewRepresentable {
             }
             pendingPreviousPosition = nil
             pendingContinuationPosition = nil
-            guard contentCharacter != parent.readerPosition else { return }
+            guard changed || contentCharacter != parent.readerPosition else { return }
             let generation = layoutGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.layoutGeneration == generation else { return }
+                // Save the source anchor for the new spread, including a right-page jump.
                 self.parent.readerPosition = contentCharacter
+                if changed { self.parent.onPageChanged() }
             }
         }
 
@@ -888,7 +1015,7 @@ struct ReaderTextView: UIViewRepresentable {
             let metrics = pageMetrics(for: view)
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-uiPagingDiagnostics") {
-                view.accessibilityLabel = "bounds=\(view.bounds.size) frame=\(view.convert(view.bounds, to: nil)) offset=\(view.contentOffset) clip=\(view.clipsToBounds) mask=\(pageMask.path?.boundingBoxOfPath ?? .zero) content=\(view.contentSize) used=\(view.layoutManager.usedRect(for: view.textContainer)) mode=\(parent.pageAnimation) pages=\(metrics.total)"
+                view.accessibilityLabel = "bounds=\(view.bounds.size) frame=\(view.convert(view.bounds, to: nil)) offset=\(view.contentOffset) clip=\(view.clipsToBounds) mask=\(pageMask.path?.boundingBoxOfPath ?? .zero) content=\(view.contentSize) used=\(view.layoutManager.usedRect(for: view.textContainer)) mode=\(parent.pageAnimation) pages=\(metrics.total) columns=\(parent.spreadGap == nil ? 1 : 2)"
             }
             #endif
             guard metrics.current != parent.currentPage || metrics.total != parent.totalPages else { return }
@@ -1006,7 +1133,11 @@ struct ReaderTextView: UIViewRepresentable {
             if isFinishingTurn { cancelTurn() }
             guard let view = textView, gesture.state == .ended, turnView == nil else { return }
             let point = gesture.location(in: view)
-            let local = CGPoint(x: point.x - view.textContainerInset.left, y: point.y - view.textContainerInset.top)
+            var local = CGPoint(x: point.x - view.textContainerInset.left, y: point.y - view.textContainerInset.top)
+            if let facingPage, !facingPage.isHidden, let column = facingPage.column, facingPage.frame.contains(point) {
+                local.x -= facingPage.frame.minX
+                local.y = point.y - facingPage.frame.minY + column.offset
+            }
             if parent.media.activate(at: local, manager: view.layoutManager, container: view.textContainer) { return }
             // UIScrollView changes its bounds origin as content scrolls, and
             // gesture locations use that content coordinate space. Convert
@@ -1085,7 +1216,6 @@ struct ReaderTextView: UIViewRepresentable {
         func turnPage(_ direction: Int, touchHeight: CGFloat = 0.84) {
             if isFinishingTurn { cancelTurn() }
             guard !isTurningPage, turnView == nil, !parent.holdsDisplayedPage, let view = textView else { return }
-            layoutAnchor = nil
             if isAutoReading { resetAutoReadForPageChange() }
             let (minimum, maximum) = scrollLimits(for: view)
             if (direction < 0 && view.contentOffset.y <= minimum + 0.5) ||
@@ -1109,6 +1239,7 @@ struct ReaderTextView: UIViewRepresentable {
             }
             let target = CGPoint(x: 0, y: nextPageOffset(in: view, direction: direction))
             let animated = !parent.isEInkMode && parent.pageAnimation != 4 && parent.turnStyle == nil
+            layoutAnchor = nil
             view.setContentOffset(target, animated: animated)
             if animated {
                 isTurningPage = true
@@ -1126,9 +1257,9 @@ struct ReaderTextView: UIViewRepresentable {
                     previewTask = Task { [weak self, weak view] in
                         guard let chapter = await self?.parent.chapterPreview(neighbor), !Task.isCancelled,
                               let self, let view, self.panDirection == direction, let pan = self.pagePan else { return }
-                        let layout = ReaderScrollChapterLayout(chapter: chapter, configuration: self.parent, width: view.bounds.width)
+                        let layout = ReaderScrollChapterLayout(chapter: chapter, configuration: self.parent, width: self.parent.columnWidth(view.bounds.width))
                         let previewPages = ReaderTextPage.layout(manager: layout.manager, container: layout.container,
-                                                                 height: self.readingViewportHeight(for: view))
+                                                                 height: self.readingViewportHeight(for: view), paired: self.parent.spreadGap != nil)
                         guard let target = direction > 0 ? previewPages.first : previewPages.last else { return }
                         let image = self.pageImage(target, in: view, manager: layout.manager, left: layout.left)
                         self.showTurn(in: view, style: style, direction: direction, touchHeight: touchHeight,
@@ -1145,11 +1276,15 @@ struct ReaderTextView: UIViewRepresentable {
             turnOffset = pages[next].offset
         }
 
+        private var turnsInsideReader: Bool {
+            parent.confinesTurnToReader || parent.turnStyle == .slide
+        }
+
         func animateLoadedChapter(in view: UITextView) {
             guard let pending = chapterTurn else { return }
             chapterTurn = nil
             guard let style = parent.turnStyle, pending.index == parent.chapterIndex,
-                  (style == .slide ? view.bounds.size : Self.pageTurnCanvas(for: view)?.bounds.size) == pending.image.size else { return }
+                  (turnsInsideReader ? view.bounds.size : Self.pageTurnCanvas(for: view)?.bounds.size) == pending.image.size else { return }
             let pages = pages(in: view)
             guard !pages.isEmpty else { return }
             showTurn(in: view, style: style, direction: pending.direction, touchHeight: pending.touchHeight,
@@ -1173,19 +1308,19 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         private func canvasTouchHeight(_ height: CGFloat, in view: UITextView) -> CGFloat {
-            guard parent.turnStyle != .slide, let canvas = Self.pageTurnCanvas(for: view) else { return height }
+            guard !turnsInsideReader, let canvas = Self.pageTurnCanvas(for: view) else { return height }
             let point = CGPoint(x: view.bounds.midX, y: view.bounds.minY + height * view.bounds.height)
             return (view.convert(point, to: canvas).y - canvas.bounds.minY) / max(canvas.bounds.height, 1)
         }
 
         private func showTurn(in view: UITextView, style: ReaderPageTurnStyle, direction: Int, touchHeight: CGFloat,
                               current: UIImage, target: UIImage) {
-            guard let host = style == .slide ? view.superview : Self.pageTurnCanvas(for: view) else { return }
-            let frame = style == .slide ? view.convert(view.bounds, to: host) : host.bounds
+            guard let host = turnsInsideReader ? view.superview : Self.pageTurnCanvas(for: view) else { return }
+            let frame = turnsInsideReader ? view.convert(view.bounds, to: host) : host.bounds
             let overlay = ReaderPageTurnView(frame: frame, style: style, direction: direction,
                                              current: current, target: target, paper: parent.paperColor ?? parent.backgroundColor,
                                              touchHeight: canvasTouchHeight(touchHeight, in: view))
-            if style == .slide { host.insertSubview(overlay, aboveSubview: view) }
+            if turnsInsideReader { host.insertSubview(overlay, aboveSubview: view) }
             else { host.addSubview(overlay) }
             turnView = overlay
             turnTextFrame = view.convert(view.bounds, to: host)
@@ -1193,10 +1328,10 @@ struct ReaderTextView: UIViewRepresentable {
 
         func cancelTurnIfGeometryChanged(in view: UITextView) {
             guard let turnView else { return }
-            let host = parent.turnStyle == .slide ? view.superview : Self.pageTurnCanvas(for: view)
+            let host = turnsInsideReader ? view.superview : Self.pageTurnCanvas(for: view)
             if let host, turnView.superview === host, let turnTextFrame {
                 let textFrame = view.convert(view.bounds, to: host)
-                let canvasFrame = parent.turnStyle == .slide ? textFrame : host.bounds
+                let canvasFrame = turnsInsideReader ? textFrame : host.bounds
                 if Self.matchesFrame(turnView.frame, canvasFrame), Self.matchesFrame(turnTextFrame, textFrame) {
                     return
                 }
@@ -1214,7 +1349,7 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         private func navigateToAdjacentChapter(direction: Int, in view: UITextView) {
-            let position = contentCharacter(at: view.contentOffset, in: view)
+            let position = positionForReflow(in: view)
             if direction < 0 { parent.onReachedStart(position) } else { parent.onReachedEnd(position) }
         }
 
@@ -1297,7 +1432,7 @@ struct ReaderTextView: UIViewRepresentable {
         func pageImage(_ page: ReaderTextPage, in view: UITextView, manager: NSLayoutManager? = nil,
                        left: CGFloat? = nil, fullCanvas: Bool = true) -> UIImage {
             let manager = manager ?? view.layoutManager
-            let usesFullCanvas = fullCanvas && parent.turnStyle != .slide
+            let usesFullCanvas = fullCanvas && !turnsInsideReader
             let canvas = usesFullCanvas ? Self.pageTurnCanvas(for: view) : nil
             let canvasSize = canvas?.bounds.size ?? view.bounds.size
             let rect = CGRect(origin: .zero, size: canvasSize)
@@ -1313,7 +1448,7 @@ struct ReaderTextView: UIViewRepresentable {
             format.preferredRange = .standard
             let displayScale = view.traitCollection.displayScale > 0
                 ? view.traitCollection.displayScale
-                : UIScreen.main.scale
+                : view.window?.windowScene?.screen.scale ?? 1
             format.scale = min(max(displayScale, 1), 3)
             if usesFullCanvas {
                 let maximumPixels: CGFloat = 6_000_000
@@ -1347,14 +1482,13 @@ struct ReaderTextView: UIViewRepresentable {
                 cg.setAllowsFontSmoothing(false)
                 cg.setShouldSmoothFonts(false)
                 let inset = view.textContainerInset
-                cg.clip(to: CGRect(x: viewRect.minX, y: viewRect.minY + inset.top,
-                                   width: viewRect.width,
-                                   height: min(page.height, readingViewportHeight(for: view))))
-                let glyphs = manager.glyphRange(forCharacterRange: page.characterRange, actualCharacterRange: nil)
-                let origin = CGPoint(x: viewRect.minX + (left ?? inset.left),
-                                     y: viewRect.minY + inset.top - page.offset)
-                manager.drawBackground(forGlyphRange: glyphs, at: origin)
-                manager.drawGlyphs(forGlyphRange: glyphs, at: origin)
+                let width = parent.columnWidth(view.bounds.width)
+                let frame = CGRect(x: viewRect.minX, y: viewRect.minY + inset.top,
+                                   width: width, height: readingViewportHeight(for: view))
+                page.leading.draw(in: cg, manager: manager, frame: frame, left: left ?? inset.left)
+                if let gap = parent.spreadGap, let trailing = page.trailing {
+                    trailing.draw(in: cg, manager: manager, frame: frame.offsetBy(dx: width + gap, dy: 0), left: left ?? inset.left)
+                }
             }
         }
 
@@ -1387,13 +1521,12 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         func advancePagedAutoRead(in view: UITextView, elapsed: CFTimeInterval) {
-            layoutAnchor = nil
             if autoPageOverlay == nil, !prepareAutoPage(in: view) {
                 guard !didReachEnd else { return }
                 pageDwellElapsed += elapsed
                 guard pageDwellElapsed >= secondsPerScreen else { return }
                 didReachEnd = true
-                parent.onReachedEnd(contentCharacter(at: view.contentOffset, in: view))
+                parent.onReachedEnd(positionForReflow(in: view))
                 return
             }
             didReachEnd = false
@@ -1415,11 +1548,11 @@ struct ReaderTextView: UIViewRepresentable {
             autoPageOverlay = nil
             autoPageTarget = nil
             autoPageProgress = 0
+            layoutAnchor = nil
             view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
         }
 
         private func advanceEInkAutoRead(in view: UITextView, elapsed: CFTimeInterval) {
-            layoutAnchor = nil
             pageDwellElapsed += elapsed
             guard pageDwellElapsed >= eInkPageInterval else { return }
             pageDwellElapsed = 0
@@ -1428,11 +1561,12 @@ struct ReaderTextView: UIViewRepresentable {
             guard view.contentOffset.y < maximum - 0.5 else {
                 guard !didReachEnd else { return }
                 didReachEnd = true
-                parent.onReachedEnd(contentCharacter(at: view.contentOffset, in: view))
+                parent.onReachedEnd(positionForReflow(in: view))
                 return
             }
             didReachEnd = false
             let target = nextPageOffset(in: view)
+            layoutAnchor = nil
             view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
         }
 

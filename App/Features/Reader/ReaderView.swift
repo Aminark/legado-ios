@@ -83,7 +83,8 @@ struct ReaderView: View {
     @State private var contentSearchQuery = ""
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
-    @State private var readerViewport = CGSize.zero
+    @AppStorage("readerPageLayoutMode") private var pageLayoutMode = ReaderPageLayoutMode.automatic
+    @State private var readerViewport = ReaderViewport(size: .zero, gap: nil)
     @State private var speechPageRanges: [NSRange] = []
     @State private var speechPageIndex = 0
     @State private var pendingPageSpeechPosition: Int?
@@ -229,6 +230,7 @@ struct ReaderView: View {
                 BookChapter(url: "demo://scroll/\($0)", title: "第\($0 + 1)章 · 连续阅读", bookUrl: book.bookUrl, index: $0)
             }
             readerInitialIndex = 20
+            if arguments.contains("-uiLayoutRegression") { readerContent = String(repeating: content + "\n", count: 12) }
             if arguments.contains("-uiShortChapters") {
                 readerContent = ProcessInfo.processInfo.environment["LEGADO_TEST_CHAPTER"] ?? "短章正文，继续向下可以自然读到下一章。"
             }
@@ -342,14 +344,6 @@ struct ReaderView: View {
 
     private var readerStagedChrome: some View {
         readerStagedCanvas
-            .modifier(ReaderOverlayChromeStage(
-                showsMenu: showsReaderMenu,
-                settingErrorPresented: readerSettingErrorPresented(inSettings: false),
-                settingErrorMessage: readerSettingSaveError ?? "",
-                clearSettingError: { readerSettingSaveError = nil },
-                topChrome: { readerTopChrome },
-                bottomChrome: { readerBottomChrome }
-            ))
             .onAppear(perform: beginReaderSessionIfNeeded)
             .onDisappear(perform: endReaderSessionIfNeeded)
             .readerStageBoundary()
@@ -729,9 +723,38 @@ struct ReaderView: View {
 
 
     private var readerCanvas: some View {
-        ZStack {
-            readerContent
-            readerMenuDismissOverlay
+        GeometryReader { proxy in
+            let hinge = proxy.readerHinge
+            let layout = ReaderWindowLayout(
+                size: proxy.size, hinge: hinge?.frame, hingeActive: hinge?.active == true, mode: pageLayoutMode,
+                allowsSpread: pageAnimation != 3 && !model.hasImageContent,
+                minimumPageWidth: max(250, CGFloat(paddingLeft + paddingRight + 8 + 9 * fontSize))
+            )
+            // Keep the same UIKit reader alive while the window moves between displays.
+            ZStack {
+                readerContent(spreadGap: layout.spreadGap, confinesTurn: hinge?.active == true)
+                    .frame(width: layout.reading.width, height: layout.reading.height)
+                    .position(x: layout.reading.midX, y: layout.reading.midY)
+                readerMenuDismissOverlay
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .modifier(ReaderOverlayChromeStage(
+                showsMenu: showsReaderMenu,
+                hasLowerPanel: layout.lowerPanel != nil,
+                settingErrorPresented: readerSettingErrorPresented(inSettings: false),
+                settingErrorMessage: readerSettingSaveError ?? "",
+                clearSettingError: { readerSettingSaveError = nil },
+                topChrome: {
+                    readerTopChrome
+                        .frame(width: layout.controls.width)
+                        .offset(x: layout.controls.midX - proxy.size.width / 2)
+                },
+                bottomChrome: {
+                    readerBottomPanel(layout)
+                        .frame(width: layout.controls.width)
+                        .offset(x: layout.controls.midX - proxy.size.width / 2)
+                }
+            ))
         }
         .background {
             ReaderPaperBackground(color: palette.resolved.base.background, image: palette.backgroundImage)
@@ -743,7 +766,18 @@ struct ReaderView: View {
         model.content.isEmpty && !model.hasLoadedCurrentChapter
     }
 
-    @ViewBuilder private var readerContent: some View {
+    @ViewBuilder private func readerBottomPanel(_ layout: ReaderWindowLayout) -> some View {
+        if let panel = layout.lowerPanel {
+            ScrollView(showsIndicators: false) {
+                readerBottomChrome.frame(minHeight: panel.height, alignment: .center)
+            }
+            .frame(height: panel.height)
+        } else {
+            readerBottomChrome
+        }
+    }
+
+    @ViewBuilder private func readerContent(spreadGap: CGFloat?, confinesTurn: Bool) -> some View {
         if pageAnimation != 3, model.content.isEmpty && model.hasLoadedCurrentChapter {
             VStack(spacing: 18) {
                 Image(systemName: "doc.text").font(.largeTitle)
@@ -764,12 +798,13 @@ struct ReaderView: View {
                     readerTipBar(isHeader: true)
                         .opacity(showsReaderMenu ? 0 : 1)
                 }
-                readerSurface
+                readerSurface(spreadGap: spreadGap, confinesTurn: confinesTurn)
                     .background {
                         GeometryReader { geometry in
                             Color.clear
-                                .task(id: geometry.size) {
-                                    if geometry.size.width > 0, geometry.size.height > 0 { readerViewport = geometry.size }
+                                .task(id: ReaderViewport(size: geometry.size, gap: spreadGap)) {
+                                    guard geometry.size.width > 0, geometry.size.height > 0 else { return }
+                                    readerViewport = ReaderViewport(size: geometry.size, gap: spreadGap)
                                 }
                         }
                     }
@@ -779,7 +814,6 @@ struct ReaderView: View {
                 readerFooter
                     .opacity(showsReaderMenu ? 0 : 1)
             }
-            .frame(maxWidth: readingColumnMaxWidth)
             .frame(maxWidth: .infinity)
             .overlay {
                 if waitingForChapter, model.isWaitingForSource || model.onlineSourceID == nil {
@@ -923,7 +957,7 @@ struct ReaderView: View {
         }
     }
 
-    @ViewBuilder private var readerSurface: some View {
+    @ViewBuilder private func readerSurface(spreadGap: CGFloat?, confinesTurn: Bool) -> some View {
         if model.hasImageContent, let chapter = model.currentChapter {
             VStack(spacing: 0) {
                 ReaderComicView(blocks: model.imageBlocks, source: model.imageSource, book: model.book, chapter: chapter,
@@ -950,7 +984,7 @@ struct ReaderView: View {
             }
         } else if pageAnimation == 3 {
             ReaderScrollView(
-                configuration: readerTextConfiguration,
+                configuration: readerTextConfiguration(spreadGap: nil),
                 chapters: model.visibleScrollChapters,
                 resetID: model.scrollRevision,
                 activeIndex: model.currentIndex,
@@ -973,7 +1007,7 @@ struct ReaderView: View {
                 onOpenComments: openChapterComments
             )
         } else {
-            readerTextConfiguration
+            readerTextConfiguration(spreadGap: spreadGap, confinesTurn: confinesTurn)
         }
     }
 
@@ -1009,7 +1043,7 @@ struct ReaderView: View {
         }
     }
 
-    private var readerTextConfiguration: ReaderTextView {
+    private func readerTextConfiguration(spreadGap: CGFloat?, confinesTurn: Bool = false) -> ReaderTextView {
         ReaderTextView(
             text: readerDisplayText,
             title: model.title,
@@ -1109,6 +1143,8 @@ struct ReaderView: View {
             onTapAction: handleTapAction,
             holdsDisplayedPage: waitingForChapter,
             chapterGeneration: model.displayedChapterGeneration,
+            spreadGap: spreadGap,
+            confinesTurnToReader: confinesTurn,
             media: inlineImages.presentation(activate: activateCard), chapterIndex: model.currentIndex, hardwareInput: hardwareInput,
             paperColor: palette.resolved.base.background, paperImage: palette.backgroundImage, adjacentChapterIndex: model.navigationIndex,
             chapterPreview: model.pageTurnPreview
@@ -1126,8 +1162,9 @@ struct ReaderView: View {
         }
     }
 
-    private var readingColumnMaxWidth: CGFloat {
-        UIDevice.current.userInterfaceIdiom == .pad ? 760 : .greatestFiniteMagnitude
+    private struct ReaderViewport: Equatable {
+        let size: CGSize
+        let gap: CGFloat?
     }
 
     private var adjacentReadiness: Int {
@@ -2069,6 +2106,23 @@ struct ReaderView: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 14) {
                     styleQuickLayoutCard
+                    if !model.hasImageContent {
+                        ReaderStyleCard(title: "阅读布局", isEInk: isEInkChrome) {
+                            Picker("阅读布局", selection: $pageLayoutMode) {
+                                ForEach(ReaderPageLayoutMode.allCases, id: \.self) { mode in
+                                    Text(mode.title).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .accessibilityIdentifier("reader.pageLayoutMode")
+                            .padding(12)
+                            Text(pageAnimation == 3 ? "滚动阅读使用单页，切换到翻页模式后生效。" : "自动模式在宽屏并排显示两页。空间不足时会切回单页。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 12)
+                        }
+                    }
                     styleBackgroundCard
                     if showBrightness && !isEInkChrome {
                         styleBrightnessCard
@@ -3648,7 +3702,7 @@ struct ReaderView: View {
         if byPage {
             // The next chapter can start before UIKit has laid out its pages.
             speechPageRanges = position == nil && !readerPageRanges.isEmpty
-                ? readerPageRanges : readerTextConfiguration.speechPageRanges(viewport: readerViewport)
+                ? readerPageRanges : readerTextConfiguration(spreadGap: readerViewport.gap).speechPageRanges(viewport: readerViewport.size)
             guard !speechPageRanges.isEmpty else {
                 pendingPageSpeechPosition = startPosition
                 return
@@ -3732,24 +3786,27 @@ struct ReaderView: View {
             continueSpeechToNextChapter()
             return
         }
-        readerPosition = NSMaxRange(speechPageRanges[speechPageIndex])
-        guard speechPageRanges.indices.contains(speechPageIndex + 1) else {
+        // Finish the current utterance before moving to the reflowed ranges.
+        // Reading from the new page start would repeat text after unfolding.
+        let nextPosition = NSMaxRange(speechPageRanges[speechPageIndex])
+        readerPosition = nextPosition
+        if !readerPageRanges.isEmpty, readerPageRanges.last.map(NSMaxRange) == model.content.utf16.count {
+            speechPageRanges = readerPageRanges
+        }
+        guard let nextPage = speechPageRanges.firstIndex(where: { NSMaxRange($0) > nextPosition }) else {
             continueSpeechToNextChapter()
             return
         }
-        speechPageIndex += 1
-        let nextPage = speechPageIndex
-        let nextPosition = speechPageRanges[nextPage].location
+        speechPageIndex = nextPage
         let chapterGeneration = model.chapterLoadGeneration
         let speechGeneration = speechStartGeneration
-        readerPosition = nextPosition
         readerJumpPosition = nil
         DispatchQueue.main.async {
             guard chapterGeneration == model.chapterLoadGeneration, speechGeneration == speechStartGeneration,
                   readAloudByPage, speech.hasActivePlayback, speechPageIndex == nextPage else { return }
             readerJumpPosition = nextPosition
         }
-        speakPage(at: nextPage)
+        speakPage(at: nextPage, from: nextPosition)
     }
 
     private func prefetchNextChapterSpeech(engine: HttpTTS) {
