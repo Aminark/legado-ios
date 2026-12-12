@@ -36,20 +36,20 @@
       ],
       "versions": [
         {
-          "version": "0.1.22",
-          "buildVersion": "37",
-          "date": "2026-12-11T15:40:34Z",
-          "localizedDescription": "小浣熊阅读 0.1.22（构建 37），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 阅读预设支持分别导入日间与夜间自定义背景图片，并可独立设置与重置文字颜色，开启外观联动后可跟随系统自动切换。\n- 修复 iOS 17 等环境下无法选定 JSON 文件导入朗读引擎的问题，增强各类编码与字段格式兼容；微软 Edge 在线朗读扩展至 14 个中文音色（含云扬 `zh-CN-YunyangNeural`）。\n- 修复快速连续点击翻页时偶发动画中断瞬跳的问题（覆盖、滑动、仿真模式）。\n- 修复 iOS 15 退出阅读后底部标签栏消失、批量测试书源崩溃及多处稳定性问题。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验文件。本版尚未进行真机安装验证。应用不提供书源或在线书库，在线阅读请自行导入书源。\n",
-          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.22/legado-ios-v0.1.22-build37-unsigned.ipa",
-          "size": 30550874,
+          "version": "0.1.23",
+          "buildVersion": "38",
+          "date": "2026-12-12T12:12:17Z",
+          "localizedDescription": "小浣熊阅读 0.1.23（构建 38），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 适配 iPhone Duo（#29）。进入「外观 → 阅读布局」可选自动、单页或双页。横向半折时，上屏显示正文，下屏保留进度条和阅读工具。\n- 展开、合拢或调整窗口大小时保留阅读位置。双页适用于分页文字，空间不足时会回到单页。书架网格可按宽度自动显示 2 到 6 列，也可保留手动列数。\n- 新增多人朗读，可为不同角色分配音色。书架支持并发追更，正文加载失败时可直接换源。\n\n请下载未签名 IPA，用自己的签名工具签名后安装。可用同页的 SHA256SUMS 校验文件。已在 iPhone Duo 模拟器验证阅读流程，横折布局使用模拟折痕测试，尚未在真机上验证安装和开合。\n\n应用不提供书源或在线书库，在线阅读请自行导入书源。\n",
+          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.23/legado-ios-v0.1.23-build38-unsigned.ipa",
+          "size": 30903779,
           "minOSVersion": "15.0"
         }
       ],
-      "version": "0.1.22",
-      "versionDate": "2026-12-11T15:40:34Z",
-      "versionDescription": "小浣熊阅读 0.1.22（构建 37），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 阅读预设支持分别导入日间与夜间自定义背景图片，并可独立设置与重置文字颜色，开启外观联动后可跟随系统自动切换。\n- 修复 iOS 17 等环境下无法选定 JSON 文件导入朗读引擎的问题，增强各类编码与字段格式兼容；微软 Edge 在线朗读扩展至 14 个中文音色（含云扬 `zh-CN-YunyangNeural`）。\n- 修复快速连续点击翻页时偶发动画中断瞬跳的问题（覆盖、滑动、仿真模式）。\n- 修复 iOS 15 退出阅读后底部标签栏消失、批量测试书源崩溃及多处稳定性问题。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验文件。本版尚未进行真机安装验证。应用不提供书源或在线书库，在线阅读请自行导入书源。\n",
-      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.22/legado-ios-v0.1.22-build37-unsigned.ipa",
-      "size": 30550874,
+      "version": "0.1.23",
+      "versionDate": "2026-12-12T12:12:17Z",
+      "versionDescription": "小浣熊阅读 0.1.23（构建 38），支持 iOS 和 iPadOS 15.0 及以上。\n\n- 适配 iPhone Duo（#29）。进入「外观 → 阅读布局」可选自动、单页或双页。横向半折时，上屏显示正文，下屏保留进度条和阅读工具。\n- 展开、合拢或调整窗口大小时保留阅读位置。双页适用于分页文字，空间不足时会回到单页。书架网格可按宽度自动显示 2 到 6 列，也可保留手动列数。\n- 新增多人朗读，可为不同角色分配音色。书架支持并发追更，正文加载失败时可直接换源。\n\n请下载未签名 IPA，用自己的签名工具签名后安装。可用同页的 SHA256SUMS 校验文件。已在 iPhone Duo 模拟器验证阅读流程，横折布局使用模拟折痕测试，尚未在真机上验证安装和开合。\n\n应用不提供书源或在线书库，在线阅读请自行导入书源。\n",
+      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.23/legado-ios-v0.1.23-build38-unsigned.ipa",
+      "size": 30903779,
       "appPermissions": {
         "entitlements": [],
         "privacy": {
