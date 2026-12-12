@@ -303,7 +303,8 @@ struct ReaderScrollView: UIViewRepresentable {
         private struct Anchor {
             let chapter: Int
             let position: Int
-            let inHeading: Bool
+            // Progress is always a body offset, even when the viewport starts inside the title.
+            let titleOffset: Int?
             let screenY: CGFloat
         }
 
@@ -324,17 +325,22 @@ struct ReaderScrollView: UIViewRepresentable {
             let lineY = chapter.manager.lineFragmentRect(forGlyphAt: safeGlyph, effectiveRange: nil).minY
             return Anchor(
                 chapter: chapter.chapter.id,
-                position: min(chapter.inline.sourceOffset(character - chapter.bodyStart), chapter.chapter.content.utf16.count),
-                inHeading: character < chapter.bodyStart,
+                position: min(chapter.inline.sourceOffset(max(0, character - chapter.bodyStart)), chapter.chapter.content.utf16.count),
+                titleOffset: character < chapter.bodyStart ? character : nil,
                 screenY: layout.frames[row].minY + lineY - block.top - view.contentOffset.y
             )
         }
 
         private func offset(for anchor: Anchor, blocks: [ReaderScrollBlock], frames: [CGRect]) -> CGFloat? {
             guard let chapter = blocks.first(where: { $0.chapter.chapter.id == anchor.chapter })?.chapter else { return nil }
-            let character = anchor.inHeading ? 0 : ReaderPositionResolver.renderedLocation(
-                position: chapter.inline.displayedOffset(anchor.position), prefixLength: chapter.bodyStart, renderedLength: chapter.storage.length
-            )
+            let character: Int
+            if let title = anchor.titleOffset, chapter.bodyStart > 0 {
+                character = min(title, chapter.bodyStart - 1)
+            } else {
+                character = ReaderPositionResolver.renderedLocation(
+                    position: chapter.inline.displayedOffset(anchor.position), prefixLength: chapter.bodyStart, renderedLength: chapter.storage.length
+                )
+            }
             let glyph = chapter.manager.glyphIndexForCharacter(at: character)
             guard let row = blocks.firstIndex(where: {
                 $0.chapter.chapter.id == anchor.chapter && NSLocationInRange(glyph, $0.glyphRange)
@@ -347,7 +353,7 @@ struct ReaderScrollView: UIViewRepresentable {
             guard let view else { return }
             let layout = view.collectionViewLayout as! ReaderContinuousLayout
             let top = includeHeading ? 0 : CGFloat(max(parent.configuration.paddingTop, 0))
-            let anchor = Anchor(chapter: chapter, position: max(position, 0), inHeading: includeHeading, screenY: top)
+            let anchor = Anchor(chapter: chapter, position: max(position, 0), titleOffset: includeHeading ? 0 : nil, screenY: top)
             guard let y = offset(for: anchor, blocks: blocks, frames: layout.frames) else { return }
             // The following chapter may still be loading. Give the requested line
             // room to reach the top until the actual content fills the viewport.

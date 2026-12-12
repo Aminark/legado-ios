@@ -265,6 +265,11 @@ private struct BookshelfView: View {
             }
         }
         .background(ReadingTheme.canvas)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let progress = library.shelfUpdate, progress.total > 0 {
+                ShelfUpdateBar(progress: progress, cancel: library.cancelShelfUpdate)
+            }
+        }
         .navigationBarHidden(true)
         .readingNavigationDestination(isPresented: Binding(
             get: { readerDestination != nil }, set: { if !$0 { readerDestination = nil } }
@@ -288,7 +293,7 @@ private struct BookshelfView: View {
         }
         .refreshable {
             guard selectedGroup.enableRefresh else { return }
-            await library.checkForUpdates(sources: sources.sources, group: selectedGroup)
+            await library.checkForUpdates(sourceLibrary: sources, group: selectedGroup)
         }
         .readingNavigationDestination(isPresented: Binding(
             get: { shelfTool != nil }, set: { if !$0 { shelfTool = nil } }
@@ -383,7 +388,7 @@ private struct BookshelfView: View {
         } else {
             Menu {
                 Button("更新目录", systemImage: "arrow.clockwise") {
-                    Task { await library.checkForUpdates(sources: sources.sources, group: group) }
+                    Task { await library.checkForUpdates(sourceLibrary: sources, group: group) }
                 }
                 Button("书架正文搜索", systemImage: "text.magnifyingglass") { shelfTool = .search }
                 Button("整书离线", systemImage: "arrow.down.circle") { shelfTool = .downloads }
@@ -460,6 +465,36 @@ private struct BookshelfView: View {
             if bookshelfLayout == value { Label(title, systemImage: "checkmark") }
             else { Text(title) }
         }
+    }
+}
+
+private struct ShelfUpdateBar: View {
+    let progress: ShelfUpdateProgress
+    let cancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 7) {
+                Text(progress.isCancelling
+                     ? "正在取消更新…"
+                     : "检查目录 \(progress.checked)/\(progress.total) 本 · 新增 \(progress.added) 章")
+                    .font(.footnote.weight(.medium))
+                    .monospacedDigit()
+                ProgressView(value: Double(progress.checked), total: Double(progress.total))
+                    .tint(ReadingTheme.accent)
+                    .accessibilityHidden(true)
+            }
+            .accessibilityIdentifier("bookshelf.updateProgress")
+            Button("取消", action: cancel)
+                .frame(minWidth: 44, minHeight: 44)
+                .disabled(progress.isCancelling)
+                .accessibilityLabel("取消书架更新")
+                .accessibilityIdentifier("bookshelf.cancelUpdate")
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 6)
+        .background(ReadingTheme.canvas)
+        .overlay(alignment: .top) { Divider() }
     }
 }
 

@@ -26,6 +26,10 @@
 		A10000000000000000000008 /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000009 /* ReaderView.swift */; };
 		A10000000000000000000021 /* ReaderAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000028 /* ReaderAppearance.swift */; };
 		A10000000000000000000022 /* ReaderSpeechController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000029 /* ReaderSpeechController.swift */; };
+		D91000000000000000000003 /* ReaderSpeechRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000003 /* ReaderSpeechRecovery.swift */; };
+		D91000000000000000000002 /* ReaderCastSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000002 /* ReaderCastSettings.swift */; };
+		D91000000000000000000005 /* OnDeviceSpeaker.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000005 /* OnDeviceSpeaker.swift */; };
+		D91000000000000000000001 /* ReaderCast.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000001 /* ReaderCast.swift */; };
 		D8100000000000000000000A /* OfflineSpeechSynthesizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8200000000000000000000A /* OfflineSpeechSynthesizer.swift */; };
 		91ABAE6332D94BB299F77091 /* EdgeSpeechSynthesizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0754128C603346408E2980EC /* EdgeSpeechSynthesizer.swift */; };
 		6AA495C0D21A415CBBAA0372 /* MsEdgeTTS-SecMsGec.js in Resources */ = {isa = PBXBuildFile; fileRef = 3011055A3A98488DB4546484 /* MsEdgeTTS-SecMsGec.js */; };
@@ -122,6 +126,7 @@
 		C1000000000000000000002C /* RSSSourceDebugger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000002C /* RSSSourceDebugger.swift */; };
 		C1000000000000000000002D /* AddBookURLService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000002D /* AddBookURLService.swift */; };
 		C1000000000000000000002E /* HttpTTSService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000002E /* HttpTTSService.swift */; };
+		D91000000000000000000004 /* DialogueScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000004 /* DialogueScript.swift */; };
 		B10000000000000000000027 /* BookshelfReadViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000027 /* BookshelfReadViewModel.swift */; };
 		B10000000000000000000028 /* BookDetailViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000028 /* BookDetailViewModel.swift */; };
 		910000000000000000000001 /* ApplicationSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000001 /* ApplicationSettings.swift */; };
@@ -193,6 +198,10 @@
 		A20000000000000000000009 /* ReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderView.swift; sourceTree = "<group>"; };
 		A20000000000000000000028 /* ReaderAppearance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAppearance.swift; sourceTree = "<group>"; };
 		A20000000000000000000029 /* ReaderSpeechController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSpeechController.swift; sourceTree = "<group>"; };
+		D92000000000000000000003 /* ReaderSpeechRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSpeechRecovery.swift; sourceTree = "<group>"; };
+		D92000000000000000000002 /* ReaderCastSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderCastSettings.swift; sourceTree = "<group>"; };
+		D92000000000000000000005 /* OnDeviceSpeaker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDeviceSpeaker.swift; sourceTree = "<group>"; };
+		D92000000000000000000001 /* ReaderCast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderCast.swift; sourceTree = "<group>"; };
 		D8200000000000000000000A /* OfflineSpeechSynthesizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineSpeechSynthesizer.swift; sourceTree = "<group>"; };
 		0754128C603346408E2980EC /* EdgeSpeechSynthesizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeSpeechSynthesizer.swift; sourceTree = "<group>"; };
 		3011055A3A98488DB4546484 /* MsEdgeTTS-SecMsGec.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "MsEdgeTTS-SecMsGec.js"; path = "App/Resources/MsEdgeTTS-SecMsGec.js"; sourceTree = "<group>"; };
@@ -289,6 +298,7 @@
 		C2000000000000000000002C /* RSSSourceDebugger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSSourceDebugger.swift; sourceTree = "<group>"; };
 		C2000000000000000000002D /* AddBookURLService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddBookURLService.swift; sourceTree = "<group>"; };
 		C2000000000000000000002E /* HttpTTSService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HttpTTSService.swift; sourceTree = "<group>"; };
+		D92000000000000000000004 /* DialogueScript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialogueScript.swift; sourceTree = "<group>"; };
 		D20000000000000000000001 /* Legado.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Legado.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B20000000000000000000027 /* BookshelfReadViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookshelfReadViewModel.swift; sourceTree = "<group>"; };
 		B20000000000000000000028 /* BookDetailViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookDetailViewModel.swift; sourceTree = "<group>"; };
@@ -453,6 +463,10 @@
 				BA2000000000000000000071 /* ReaderPageTurn.swift */,
 				B20000000000000000000029 /* ReaderScrollView.swift */,
 				A20000000000000000000029 /* ReaderSpeechController.swift */,
+				D92000000000000000000003 /* ReaderSpeechRecovery.swift */,
+				D92000000000000000000002 /* ReaderCastSettings.swift */,
+				D92000000000000000000005 /* OnDeviceSpeaker.swift */,
+				D92000000000000000000001 /* ReaderCast.swift */,
 				D8200000000000000000000A /* OfflineSpeechSynthesizer.swift */,
 				0754128C603346408E2980EC /* EdgeSpeechSynthesizer.swift */,
 				A20000000000000000000028 /* ReaderAppearance.swift */,
@@ -659,6 +673,7 @@
 			isa = PBXGroup;
 			children = (
 				C2000000000000000000002E /* HttpTTSService.swift */,
+				D92000000000000000000004 /* DialogueScript.swift */,
 				D82000000000000000000005 /* SpeechInterruptionCoordinator.swift */,
 			);
 			path = TTS;
@@ -896,6 +911,10 @@
                 ED1000000000000000000001 /* EPUBReaderView.swift in Sources */,
 				A10000000000000000000021 /* ReaderAppearance.swift in Sources */,
 				A10000000000000000000022 /* ReaderSpeechController.swift in Sources */,
+				D91000000000000000000003 /* ReaderSpeechRecovery.swift in Sources */,
+				D91000000000000000000002 /* ReaderCastSettings.swift in Sources */,
+				D91000000000000000000005 /* OnDeviceSpeaker.swift in Sources */,
+				D91000000000000000000001 /* ReaderCast.swift in Sources */,
 				D8100000000000000000000A /* OfflineSpeechSynthesizer.swift in Sources */,
 				91ABAE6332D94BB299F77091 /* EdgeSpeechSynthesizer.swift in Sources */,
 				A10000000000000000000023 /* ReaderTextView.swift in Sources */,
@@ -1001,6 +1020,7 @@
 				C1000000000000000000002B /* RSSReadingPolicy.swift in Sources */,
 				C1000000000000000000002C /* RSSSourceDebugger.swift in Sources */,
 				C1000000000000000000002E /* HttpTTSService.swift in Sources */,
+				D91000000000000000000004 /* DialogueScript.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -18,28 +18,27 @@ public struct BookSourceHeaderResolver: Sendable {
         includeLoginHeader: Bool = true,
         cancellation: RuleExecutionCancellation?,
         requestTimeout: TimeInterval?,
-        maximumResponseBytes: Int? = nil
+        maximumResponseBytes: Int? = nil,
+        variables: [String: String] = [:]
     ) throws -> [String: String] {
         var headers: [String: String] = [:]
         if let raw = source.header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            let json: String
+            let script: String?
             if raw.lowercased().hasPrefix("@js:") {
-                var context = RuleExecutionContext(source: source)
-                context.cancellation = cancellation
-                context.requestTimeout = requestTimeout
-                context.maximumResponseBytes = maximumResponseBytes
-                json = try JavaScriptRuleEvaluator().evaluate(
-                    script: String(raw.dropFirst(4)),
-                    result: .null,
-                    executionContext: context
-                ).value.stringValue
+                script = String(raw.dropFirst(4))
             } else if raw.lowercased().hasPrefix("<js>"), raw.lowercased().hasSuffix("</js>") {
-                var context = RuleExecutionContext(source: source)
+                script = String(raw.dropFirst(4).dropLast(5))
+            } else {
+                script = nil
+            }
+            let json: String
+            if let script {
+                var context = RuleExecutionContext(variables: variables, source: source)
                 context.cancellation = cancellation
                 context.requestTimeout = requestTimeout
                 context.maximumResponseBytes = maximumResponseBytes
                 json = try JavaScriptRuleEvaluator().evaluate(
-                    script: String(raw.dropFirst(4).dropLast(5)),
+                    script: script,
                     result: .null,
                     executionContext: context
                 ).value.stringValue

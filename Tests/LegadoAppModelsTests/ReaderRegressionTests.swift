@@ -506,6 +506,100 @@ struct ReaderRegressionTests {
         #expect(await loader.calls == 3)
     }
 
+    @Test func failedChapterSuggestsReadableSourceWithoutChangingTheShelfOrCurrentPage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = ReaderLookupFixture()
+        let model = fixture.reader(directory: root)
+        await model.load(rules: [], prefetchNextChapter: false)
+        let request = try #require(model.failedChapterRequest)
+        let service = fixture.service(content: SourceAwareReaderLoader())
+        let task = try #require(model.startChapterLookup(request: request, sources: [fixture.other], service: service))
+        await task.value
+        guard case .suggested(let alternative) = model.chapterLookup else {
+            Issue.record("未找到可预览的同章正文")
+            return
+        }
+        #expect(model.onlineSourceID == "old")
+        #expect(model.currentChapterError != nil)
+        #expect(model.requestedPosition == 2)
+        #expect(alternative.report.book.durChapterIndex == 1)
+        #expect(alternative.report.book.durChapterPos == 2)
+        #expect(alternative.report.verifiedContent?.content == "other正文1")
+        #expect(model.startChapterLookup(request: request, sources: [fixture.other], service: service) == nil)
+        model.applySourceSwitch(alternative.report, source: alternative.source)
+        await model.load(rules: [], prefetchNextChapter: false)
+        #expect(model.failedChapterRequest == nil)
+        #expect(model.content == "other正文1")
+        #expect(model.onlineSourceID == "other")
+    }
+
+    @Test func timeoutStopsLookingUntilTheReaderAsksToTryAgain() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = ReaderLookupFixture()
+        let model = fixture.reader(directory: root)
+        await model.load(rules: [], prefetchNextChapter: false)
+        let request = try #require(model.failedChapterRequest)
+        let slow = fixture.service(content: SourceAwareReaderLoader(delayNanoseconds: 5_000_000_000))
+        let task = try #require(model.startChapterLookup(request: request, sources: [fixture.other],
+                                                        service: slow, timeoutNanoseconds: 25_000_000))
+        await task.value
+        guard case .timedOut = model.chapterLookup else {
+            Issue.record("超时应停止查找并保留原书")
+            return
+        }
+        #expect(model.onlineSourceID == "old")
+        let fast = fixture.service(content: SourceAwareReaderLoader())
+        let blocked = try #require(model.failedChapterRequest)
+        #expect(model.startChapterLookup(request: blocked, sources: [fixture.other], service: fast) == nil)
+        model.resetChapterLookup()
+        let next = try #require(model.failedChapterRequest)
+        let retry = try #require(model.startChapterLookup(request: next, sources: [fixture.other], service: fast))
+        await retry.value
+        if case .suggested = model.chapterLookup { return }
+        Issue.record("重新查找应当成功")
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["cancel", "next", "retry", "exit", "switch", "scroll"])
+    func obsoleteChapterLookupCannotSuggestOrSwitch(action: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = ReaderLookupFixture()
+        let model = fixture.reader(directory: root)
+        await model.load(rules: [], prefetchNextChapter: false)
+        let request = try #require(model.failedChapterRequest)
+        let content = SuspendedReaderChapterLoader()
+        let service = fixture.service(content: content)
+        let task = try #require(model.startChapterLookup(request: request, sources: [fixture.other], service: service))
+        await content.waitUntilSuspended()
+        guard case .checking(0, 1) = model.chapterLookup else {
+            await content.release()
+            Issue.record("未显示待验证书源数量")
+            return
+        }
+        switch action {
+        case "cancel": model.cancelChapterLookup()
+        case "next": model.goNext()
+        case "retry": await model.load(rules: [], forceRefresh: true, prefetchNextChapter: false)
+        case "exit": model.stopBackgroundReading()
+        case "switch":
+            var manual = model.book
+            manual.origin = "manual"
+            model.applySourceSwitch(.init(book: manual, chapters: model.chapters, exactChapterMatch: true),
+                                    source: .init(bookSourceUrl: manual.origin, bookSourceName: "手动选择"))
+        default:
+            await model.prepareContinuousReading(rules: [])
+            #expect(model.updateContinuousPosition(chapter: 2))
+        }
+        await content.release()
+        await task.value
+        #expect(model.failedChapterRequest != request)
+        #expect(model.onlineSourceID == (action == "switch" ? "manual" : "old"))
+        #expect(task.isCancelled)
+        if case .suggested = model.chapterLookup { Issue.record("不应显示上一次的查找结果") }
+    }
+
     @Test func partialContentKeepsFailureVisibleAcrossContinuousChapters() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -925,6 +1019,44 @@ private actor ResegmentationReaderLoader: ChapterContentLoading {
     }
 }
 
+private struct ReaderLookupFixture: BookSourceSearching, BookDetailLoading, ChapterListLoading {
+    let other: BookSource = {
+        var source = BookSource(bookSourceUrl: "other", bookSourceName: "备用源")
+        source.searchUrl = "/search"
+        return source
+    }()
+
+    private func directory(_ book: Book) -> [BookChapter] {
+        (0..<3).map { BookChapter(url: "\(book.origin)/\($0)", title: "第\($0 + 1)章", bookUrl: book.bookUrl, index: $0) }
+    }
+
+    @MainActor func reader(directory url: URL) -> ReaderViewModel {
+        var book = Book(bookUrl: "old/book", name: "星空", origin: "old")
+        book.durChapterIndex = 1
+        book.durChapterPos = 2
+        return ReaderViewModel(book: book, chapters: directory(book), initialIndex: 1,
+                               source: .init(bookSourceUrl: book.origin, bookSourceName: "旧源"),
+                               service: RecoveringReaderLoader(), cache: .init(directory: url))
+    }
+
+    func service(content: any ChapterContentLoading) -> BookSourceSwitchService {
+        .init(searcher: self, detailLoader: self, chapterLoader: self, contentLoader: content)
+    }
+
+    func search(keyword: String, page: Int, sources: [BookSource]) async -> BookSearchReport {
+        let hit = SearchBook(bookURL: "other/book", origin: other.id, originName: other.bookSourceName, type: 0, name: keyword)
+        return .init(books: [hit], outcomes: [.init(sourceID: other.id, books: [hit], diagnostics: [])])
+    }
+
+    func loadDetail(searchBook: SearchBook, source: BookSource) async -> BookDetailReport {
+        .init(book: Book(bookUrl: searchBook.bookURL, name: searchBook.name, origin: source.id))
+    }
+
+    func loadChapters(book: Book, source: BookSource, maxPages: Int) async -> ChapterListReport {
+        .init(chapters: directory(book))
+    }
+}
+
 private actor RecoveringReaderLoader: ChapterContentLoading {
     var calls = 0
     private var recovered = false
@@ -951,8 +1083,11 @@ private actor PurificationRaceLoader: ChapterContentLoading {
 }
 
 private struct SourceAwareReaderLoader: ChapterContentLoading {
+    var delayNanoseconds: UInt64 = 0
+
     func loadContent(book: Book, chapter: BookChapter, source: BookSource, nextChapterURL: String?, maxPages: Int) async -> ChapterContentReport {
-        .init(title: chapter.title, content: source.id + "正文\(chapter.index)")
+        if delayNanoseconds > 0 { try? await Task.sleep(nanoseconds: delayNanoseconds) }
+        return .init(title: chapter.title, content: source.id + "正文\(chapter.index)")
     }
 }
 

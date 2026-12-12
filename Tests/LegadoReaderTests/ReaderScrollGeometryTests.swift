@@ -646,6 +646,32 @@ final class ReaderBackgroundStoreTests: XCTestCase {
 
 @MainActor
 final class ReaderBookmarkPersistenceTests: XCTestCase {
+    func testFailedLoadCannotOverwriteReadingProgressBeforeRetry() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
+        defer { try? FileManager.default.removeItem(at: file) }
+        var book = Book(bookUrl: file.absoluteString, name: "断点续读")
+        book.charset = "UTF-8"
+        book.durChapterPos = 12
+        let chapter = BookChapter(url: "local:0", title: "第一章", bookUrl: book.bookUrl, index: 0)
+        let next = BookChapter(url: "local:1", title: "第二章", bookUrl: book.bookUrl, index: 1)
+        let reader = ReaderViewModel(book: book, chapters: [chapter, next], initialIndex: 0)
+        XCTAssertNil(reader.chapterForProgress)
+        await reader.load(rules: [])
+        XCTAssertTrue(reader.hasLoadedCurrentChapter)
+        XCTAssertNotNil(reader.currentChapterError)
+        XCTAssertNil(reader.chapterForProgress)
+        await reader.prepareContinuousReading(rules: [])
+        XCTAssertNil(reader.chapterForProgress)
+
+        try String(repeating: "恢复后的正文", count: 20).write(to: file, atomically: true, encoding: .utf8)
+        await reader.retryContinuousChapter(index: 0, rules: [])
+        XCTAssertEqual(reader.chapterForProgress, chapter)
+        XCTAssertEqual(reader.requestedPosition, 12)
+        XCTAssertTrue(reader.updateContinuousPosition(chapter: 1))
+        XCTAssertNil(reader.chapterForProgress)
+        XCTAssertEqual(reader.requestedPosition, 0)
+    }
+
     func testBookmarkSurvivesNewActivityAndReaderInstances() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -731,6 +757,27 @@ final class ReaderScrollGeometryTests: XCTestCase {
         XCTAssertTrue(button.isHidden)
         button.sendActions(for: .touchUpInside)
         XCTAssertEqual(selected, [1])
+    }
+
+    func testPrependingKeepsSecondLineOfWrappedHeadingInPlace() throws {
+        let long = ReaderScrollChapter(id: 1, title: String(repeating: "海边的灯塔🌊", count: 10), content: chapter(1).content)
+        let fixture = host(chapters: [long], active: 1)
+        defer { fixture.coordinator.displayLink?.invalidate(); fixture.window.isHidden = true }
+        let coordinator = fixture.coordinator, view = fixture.view
+        let layout = try XCTUnwrap(view.collectionViewLayout as? ReaderContinuousLayout)
+        let first = try XCTUnwrap(coordinator.blocks.first)
+        let manager = first.chapter.manager
+        var firstLine = NSRange()
+        _ = manager.lineFragmentRect(forGlyphAt: 0, effectiveRange: &firstLine)
+        let second = NSMaxRange(firstLine)
+        XCTAssertLessThan(manager.characterIndexForGlyph(at: second), first.chapter.bodyStart)
+        let y = manager.lineFragmentRect(forGlyphAt: second, effectiveRange: nil).midY
+        view.setContentOffset(CGPoint(x: 0, y: layout.frames[0].minY + y - 16), animated: false)
+        let before = layout.frames[0].minY - view.contentOffset.y
+        coordinator.parent = surface(chapters: [chapter(0), long], active: 1)
+        coordinator.update(view)
+        let row = try XCTUnwrap(coordinator.blocks.firstIndex { $0.id == first.id })
+        XCTAssertEqual(layout.frames[row].minY - view.contentOffset.y, before, accuracy: 1 / fixture.window.screen.scale)
     }
 
     func testPrependingAndRecyclingStayWithinOnePhysicalPixel() async throws {

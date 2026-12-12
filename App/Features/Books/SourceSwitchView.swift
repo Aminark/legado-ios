@@ -11,6 +11,7 @@ final class SourceSwitchViewModel: ObservableObject {
 
     private let book: Book
     var bookName: String { book.name }
+    var bookURL: String { book.bookUrl }
     var currentChapter: String? { book.durChapterTitle }
     private let service: BookSourceSwitchService
     private var selectionGeneration = 0
@@ -40,23 +41,28 @@ final class SourceSwitchViewModel: ObservableObject {
         let generation = selectionGeneration
         errorMessage = nil
         defer { switchingID = nil }
-        let report = await service.prepareSwitch(current: book, candidate: candidate.book, source: source)
-        guard generation == selectionGeneration, !Task.isCancelled else { return nil }
-        guard let report else {
-            errorMessage = "候选书源的目录、正文加载或保存失败，请重试或选择其他书源。已保留当前书源和阅读位置。"
+        do {
+            let report = try await service.preview(current: book, candidate: candidate.book, source: source)
+            guard generation == selectionGeneration, !Task.isCancelled else { return nil }
+            return (report, source)
+        } catch {
+            guard generation == selectionGeneration, !Task.isCancelled else { return nil }
+            errorMessage = "\(error.localizedDescription)\n已保留当前书源和阅读位置。"
             return nil
         }
-        return (report, source)
     }
 
     func reportObsoletePreview() { errorMessage = "书源设置已变化，请重新选择并预览。" }
     func clearError() { errorMessage = nil }
-    func reportSaveFailure() { errorMessage = "换源未能保存到书架，请重试。已保留当前书源和阅读位置。" }
+    func reportSaveFailure(_ conflict: String? = nil) {
+        errorMessage = conflict ?? "换源未能保存到书架，请重试。已保留当前书源和阅读位置。"
+    }
     func cancelSelection() { selectionGeneration &+= 1 }
 }
 
 struct SourceSwitchView: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var library: BookLibraryModel
     @StateObject private var model: SourceSwitchViewModel
     @State private var preview: AvailableBookSource?
     @State private var wantsCandidates: Bool
@@ -139,6 +145,11 @@ struct SourceSwitchView: View {
 
     private func confirm(_ choice: AvailableBookSource) {
         guard !isSaving else { return }
+        let targetURL = choice.report.book.bookUrl
+        if let conflict = library.sourceSwitchConflict(oldBookURL: model.bookURL, targetURL: targetURL) {
+            model.reportSaveFailure(conflict)
+            return
+        }
         guard let current = sources.first(where: { $0.id == choice.source.id && $0.enabled }),
               current.chapterConfiguration == choice.report.verifiedConfiguration else {
             preview = nil
@@ -150,7 +161,7 @@ struct SourceSwitchView: View {
         Task {
             defer { isSaving = false }
             if await onSwitched(choice.report, current) { dismiss() }
-            else { model.reportSaveFailure() }
+            else { model.reportSaveFailure(library.sourceSwitchConflict(oldBookURL: model.bookURL, targetURL: targetURL)) }
         }
     }
 

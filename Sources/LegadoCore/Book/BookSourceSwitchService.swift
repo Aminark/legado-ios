@@ -71,10 +71,34 @@ public struct AvailableBookSource: Sendable {
     }
 }
 
+public enum SourcePreviewError: LocalizedError, Sendable {
+    case differentBook
+    case directory(String?)
+    case unmatchedChapter
+    case content(String?)
+    case configurationChanged
+
+    public var errorDescription: String? {
+        switch self {
+        case .differentBook: "候选书籍的书名或作者不一致。"
+        case .directory(let reason): reason.map { "目录加载失败：\($0)" } ?? "候选书源没有可读目录。"
+        case .unmatchedChapter: "未能在候选书源中确定当前章节。"
+        case .content(let reason): reason.map { "正文加载失败：\($0)" } ?? "候选书源没有返回本章正文。"
+        case .configurationChanged: "书源设置已变化，请重新预览。"
+        }
+    }
+}
+
 public struct BookSourceProgressMapper: Sendable {
     public init() {}
 
     public func migrate(current: Book, replacement: Book, chapters: [BookChapter], now: Int64) -> BookSourceSwitchReport {
+        migrate(current: current, replacement: replacement, chapters: chapters, now: now,
+                match: ChapterProgressMatcher.match(current: current, chapters: chapters))
+    }
+
+    fileprivate func migrate(current: Book, replacement: Book, chapters: [BookChapter], now: Int64,
+                             match: (index: Int, matched: Bool)) -> BookSourceSwitchReport {
         var migrated = replacement
         migrated.customTag = current.customTag
         migrated.customCoverUrl = current.customCoverUrl
@@ -90,7 +114,6 @@ public struct BookSourceProgressMapper: Sendable {
         migrated.totalChapterNum = chapters.count
         migrated.latestChapterTitle = chapters.last(where: { !$0.isVolume })?.title ?? chapters.last?.title
 
-        let match = ChapterProgressMatcher.match(current: current, chapters: chapters)
         let resolvedIndex = match.index
         migrated.durChapterPos = match.matched ? max(current.durChapterPos, 0) : 0
         migrated.durChapterIndex = resolvedIndex
@@ -107,6 +130,43 @@ private enum ChapterProgressMatcher {
     private static let numerals = #"\d零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟"#
     private static let numbered = try! NSRegularExpression(pattern: ".*?第([\(numerals)]+)[章节篇回集话]")
     private static let prefixed = try! NSRegularExpression(pattern: "^(?:[\(numerals)]+[,:、])*([\(numerals)]+)(?:[,:、]|\\.[^\\d])")
+
+    /// Automatic suggestions must identify a single chapter. The manual picker can
+    /// still offer its nearest match when a directory uses different headings.
+    static func confirmedIndex(title: String, chapters: [BookChapter]) -> Int? {
+        let key = normalized(title)
+        guard !key.isEmpty else { return nil }
+        let number = chapterNumber(title)
+        let caption = chapterCaption(title)
+        var match: Int?
+        for index in chapters.indices where !chapters[index].isVolume {
+            guard !Task.isCancelled else { return nil }
+            let other = chapters[index].title
+            if normalized(other) != key {
+                guard let number, chapterNumber(other) == number else { continue }
+                let otherCaption = chapterCaption(other)
+                guard caption.isEmpty || otherCaption.isEmpty || caption == otherCaption else { continue }
+            }
+            guard match == nil else { return nil }
+            match = index
+        }
+        return match
+    }
+
+    private static func chapterCaption(_ title: String) -> String {
+        let text = folded(title)
+        let range = NSRange(text.startIndex..., in: text)
+        if let match = numbered.firstMatch(in: text, range: range),
+           let number = Range(match.range(at: 1), in: text),
+           let heading = Range(match.range, in: text) {
+            // Keep any leading volume or part name when comparing chapter numbers.
+            let start = text.index(before: number.lowerBound)
+            return normalized(String(text[..<start]) + String(text[heading.upperBound...]))
+        }
+        guard let prefix = prefixed.firstMatch(in: text, range: range),
+              let number = Range(prefix.range(at: 1), in: text) else { return normalized(title) }
+        return normalized(String(text[..<number.lowerBound]) + String(text[number.upperBound...]))
+    }
 
     static func match(current: Book, chapters: [BookChapter]) -> (index: Int, matched: Bool) {
         guard !chapters.isEmpty else { return (0, false) }
@@ -290,25 +350,68 @@ public actor BookSourceSwitchService {
         source: BookSource,
         now: Int64? = nil
     ) async -> BookSourceSwitchReport? {
-        guard !Task.isCancelled else { return nil }
+        try? await preview(current: current, candidate: candidate, source: source, now: now)
+    }
+
+    public func preview(
+        current: Book,
+        candidate: SearchBook,
+        source: BookSource,
+        now: Int64? = nil
+    ) async throws -> BookSourceSwitchReport {
+        try await preview(current: current, candidate: candidate, source: source, now: now,
+                          expectedAuthor: nil, sameChapter: false)
+    }
+
+    private func preview(
+        current: Book,
+        candidate: SearchBook,
+        source: BookSource,
+        now: Int64?,
+        expectedAuthor: String?,
+        sameChapter: Bool
+    ) async throws -> BookSourceSwitchReport {
+        try Task.checkCancellation()
+        let searchAuthor = Self.knownAuthor(candidate.author)
+        if let expectedAuthor, let searchAuthor, searchAuthor != expectedAuthor { throw SourcePreviewError.differentBook }
         let detail = await detailLoader.loadDetail(searchBook: candidate, source: source)
-        guard !Task.isCancelled else { return nil }
+        try Task.checkCancellation()
+        let detailAuthor = Self.knownAuthor(detail.book.author)
+        if let expectedAuthor, let detailAuthor, detailAuthor != expectedAuthor { throw SourcePreviewError.differentBook }
+        if sameChapter {
+            if let searchAuthor, let detailAuthor, searchAuthor != detailAuthor { throw SourcePreviewError.differentBook }
+            guard Self.normalize(current.name) == Self.normalize(detail.book.name),
+                  expectedAuthor == nil || searchAuthor == expectedAuthor || detailAuthor == expectedAuthor,
+                  detail.book.origin == source.id else { throw SourcePreviewError.differentBook }
+        }
         var replacement = detail.book
         replacement.readConfig = current.readConfig
         let toc = await chapterLoader.loadChapters(book: replacement, source: source, maxPages: 20)
-        guard !Task.isCancelled, toc.chapters.contains(where: { !$0.isVolume }),
-              !toc.diagnostics.contains(where: { $0.severity == .error }) else { return nil }
+        try Task.checkCancellation()
+        if let failure = toc.diagnostics.first(where: { $0.severity == .error }) {
+            throw SourcePreviewError.directory(String(failure.message.prefix(240)))
+        }
+        guard toc.chapters.contains(where: { !$0.isVolume }) else { throw SourcePreviewError.directory(nil) }
+        let match: (index: Int, matched: Bool)
+        if sameChapter {
+            guard let index = ChapterProgressMatcher.confirmedIndex(title: current.durChapterTitle ?? "", chapters: toc.chapters)
+            else { throw SourcePreviewError.unmatchedChapter }
+            match = (index, true)
+        } else {
+            match = ChapterProgressMatcher.match(current: current, chapters: toc.chapters)
+        }
         var result = mapper.migrate(
             current: current,
             replacement: replacement,
             chapters: toc.chapters,
-            now: now ?? Int64(Date().timeIntervalSince1970 * 1_000)
+            now: now ?? Int64(Date().timeIntervalSince1970 * 1_000),
+            match: match
         )
         result.diagnostics = detail.diagnostics + toc.diagnostics
         let readableIndex = result.chapters.indices.dropFirst(result.book.durChapterIndex)
             .first(where: { !result.chapters[$0].isVolume })
             ?? result.chapters.indices.last(where: { !result.chapters[$0].isVolume })
-        guard let readableIndex else { return nil }
+        guard let readableIndex else { throw SourcePreviewError.directory(nil) }
         if readableIndex != result.book.durChapterIndex {
             result.book.durChapterIndex = readableIndex
             result.book.durChapterTitle = result.chapters[readableIndex].title
@@ -316,15 +419,20 @@ public actor BookSourceSwitchService {
         }
         let chapter = result.chapters[readableIndex]
         let nextURL = result.chapters.dropFirst(readableIndex + 1).first(where: { !$0.isVolume })?.url
+        try Task.checkCancellation()
         let configuration = source.chapterConfiguration
         let content = await contentLoader.loadContent(
             book: result.book, chapter: chapter, source: source,
             nextChapterURL: nextURL, maxPages: 20
         )
-        guard !Task.isCancelled,
-              !content.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !content.diagnostics.contains(where: { $0.severity == .error }) else { return nil }
-        guard configuration == source.chapterConfiguration else { return nil }
+        try Task.checkCancellation()
+        if let failure = content.diagnostics.first(where: { $0.severity == .error }) {
+            throw SourcePreviewError.content(String(failure.message.prefix(240)))
+        }
+        guard !content.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SourcePreviewError.content(nil)
+        }
+        guard configuration == source.chapterConfiguration else { throw SourcePreviewError.configurationChanged }
         result.verifiedConfiguration = configuration
         result.verifiedContent = content
         result.diagnostics += content.diagnostics
@@ -338,19 +446,85 @@ public actor BookSourceSwitchService {
         sources: [BookSource],
         now: Int64? = nil
     ) async -> AvailableBookSource? {
+        // Only auto-suggest when the search result and details do not identify
+        // another author. Keep all same-title candidates available for manual review.
+        let expectedAuthor = Self.knownAuthor(book.author)
         var tried = Set<String>()
         for await update in candidateUpdates(for: book, sources: sources) {
             for candidate in update where tried.insert(candidate.id).inserted {
                 guard !Task.isCancelled else { return nil }
                 guard let source = sources.first(where: { $0.bookSourceUrl == candidate.book.origin }) else { continue }
-                if let report = await prepareSwitch(
+                if let report = try? await preview(
                     current: book,
                     candidate: candidate.book,
                     source: source,
-                    now: now
+                    now: now,
+                    expectedAuthor: expectedAuthor,
+                    sameChapter: false
                 ) {
                     return .init(report: report, source: source)
                 }
+            }
+        }
+        return nil
+    }
+
+    /// Background recovery never changes the shelf. Each worker owns one source
+    /// from search through body validation, so a slow TOC cannot block the others.
+    public func findReadableChapter(
+        for book: Book,
+        sourceType: Int,
+        sources: [BookSource],
+        shelfURLs: Set<String> = [],
+        progress: @Sendable (_ checked: Int, _ total: Int) async -> Void
+    ) async -> AvailableBookSource? {
+        guard !Task.isCancelled, book.origin != "local", [0, 2].contains(sourceType),
+              !Self.normalize(book.name).isEmpty, !Self.normalize(book.durChapterTitle ?? "").isEmpty else { return nil }
+        var seen = Set<String>()
+        let eligible = sources.filter {
+            $0.enabled && $0.id != book.origin && $0.bookSourceType == sourceType &&
+            $0.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false && seen.insert($0.id).inserted
+        }
+        guard !eligible.isEmpty else { return nil }
+        let ordered = await BookSearchHistory.shared.ordered(eligible, preferred: [])
+        let occupied = shelfURLs.subtracting([book.bookUrl])
+        let limit = min(4, max(1, ApplicationSettingsStore.shared.settings.concurrentSources), ordered.count)
+        await progress(0, ordered.count)
+        return await withTaskGroup(of: AvailableBookSource?.self) { group in
+            var finished = 0
+            var remaining = ordered.makeIterator()
+            func enqueue() {
+                guard !Task.isCancelled, let source = remaining.next() else { return }
+                group.addTask { await self.checkChapter(for: book, source: source, occupied: occupied) }
+            }
+            for _ in 0..<limit { enqueue() }
+            while let outcome = await group.next() {
+                guard !Task.isCancelled else { break }
+                finished += 1
+                await progress(finished, ordered.count)
+                if let available = outcome {
+                    group.cancelAll()
+                    return available
+                }
+                enqueue()
+            }
+            return nil
+        }
+    }
+
+    private func checkChapter(for book: Book, source: BookSource, occupied: Set<String>) async -> AvailableBookSource? {
+        guard !Task.isCancelled else { return nil }
+        let search = await searcher.search(keyword: book.name, page: 1, sources: [source])
+        guard !Task.isCancelled else { return nil }
+        let hits = search.outcomes.filter { $0.sourceID == source.id }.flatMap(\.books)
+        var seen = Set<String>()
+        for candidate in Self.ranked(hits, for: book)
+        where candidate.book.origin == source.id && !occupied.contains(candidate.book.bookURL) && seen.insert(candidate.id).inserted {
+            guard !Task.isCancelled else { return nil }
+            if let report = try? await preview(current: book, candidate: candidate.book, source: source, now: nil,
+                                               expectedAuthor: Self.knownAuthor(book.author), sameChapter: true),
+               !occupied.contains(report.book.bookUrl) {
+                return .init(report: report, source: source)
             }
         }
         return nil
@@ -364,5 +538,13 @@ public actor BookSourceSwitchService {
 
     private nonisolated static func normalizeAuthor(_ value: String) -> String {
         normalize(value.replacingOccurrences(of: "作者", with: "").replacingOccurrences(of: "著", with: ""))
+    }
+
+    private nonisolated static func knownAuthor(_ value: String) -> String? {
+        let author = normalize(BookSearchService.normalizedAuthor(value))
+        switch author {
+        case "", "未知", "未知作者", "不详", "佚名", "unknown": return nil
+        default: return author
+        }
     }
 }

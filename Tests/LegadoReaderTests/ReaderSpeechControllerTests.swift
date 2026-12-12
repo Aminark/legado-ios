@@ -134,7 +134,213 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertEqual(model.engines, original)
     }
 
-    func testFailedIncrementalStreamStopsPlaybackAndReportsDismissibleError() async {
+    func testRecoveryRejectsInvalidRequestsAndKeepsPlaybackTime() {
+        var retry = SpeechRecovery()
+        retry.remember(4.25)
+        retry.remember(.nan)
+        retry.remember(0.5)
+        XCTAssertEqual(retry.elapsed, 4.25)
+        XCTAssertNil(retry.nextDelay(for: URLError(.badURL)))
+        XCTAssertNil(retry.nextDelay(for: URLError(.cancelled)))
+        XCTAssertNil(retry.nextDelay(for: HTTPClientError.statusCode(401)))
+        XCTAssertNil(retry.nextDelay(for: HTTPClientError.statusCode(429)))
+        XCTAssertEqual(retry.nextDelay(for: URLError(.networkConnectionLost)), 0.6)
+        XCTAssertEqual(retry.nextDelay(for: HTTPClientError.statusCode(503)), 1.5)
+        XCTAssertEqual(retry.nextDelay(for: URLError(.timedOut)), 3.5)
+        XCTAssertNil(retry.nextDelay(for: URLError(.timedOut)))
+    }
+
+    func testInterruptedStreamRecoversWithoutSkippingOrDuplicatingSegments() async {
+        let transport = InterruptedVoiceTransport()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = ReaderSpeechController(httpService: .init(transport: transport, cache: .init(directory: directory)))
+        defer { controller.stop() }
+        let retrying = expectation(description: "Recover the interrupted segment")
+        let completed = expectation(description: "Both segments completed")
+        let observation = controller.$playbackNotice.compactMap { $0 }.first().sink { _ in retrying.fulfill() }
+        defer { observation.cancel() }
+        controller.onPlaybackUnitFinished = { completed.fulfill() }
+        let engine = HttpTTS(name: "语音", url: "https://tts.test/audio?line={{speakText}}")
+        controller.speakHTTP(engine: engine, text: "first\nsecond", continuesAcrossChapters: true)
+        await fulfillment(of: [retrying, completed], timeout: 12, enforceOrder: true)
+        XCTAssertNil(controller.errorMessage)
+        let urls = await transport.files
+        XCTAssertEqual(urls.filter { $0.contains("first") }.count, 1)
+        XCTAssertEqual(urls.filter { $0.contains("second") }.count, 1)
+        let streams = await transport.streamCount
+        XCTAssertEqual(streams, 1)
+    }
+
+    func testPauseThenStopDuringRecoveryDoesNotResurrectPlayback() async throws {
+        let transport = InterruptedVoiceTransport()
+        let controller = ReaderSpeechController(httpService: .init(transport: transport))
+        defer { controller.stop() }
+        let retrying = expectation(description: "Reconnecting")
+        let observation = controller.$playbackNotice.compactMap { $0 }.first().sink { _ in retrying.fulfill() }
+        defer { observation.cancel() }
+        controller.speakHTTP(engine: HttpTTS(name: "语音", url: "https://tts.test/stop"), text: UUID().uuidString)
+        await fulfillment(of: [retrying], timeout: 5)
+        controller.togglePlaybackPause()
+        XCTAssertTrue(controller.isPaused)
+        controller.stop()
+        try await Task.sleep(nanoseconds: 850_000_000)
+        let files = await transport.files
+        XCTAssertEqual(files, [])
+        XCTAssertFalse(controller.hasActivePlayback)
+        XCTAssertNil(controller.playbackNotice)
+        XCTAssertNil(controller.errorMessage)
+    }
+
+    func testCastPersistsPerBookAndPinsCorrectionsToExactChapterContent() async throws {
+        let suite = "cast-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let book = Book(bookUrl: "https://book.test/1", name: "山河", origin: "https://book.test")
+        let chapter = "山谷里下起了雨。\n“别走。”"
+        let cast = ReaderCast(defaults: defaults)
+        cast.open(book)
+        cast.setEnabled(true)
+        cast.add("林秋", aliases: ["阿秋"])
+        cast.assign(.http(17, "Lin"), to: .named("林秋"))
+        await cast.prepare(content: chapter, chapter: "1")
+        let cue = try XCTUnwrap(cast.script?.cues.last)
+        cast.correct(.named("林秋"), for: cue)
+        let restored = ReaderCast(defaults: defaults)
+        restored.open(book)
+        XCTAssertEqual(restored.profile, cast.profile)
+        XCTAssertNotEqual(restored.profile.voice(for: .narration), restored.profile.voice(for: .dialogue))
+        await restored.prepare(content: chapter, chapter: "1")
+        let parts = restored.parts(range: nil, engines: [.init(id: 17, name: "在线", url: "https://tts.test")])
+        XCTAssertEqual(parts.last?.line.role, .named("林秋"))
+        XCTAssertEqual(parts.last?.voice, .http(17, "Lin"))
+        XCTAssertEqual(parts.last?.engine?.id, 17)
+        XCTAssertEqual(restored.profile.aliases["阿秋"], "林秋")
+        await restored.prepare(content: chapter, chapter: "2")
+        XCTAssertTrue(restored.overrides.isEmpty)
+        await restored.prepare(content: chapter + "。", chapter: "1")
+        XCTAssertTrue(restored.overrides.isEmpty)
+        restored.setOnline(true)
+        XCTAssertEqual(restored.profile.voice(for: .named("林秋")), .http(17, "Lin"))
+        restored.open(Book(bookUrl: "https://book.test/2", name: "山河", origin: "https://book.test"))
+        XCTAssertFalse(restored.profile.enabled)
+        XCTAssertNil(restored.script)
+        XCTAssertTrue(restored.profile.manual.isEmpty)
+    }
+
+    func testCastUsesSpeakerHintsForNewCharactersWithoutRecastingOnLaterChapters() {
+        var profile = ReaderCastProfile()
+        let male = CastVoice.edge(EdgeSpeechVoice.yunxi.rawValue)
+        let female = CastVoice.edge(EdgeSpeechVoice.xiaoyi.rawValue)
+        let voices = [male, female]
+        profile.allocate(names: ["林雨", "周晨"], pool: voices, hints: ["林雨": "她", "周晨": "他"])
+        XCTAssertEqual(profile.voice(for: .named("林雨")), female)
+        XCTAssertEqual(profile.voice(for: .named("周晨")), male)
+        profile.allocate(names: ["林雨"], pool: voices, hints: ["林雨": "他"])
+        XCTAssertEqual(profile.voice(for: .named("林雨")), female)
+        profile.manual[.named("周晨")] = female
+        profile.allocate(names: ["周晨"], pool: voices)
+        XCTAssertEqual(profile.voice(for: .named("周晨")), female)
+    }
+
+    func testCastVoiceReuseAndCorrectionLimit() {
+        var profile = ReaderCastProfile()
+        let pool: [CastVoice] = [.system("A", 100), .system("B", 100), .system("C", 100)]
+        profile.allocate(names: ["小林"], pool: pool)
+        let old = profile.automatic
+        XCTAssertEqual(Set(old.values).count, 3)
+        profile.allocate(names: ["小田", "小林", "小张"], pool: pool.reversed())
+        for (role, voice) in old { XCTAssertEqual(profile.voice(for: role), voice) }
+        for index in 0...100 { profile.correct(.dialogue, at: 42, chapter: "\(index)") }
+        XCTAssertNil(profile.corrections["0"])
+        XCTAssertEqual(profile.corrections.count, 100)
+        profile.correct(nil, at: 42, chapter: "50")
+        XCTAssertEqual(profile.editedChapters.count, 99)
+    }
+
+    func testCastPlaysTwoDistinctHTTPVoicesAndContinuesOnce() async throws {
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let transport = InterruptedVoiceTransport()
+        let controller = ReaderSpeechController(httpService: .init(transport: transport, cache: .init(directory: cache)))
+        defer { controller.stop() }
+        let engine = HttpTTS(id: 71, name: "配音", url: "https://tts.test/sound?v={{speakVoice}}")
+        let completed = expectation(description: "Only finish after the last role")
+        controller.onPlaybackUnitFinished = { completed.fulfill() }
+        var speakers: [String] = []
+        let observation = controller.$speaker.compactMap { $0 }.sink { speakers.append($0) }
+        defer { observation.cancel() }
+        let parts = ["A", "B", "A"].enumerated().map { index, voice in
+            CastPart(line: .init(text: "同样的台词", role: .named(voice), offset: index * 5),
+                     voice: .http(engine.id, voice), engines: [engine])
+        }
+        controller.speakCast(parts, from: 0)
+        await fulfillment(of: [completed], timeout: 10)
+        let requests = await transport.files
+        XCTAssertEqual(speakers, ["A", "B", "A"])
+        XCTAssertEqual(requests.map { String($0.suffix(3)) }, ["v=A", "v=B"])
+        XCTAssertTrue(controller.awaitsContinuation)
+        XCTAssertNil(controller.errorMessage)
+    }
+
+    func testCastStartsInTheMiddleOfSpeechAndTransfersVoicesButNotCorrections() async throws {
+        let suite = "read-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = Book(bookUrl: "https://source.test/1", name: "山河", origin: "first")
+        let second = Book(bookUrl: "https://second.test/1", name: "山河", origin: "second")
+        let cast = ReaderCast(defaults: defaults)
+        cast.open(first)
+        cast.setEnabled(true)
+        cast.assign(.edge(EdgeSpeechVoice.yunxi.rawValue), to: .named("叶青"))
+        let text = "风停了。\n叶青笑道：“我们一起去看日出吧。”"
+        await cast.prepare(content: text, chapter: "1")
+        let position = (text as NSString).range(of: "去看").location
+        let parts = cast.parts(range: nil, engines: [], startAt: position)
+        XCTAssertEqual(parts.last?.line.offset, position)
+        XCTAssertEqual(parts.last?.line.role, .named("叶青"))
+        XCTAssertTrue(parts.last?.line.text.hasPrefix("去看") == true)
+        let last = try XCTUnwrap(cast.script?.cues.last)
+        cast.correct(.dialogue, for: last)
+        ReaderCast.transfer(from: first.bookUrl, to: second.bookUrl, defaults: defaults)
+        cast.open(second)
+        XCTAssertTrue(cast.profile.enabled)
+        XCTAssertTrue(cast.profile.corrections.isEmpty)
+        XCTAssertEqual(cast.profile.voice(for: .named("叶青")), .edge(EdgeSpeechVoice.yunxi.rawValue))
+        cast.setEnabled(false)
+        ReaderCast.transfer(from: first.bookUrl, to: second.bookUrl, defaults: defaults)
+        cast.open(first)
+        cast.open(second)
+        XCTAssertFalse(cast.profile.enabled)
+    }
+
+
+    func testCastNavigationTracksTextOffsetsInsteadOfParagraphNumbers() {
+        let controller = ReaderSpeechController(httpService: .init(transport: FailingStreamTransport()))
+        defer { controller.stop() }
+        let engine = HttpTTS(id: 25, name: "语音", url: "https://tts.test")
+        let parts = [0, 13, 45].map { position in
+            CastPart(line: .init(text: "下午好", role: .named("角色\(position)"), offset: position),
+                     voice: .http(25, "v"), engines: [engine])
+        }
+        controller.speakCast(parts, from: 14)
+        XCTAssertEqual(controller.speaker, "角色13")
+        controller.previousSegment()
+        XCTAssertEqual(controller.castPosition, 0)
+        controller.nextSegment()
+        controller.nextSegment()
+        XCTAssertEqual(controller.castPosition, 45)
+        controller.togglePlaybackPause()
+        XCTAssertTrue(controller.isPaused)
+        controller.togglePlaybackPause()
+        XCTAssertEqual(controller.speaker, "角色45")
+        controller.stop()
+        XCTAssertNil(controller.castPosition)
+        XCTAssertNil(controller.speaker)
+    }
+
+
+    func testPermanentFailureAfterReconnectionStopsAndReportsDismissibleError() async {
         let controller = ReaderSpeechController(httpService: .init(transport: FailingStreamTransport()))
         defer { controller.stop() }
         let failed = expectation(description: "Stream playback failed")
@@ -151,6 +357,48 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertNotNil(controller.errorMessage)
         controller.clearError()
         XCTAssertNil(controller.errorMessage)
+    }
+
+    func testStartingInMiddleOfChapterCanSkipBackToEarlierParagraphs() {
+        let controller = ReaderSpeechController(httpService: .init(transport: FailingStreamTransport()))
+        defer { controller.stop() }
+        let engine = HttpTTS(name: "测试", url: "https://tts.example/audio")
+        var chapterChanges = 0
+        controller.onPreviousChapter = { chapterChanges += 1 }
+        controller.speakHTTP(engine: engine, text: "第一段\n\n第二段\n第三段", startSegment: 2)
+        XCTAssertEqual(controller.currentSegmentIndex, 2)
+        controller.previousSegment()
+        XCTAssertEqual(controller.currentSegmentIndex, 1)
+        controller.previousSegment()
+        XCTAssertEqual(controller.currentSegmentIndex, 0)
+        XCTAssertEqual(chapterChanges, 0)
+        controller.previousSegment()
+        XCTAssertEqual(chapterChanges, 1)
+    }
+
+    func testChangingReadingModeWhilePausedWaitsForResumeAndHonorsStop() {
+        let controller = ReaderSpeechController(httpService: .init(transport: FailingStreamTransport()))
+        defer { controller.stop() }
+        let engine = HttpTTS(name: "测试", url: "https://tts.example/audio")
+        controller.speakHTTP(engine: engine, text: "朗读")
+        controller.togglePlaybackPause()
+        var restarts = 0
+        controller.restartWhenReady {
+            restarts += 1
+            controller.speakHTTP(engine: engine, text: "按页朗读")
+        }
+        XCTAssertTrue(controller.isPaused)
+        XCTAssertEqual(restarts, 0)
+        controller.togglePlaybackPause()
+        XCTAssertTrue(controller.isSpeaking)
+        XCTAssertEqual(restarts, 1)
+
+        controller.togglePlaybackPause()
+        controller.restartWhenReady { restarts += 1 }
+        controller.stop()
+        controller.togglePlaybackPause()
+        XCTAssertFalse(controller.hasActivePlayback)
+        XCTAssertEqual(restarts, 1)
     }
 
     func testPausedPreviewRemainsActiveUntilToggledOff() {
@@ -346,7 +594,6 @@ private final class MockMeloURLProtocol: URLProtocol, @unchecked Sendable {
 
 private struct FailingStreamTransport: StreamingHTTPTransport {
     func data(for request: URLRequest) async throws -> HTTPResponse {
-        XCTFail("Expected incremental audio")
         throw URLError(.unsupportedURL)
     }
 
@@ -358,5 +605,49 @@ private struct FailingStreamTransport: StreamingHTTPTransport {
             expectedContentLength: 4096,
             chunks: AsyncThrowingStream { $0.finish(throwing: URLError(.networkConnectionLost)) }
         )
+    }
+}
+
+private actor InterruptedVoiceTransport: StreamingHTTPTransport {
+    private(set) var files: [String] = []
+    private(set) var streamCount = 0
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        guard let url = request.url else { throw URLError(.badURL) }
+        files.append(url.absoluteString)
+        return .init(data: wave, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url)
+    }
+
+    func stream(for request: URLRequest) async throws -> HTTPStreamResponse {
+        guard let url = request.url else { throw URLError(.badURL) }
+        streamCount += 1
+        let data = wave
+        return .init(statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url,
+                     expectedContentLength: Int64(data.count), chunks: AsyncThrowingStream {
+            $0.yield(data.prefix(48))
+            $0.finish(throwing: URLError(.networkConnectionLost))
+        })
+    }
+
+    // A half second of 8 kHz mono PCM. AVAudioPlayer consumes the actual file.
+    private var wave: Data {
+        var bytes = Data()
+        func append(_ value: Int, length: Int = 4) {
+            for offset in 0..<length { bytes.append(UInt8(truncatingIfNeeded: value >> (8 * offset))) }
+        }
+        bytes.append(Data("RIFF".utf8))
+        append(8036)
+        bytes.append(Data("WAVEfmt ".utf8))
+        append(16)
+        append(1, length: 2)
+        append(1, length: 2)
+        append(8000)
+        append(16000)
+        append(2, length: 2)
+        append(16, length: 2)
+        bytes.append(Data("data".utf8))
+        append(8000)
+        bytes.append(Data(repeating: 0, count: 8000))
+        return bytes
     }
 }

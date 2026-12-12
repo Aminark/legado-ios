@@ -17,9 +17,26 @@ struct ReaderView: View {
     @StateObject private var model: ReaderViewModel
     private var onFinish: (@MainActor (ReaderViewModel) -> Void)?
     private var book: Book { model.book }
-    @State private var sourceSwitchBook: Book?
+    private final class SourceSwitchRequest: Identifiable {
+        let id = UUID()
+        let book: Book
+        let generation: Int
+        let suggestion: AvailableBookSource?
+
+        init(book: Book, generation: Int, suggestion: AvailableBookSource?) {
+            self.book = book
+            self.generation = generation
+            self.suggestion = suggestion
+        }
+    }
+    @State private var sourceSwitchBook: SourceSwitchRequest?
+    @AppStorage("readerFindReadableChapter") private var findsReadableChapter = true
     @StateObject private var speech = ReaderSpeechController()
+    @StateObject private var cast = ReaderCast()
+    @State private var castLoad: Task<Void, Never>?
+    @State private var castEdit: (offset: Int, resume: Bool, generation: Int)?
     private enum ReaderSheet: String, Identifiable {
+        case cast
         case bookmarks, autoRead, appearance, search, settings, clickActions, editor, purification, cloudProgress
         var id: Self { self }
     }
@@ -212,7 +229,9 @@ struct ReaderView: View {
                 BookChapter(url: "demo://scroll/\($0)", title: "第\($0 + 1)章 · 连续阅读", bookUrl: book.bookUrl, index: $0)
             }
             readerInitialIndex = 20
-            if arguments.contains("-uiShortChapters") { readerContent = "短章正文，继续向下可以自然读到下一章。" }
+            if arguments.contains("-uiShortChapters") {
+                readerContent = ProcessInfo.processInfo.environment["LEGADO_TEST_CHAPTER"] ?? "短章正文，继续向下可以自然读到下一章。"
+            }
         }
         #endif
         _pageAnimation = State(initialValue: book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
@@ -384,15 +403,27 @@ struct ReaderView: View {
         case .purification: purificationSheet
         case .search: contentSearchSheet
         case .settings: readerSettings
+        case .cast:
+            ReaderCastSettings(
+                cast: cast, book: model.book.name, chapter: castChapter, content: model.content,
+                currentOffset: castEdit?.offset,
+                engines: httpTTSEngines, offlineInstalled: offlineInstallation.isInstalled,
+                rate: ttsSpeechRate, followSystem: ttsFollowSystem, onClose: { closeCastSettings(changed: $0) }
+            )
         case .clickActions: clickActionSettings
         case .editor: contentEditor
         }
     }
 
-    private func readerSourceSwitchSheet(for currentBook: Book) -> some View {
+    private func readerSourceSwitchSheet(for request: SourceSwitchRequest) -> some View {
         ReadingNavigationStack {
-            SourceSwitchView(book: currentBook, sources: sourceLibrary.sources) { report, source in
+            SourceSwitchView(book: request.book, sources: sourceLibrary.sources, suggestion: request.suggestion) { report, source in
                 await progressSaveTask?.value
+                guard sourceSwitchBook?.id == request.id, !Task.isCancelled,
+                      request.generation == model.chapterLoadGeneration, request.book.durChapterIndex == model.currentIndex,
+                      request.book.bookUrl == book.bookUrl, request.book.origin == book.origin,
+                      let liveSource = sourceLibrary.source(id: source.id), liveSource.enabled,
+                      liveSource.chapterConfiguration == report.verifiedConfiguration else { return false }
                 if library.contains(book) {
                     guard await library.commitSourceSwitch(oldBookURL: book.bookUrl, report: report) else { return false }
                 }
@@ -404,6 +435,8 @@ struct ReaderView: View {
                 returnPoint = nil
                 checkedCloudBook = nil
                 cloud.reset()
+                ReaderCast.transfer(from: request.book.bookUrl, to: report.book.bookUrl)
+                cast.open(report.book)
                 model.applySourceSwitch(report, source: source)
                 readerPosition = report.book.durChapterPos
                 readerJumpPosition = nil
@@ -427,6 +460,7 @@ struct ReaderView: View {
     private func beginReaderSessionIfNeeded() {
         guard !readerSessionActive else { return }
         readerSessionActive = true
+        cast.open(model.book)
         if enableReadRecord { activity.beginReading(book) }
         speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
         speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
@@ -498,8 +532,26 @@ struct ReaderView: View {
     private var readerLoadingTasks: some View {
         let generation = model.chapterLoadGeneration
         let imageFile = palette.resolved.imageFile
+        let lookup = findsReadableChapter && readerSessionActive && sourceSwitchBook == nil && !sourceLibrary.sources.isEmpty
+            ? model.failedChapterRequest : nil
         return Color.clear
         .onChange(of: replaceRules.rules) { rules in model.replaceReadingRules(rules, at: readerPosition) }
+        .onChange(of: findsReadableChapter) { enabled in
+            if !enabled { model.resetChapterLookup() }
+        }
+        .onChange(of: sourceLibrary.catalogRevision) { _ in
+            switch model.chapterLookup {
+            case .idle, .cancelled: break
+            default: model.resetChapterLookup()
+            }
+        }
+        .task(id: lookup) {
+            guard let lookup, case .idle = model.chapterLookup else { return }
+            // Let a quick scroll past a failed chapter or an immediate retry win.
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            guard !Task.isCancelled, readerSessionActive, sourceSwitchBook == nil else { return }
+            model.startChapterLookup(request: lookup, sources: sourceLibrary.sources, shelfURLs: Set(library.books.map(\.bookUrl)))
+        }
         .task(id: generation) {
             // A playing reader starts its own load even when SwiftUI is offscreen.
             guard generation == model.chapterLoadGeneration, !Task.isCancelled else { return }
@@ -520,6 +572,7 @@ struct ReaderView: View {
         }
         .task { await loadHTTPEngines() }
         .task(id: model.book.bookUrl) {
+            cast.open(model.book)
             if isLocalEPUB { await model.prepareEPUBHierarchy() }
         }
         .task {
@@ -577,7 +630,7 @@ struct ReaderView: View {
         await pending?.value
         guard !Task.isCancelled, generation == model.chapterLoadGeneration else { return }
         if progressSaveGeneration == pendingGeneration { progressSaveTask = nil }
-        if let chapter = model.currentChapter {
+        if let chapter = model.chapterForProgress {
             await library.updateProgress(for: book, chapter: chapter, position: readerPosition)
         }
     }
@@ -648,11 +701,26 @@ struct ReaderView: View {
             .onChange(of: speech.isSpeaking) { _ in updateIdleTimer() }
             .onChange(of: readAloudWakeLock) { _ in updateIdleTimer() }
             .onChange(of: readerViewport) { _ in resumePageSpeechAfterLayout() }
+            .onChange(of: speech.castPosition) { offset in
+                guard let offset, !readAloudByPage, speech.hasActivePlayback else { return }
+                let chapter = model.chapterLoadGeneration
+                readerJumpPosition = nil
+                DispatchQueue.main.async {
+                    guard chapter == model.chapterLoadGeneration, speech.castPosition == offset else { return }
+                    readerJumpPosition = offset
+                }
+            }
             .onChange(of: speech.currentSegmentIndex) { index in
-                guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+                guard speech.hasActivePlayback, speech.castPosition == nil, model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+                let generation = speechStartGeneration
+                let chapter = model.currentIndex
                 let position = model.paragraphs[index].id
                 readerJumpPosition = nil
-                DispatchQueue.main.async { readerJumpPosition = position }
+                DispatchQueue.main.async {
+                    guard speech.hasActivePlayback, speech.castPosition == nil, generation == speechStartGeneration,
+                          chapter == model.currentIndex, index == speech.currentSegmentIndex else { return }
+                    readerJumpPosition = position
+                }
             }
             .onChange(of: readAloudByPage) { _ in
                 restartSpeechAfterReaderLayoutChange()
@@ -739,11 +807,52 @@ struct ReaderView: View {
     }
 
     private var readerRecoveryActions: some View {
+        VStack(spacing: 10) {
+            if findsReadableChapter { chapterLookupStatus }
+            readerRecoveryButtons
+        }
+    }
+
+    @ViewBuilder private var chapterLookupStatus: some View {
+        switch model.chapterLookup {
+        case .idle:
+            EmptyView()
+        case let .checking(completed, total):
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(total > 0 ? "正在查找本章 · \(completed)/\(total)" : "正在查找本章…")
+                    .font(.footnote).monospacedDigit()
+                Button("停止", action: model.cancelChapterLookup)
+                    .accessibilityIdentifier("reader.stopChapterLookup")
+            }
+        case .suggested(let choice):
+            Button { presentSourceSwitch(suggestion: choice) } label: {
+                Label("在「\(choice.source.bookSourceName)」预览本章", systemImage: "doc.text.magnifyingglass")
+                    .lineLimit(2)
+            }
+            .readingSecondaryButtonStyle()
+            .accessibilityIdentifier("reader.previewChapterSource")
+        case .notFound:
+            Text("未找到能确认是本章的正文，可手动换源。").font(.footnote)
+        case .timedOut, .cancelled:
+            Button("重新查找本章", action: model.resetChapterLookup)
+                .accessibilityIdentifier("reader.restartChapterLookup")
+        }
+    }
+
+    private var readerRecoveryButtons: some View {
         HStack(spacing: 16) {
             Button {
                 Task {
                     if pageAnimation == 3, model.scrollChapters.contains(where: { $0.id == model.currentIndex }) {
-                        await model.retryContinuousChapter(index: model.currentIndex, rules: model.usesReplaceRules ? replaceRules.rules : [])
+                        let index = model.currentIndex
+                        let generation = model.chapterLoadGeneration
+                        await model.retryContinuousChapter(index: index, rules: model.usesReplaceRules ? replaceRules.rules : [])
+                        guard generation == model.chapterLoadGeneration, index == model.currentIndex,
+                              model.chapterForProgress != nil, model.requestedPosition > 0 else { return }
+                        // The error message occupied the viewport while the text was unavailable.
+                        readerPosition = continuousPosition(model.requestedPosition, content: model.content)
+                        readerJumpPosition = readerPosition
                     } else {
                         await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [], forceRefresh: true)
                     }
@@ -764,11 +873,18 @@ struct ReaderView: View {
     }
 
     private func openSourceSwitch() {
+        presentSourceSwitch(suggestion: nil)
+    }
+
+    private func presentSourceSwitch(suggestion: AvailableBookSource?) {
+        model.cancelChapterLookup()
         stopSpeechIfNeeded()
         isAutoReading = false
         saveProgress(immediate: true)
         showsReaderMenu = false
-        sourceSwitchBook = model.bookForSourceSwitch(position: readerPosition)
+        let position = model.currentChapterError == nil ? readerPosition : model.requestedPosition
+        sourceSwitchBook = SourceSwitchRequest(book: model.bookForSourceSwitch(position: position),
+                                               generation: model.chapterLoadGeneration, suggestion: suggestion)
     }
 
     private func openChapterComments(at index: Int) {
@@ -846,7 +962,8 @@ struct ReaderView: View {
                 onPositionChanged: { index, position in
                     if index != model.currentIndex {
                         saveProgress(immediate: true)
-                        model.updateContinuousPosition(chapter: index)
+                        guard model.updateContinuousPosition(chapter: index) else { return }
+                        stopSpeechIfNeeded()
                         readerJumpPosition = nil
                     }
                     let resolved = min(max(position, 0), model.content.utf16.count)
@@ -946,6 +1063,7 @@ struct ReaderView: View {
                     return
                 }
                 if model.canGoNext {
+                    stopSpeechIfNeeded()
                     showsReaderMenu = false
                     saveProgress(immediate: true, at: boundaryPosition)
                     readerJumpPosition = nil
@@ -964,6 +1082,7 @@ struct ReaderView: View {
                     return
                 }
                 guard model.canGoPrevious else { return }
+                stopSpeechIfNeeded()
                 showsReaderMenu = false
                 saveProgress(immediate: true, at: boundaryPosition)
                 readerJumpPosition = nil
@@ -1322,8 +1441,80 @@ struct ReaderView: View {
         .accessibilityLabel("更多")
     }
 
+    private var speakingRole: DialogueScript.Role {
+        guard let name = speech.speaker else { return .narration }
+        if name == DialogueScript.Role.narration.label { return .narration }
+        if name == DialogueScript.Role.dialogue.label { return .dialogue }
+        return .named(name)
+    }
+
+    private var speechControls: some View {
+        HStack(spacing: 2) {
+            Button(action: openCastSettings) {
+                HStack(spacing: 10) {
+                    if speech.speaker != nil && !isEInkChrome {
+                        CastAvatar(role: speakingRole, size: 36)
+                    } else {
+                        Image(systemName: "waveform").font(.headline).frame(width: 34, height: 36)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text(speech.speaker ?? "单人朗读").font(.subheadline.weight(.semibold)).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                        }
+                        Text(speech.playbackNotice ?? (speech.speaker == nil ? "设置多人朗读" : "调整角色与音色"))
+                            .font(.caption).opacity(0.72).lineLimit(2)
+                    }
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("多人朗读设置")
+            .accessibilityValue(speech.speaker ?? "单人朗读")
+            .disabled(castLoad != nil || speech.awaitsContinuation)
+            Spacer(minLength: 2)
+            speechStep(-1)
+            Button(action: speech.togglePlaybackPause) {
+                Image(systemName: speech.isPaused ? "play.fill" : "pause.fill")
+                    .font(.body.weight(.bold)).frame(width: 38, height: 38)
+                    .background(readerChromeTint.opacity(0.10), in: Circle())
+                    .frame(width: 44, height: 44)
+            }.accessibilityLabel(speech.isPaused ? "继续朗读" : "暂停朗读")
+            speechStep(1)
+        }
+        .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 8)
+    }
+
+    private func speechStep(_ direction: Int) -> some View {
+        let forward = direction > 0
+        let page = speechPageIndex + direction
+        let hasPage = speechPageRanges.indices.contains(page)
+        let pageLabel = hasPage ? (forward ? "下一页" : "上一页") : (forward ? "下一章" : "上一章")
+        return Button {
+            if !readAloudByPage {
+                if forward { speech.nextSegment() } else { speech.previousSegment() }
+            } else if hasPage {
+                let offset = speechPageRanges[page].location
+                speechStartGeneration &+= 1
+                speechPageIndex = page
+                readerPosition = offset
+                readerJumpPosition = offset
+                speech.restartWhenReady { speakPage(at: page) }
+            } else {
+                moveSpeechToChapter(direction: direction)
+            }
+        } label: {
+            Image(systemName: forward ? "forward.fill" : "backward.fill")
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .disabled(speech.awaitsContinuation || (readAloudByPage && !hasPage && model.navigationIndex(direction: direction) == nil))
+        .accessibilityLabel(readAloudByPage ? pageLabel : (forward ? "下一段" : "上一段"))
+    }
+
     private var readerBottomChrome: some View {
         VStack(spacing: 0) {
+            if speech.hasActivePlayback {
+                speechControls
+                ReaderStyleDivider(isEInk: isEInkChrome, inset: 16)
+            }
             if isAutoReading {
                 readerAutoReadBanner
                 ReaderStyleDivider(isEInk: isEInkChrome, inset: 16)
@@ -1356,9 +1547,6 @@ struct ReaderView: View {
                     readerChromeAction("arrow.triangle.2.circlepath", "换源", action: openSourceSwitch)
                         .accessibilityIdentifier("reader.changeSource")
                         .accessibilityValue(book.originName)
-                }
-                if speech.isPaused {
-                    readerChromeAction("play.fill", "继续朗读", isActive: true, action: toggleSpeech)
                 }
                 readerChromeAction(
                     speech.hasActivePlayback ? "stop.fill" : "headphones",
@@ -2864,11 +3052,17 @@ struct ReaderView: View {
                         refreshCurrentChapter()
                     }
                     .disabled(model.isLoading || !model.canEditContent)
+                    if model.canEditContent {
+                        Toggle("本章加载失败时自动查找其他书源", isOn: $findsReadableChapter)
+                            .accessibilityIdentifier("reader.automaticChapterLookup")
+                    }
                 } header: {
                     Text("正文")
                 } footer: {
                     if !model.canEditContent {
                         Text("本地 TXT / EPUB 直接读取原文件。本章编辑与网络刷新仅对网络书籍开放。")
+                    } else if findsReadableChapter {
+                        Text("加载失败时会用书名搜索已启用的同类书源。找到本章后可先预览，确认后才换源。")
                     }
                 }
 
@@ -2900,6 +3094,16 @@ struct ReaderView: View {
                 }
 
                 Section("朗读") {
+                    Button(action: openCastSettings) {
+                        HStack {
+                            Label("多人朗读", systemImage: "person.2.fill")
+                            Spacer()
+                            Text(cast.profile.enabled ? "已开启" : "未开启").foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("reader.cast")
+                    .disabled(castLoad != nil || speech.awaitsContinuation)
                     Picker("全局朗读引擎", selection: globalTTSEngineBinding) {
                         Text("系统 TTS").tag("")
                         Text(EdgeSpeechSynthesizer.engineName).tag(EdgeSpeechSynthesizer.engineTag)
@@ -3072,7 +3276,7 @@ struct ReaderView: View {
     }
 
     private var currentCloudPosition: BookProgress? {
-        guard model.hasLoadedCurrentChapter, model.currentChapterError == nil, let chapter = model.currentChapter else { return nil }
+        guard let chapter = model.chapterForProgress else { return nil }
         let stored = library.books.first { $0.id == book.id } ?? book
         var value = BookProgress(book: stored)
         if value.durChapterIndex != model.currentIndex || value.durChapterPos != readerPosition || value.durChapterTime == 0 {
@@ -3308,7 +3512,7 @@ struct ReaderView: View {
     }
 
     private func saveProgress(immediate: Bool = false, at boundary: Int? = nil) {
-        guard model.hasLoadedCurrentChapter, let chapter = model.currentChapter else { return }
+        guard let chapter = model.chapterForProgress else { return }
         let position = boundary ?? readerPosition
         let currentBook = book
         progressSaveGeneration &+= 1
@@ -3321,7 +3525,39 @@ struct ReaderView: View {
     }
 
 
+    private var castChapter: String { model.currentChapter?.id ?? String(model.currentIndex) }
+
+    private func openCastSettings() {
+        if speech.hasActivePlayback {
+            castEdit = (speech.castPosition ?? readerPosition, speech.isSpeaking, model.chapterLoadGeneration)
+            if speech.isSpeaking { speech.togglePlaybackPause() }
+        }
+        if activeSheet == .settings {
+            pendingSheetTransition = .sheet(.cast)
+            activeSheet = nil
+        } else {
+            activeSheet = .cast
+        }
+    }
+
+    private func closeCastSettings(changed: Bool) {
+        guard let edit = castEdit else { return }
+        castEdit = nil
+        guard readerSessionActive, speech.hasActivePlayback else { return }
+        if changed && model.hasLoadedCurrentChapter && edit.generation == model.chapterLoadGeneration {
+            speechStartGeneration &+= 1
+            speech.restartWhenReady {
+                configureSpeech()
+                startConfiguredSpeech(from: edit.offset)
+            }
+        }
+        if edit.resume && speech.isPaused { speech.togglePlaybackPause() }
+    }
+
     private func stopSpeechIfNeeded() {
+        castLoad?.cancel()
+        castLoad = nil
+        castEdit = nil
         speechStartGeneration &+= 1
         startsSpeechFromEPUB = false
         pendingPageSpeechPosition = nil
@@ -3341,9 +3577,10 @@ struct ReaderView: View {
         readerPageRanges = []
         guard model.hasLoadedCurrentChapter, speech.isSpeaking || speech.isPaused || pendingPageSpeechPosition != nil else { return }
         speechStartGeneration &+= 1
-        speech.stop()
-        configureSpeech()
-        startConfiguredSpeech()
+        speech.restartWhenReady {
+            configureSpeech()
+            startConfiguredSpeech()
+        }
     }
 
     private func toggleSpeech() {
@@ -3382,6 +3619,24 @@ struct ReaderView: View {
         let chapter = model.currentIndex
         let byPage = readAloudByPage
         let content = model.content
+        cast.open(model.book)
+        if cast.profile.enabled && !cast.isPrepared(content: content, chapter: castChapter) {
+            speech.beginContinuation()
+            castLoad?.cancel()
+            let identifier = castChapter
+            castLoad = Task { @MainActor in
+                let ready = await cast.prepare(content: content, chapter: identifier)
+                guard !Task.isCancelled else { return }
+                castLoad = nil
+                guard speech.awaitsContinuation else { return }
+                guard ready, generation == model.chapterLoadGeneration, content == model.content else {
+                    stopSpeechIfNeeded()
+                    return
+                }
+                speech.continueWhenReady { startConfiguredSpeech(from: startPosition) }
+            }
+            return
+        }
         speech.onPlaybackUnitFinished = {
             guard generation == model.chapterLoadGeneration, chapter == model.currentIndex, content == model.content else {
                 stopSpeechIfNeeded()
@@ -3404,27 +3659,30 @@ struct ReaderView: View {
             speakPage(at: pageIndex, from: startPosition)
             return
         }
+        if cast.profile.enabled {
+            speech.speakCast(cast.parts(range: nil, engines: httpTTSEngines, startAt: startPosition), from: startPosition)
+            return
+        }
+        // Keep earlier paragraphs available for the "previous segment" command.
         let start = model.paragraphs.lastIndex(where: { $0.id <= startPosition }) ?? 0
-        let text = model.paragraphs.indices.contains(start)
-            ? model.paragraphs[start...].map(\.text).joined(separator: "\n")
-            : model.content
+        let text = model.paragraphs.map(\.text).joined(separator: "\n")
         if let engine = selectedSynthesisEngine {
             speech.speakSynthesized(
                 engine,
                 text: text,
                 continuesAcrossChapters: true,
-                segmentIndexOffset: start
+                startSegment: start
             )
         } else if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
                 text: text,
                 continuesAcrossChapters: true,
-                segmentIndexOffset: start
+                startSegment: start
             )
             prefetchNextChapterSpeech(engine: engine)
         } else {
-            speech.speak(text, continuesAcrossChapters: true, segmentIndexOffset: start)
+            speech.speak(text, continuesAcrossChapters: true, startSegment: start)
         }
     }
 
@@ -3444,24 +3702,28 @@ struct ReaderView: View {
             continueSpeechToNextPage()
             return
         }
+        if cast.profile.enabled {
+            let parts = cast.parts(range: pageRange, engines: httpTTSEngines)
+            if parts.isEmpty { continueSpeechToNextPage(); return }
+            speech.speakCast(parts, from: start)
+            return
+        }
         let pageText = ChapterInlineMedia(model.content).textForReading(model.content as NSString, range: pageRange)
         if pageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continueSpeechToNextPage(); return }
         if let engine = selectedSynthesisEngine {
             speech.speakSynthesized(
                 engine,
                 text: pageText,
-                continuesAcrossChapters: true,
-                segmentIndexOffset: 0
+                continuesAcrossChapters: true
             )
         } else if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
                 text: pageText,
-                continuesAcrossChapters: true,
-                segmentIndexOffset: 0
+                continuesAcrossChapters: true
             )
         } else {
-            speech.speak(pageText, continuesAcrossChapters: true, segmentIndexOffset: 0)
+            speech.speak(pageText, continuesAcrossChapters: true)
         }
     }
 
@@ -3504,7 +3766,8 @@ struct ReaderView: View {
                bookURL == model.book.bookUrl, chapterIndex == model.currentIndex else { return }
             let body = content as NSString
             let prose = ChapterInlineMedia(content).textForReading(body, range: NSRange(location: 0, length: body.length))
-            speech.prefetchHTTP(engine: engine, text: prose, limit: 10)
+            guard speech.isSpeaking, !cast.profile.enabled else { return }
+            speech.prefetchHTTP(engine: engine, text: prose, limit: 1)
         }
     }
 
@@ -3525,6 +3788,8 @@ struct ReaderView: View {
 
     private func moveSpeechToChapter(direction: Int) {
         guard let next = model.navigationIndex(direction: direction) else { return }
+        castLoad?.cancel()
+        castLoad = nil
         speech.beginContinuation()
         speechChapterLoad?.task.cancel()
         pendingPageSpeechPosition = nil

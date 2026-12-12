@@ -8,6 +8,146 @@ final class ReaderScrollGestureTests: XCTestCase {
         try await exerciseBackgroundSpeech(engine: "", byPage: false)
     }
 
+    private func openCastSettings(_ app: XCUIApplication) -> XCUIElement {
+        let settings = app.buttons["设置"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
+        XCTAssertTrue(app.navigationBars["阅读设置"].waitForExistence(timeout: 5))
+        let entry = app.buttons["reader.cast"]
+        for _ in 0..<12 where !entry.exists || !entry.isHittable { app.swipeUp() }
+        XCTAssertTrue(entry.isHittable)
+        entry.tap()
+
+        let toggle = app.switches["cast.enabled"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        return toggle
+    }
+
+    func testReaderVoicePickerAndPreviewInNightMode() {
+        let app = launchShortChapterReader(chapter: "林秋问：“今晚还去看灯吗？”\n叶青答道：“当然。”", night: true)
+        let enabled = openCastSettings(app)
+        let wasEnabled = enabled.value as? String == "1"
+        func toggle() { enabled.coordinate(withNormalizedOffset: .init(dx: 0.92, dy: 0.5)).tap() }
+        if wasEnabled { toggle() }
+        let demo = app.buttons["试听"]
+        XCTAssertTrue(demo.waitForExistence(timeout: 5))
+        attachScreenshot(app)
+        demo.tap()
+        let stop = app.buttons["停止"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 4))
+        stop.tap()
+        toggle()
+        let role = app.buttons["cast.edit.林秋"]
+        XCTAssertTrue(role.waitForExistence(timeout: 5))
+        attachScreenshot(app)
+        role.tap()
+        let editor = app.navigationBars["角色音色"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        let play = app.buttons["试听当前声音"]
+        XCTAssertTrue(play.waitForExistence(timeout: 5))
+        play.tap()
+        XCTAssertTrue(app.buttons["停止试听"].firstMatch.waitForExistence(timeout: 4))
+        app.buttons["停止试听"].firstMatch.tap()
+        app.segmentedControls.buttons["Edge"].tap()
+        XCTAssertTrue(app.buttons["试听晓晓（普通话女声）"].waitForExistence(timeout: 5))
+        attachScreenshot(app)
+        app.buttons["cast.aliases"].tap()
+        XCTAssertTrue(app.navigationBars["编辑别名"].waitForExistence(timeout: 5))
+        app.buttons["取消"].tap()
+        editor.buttons.firstMatch.tap()
+        XCTAssertTrue(enabled.waitForExistence(timeout: 5))
+        if !wasEnabled { toggle() }
+        app.navigationBars["多人朗读"].buttons["完成"].tap()
+    }
+
+    func testCastPlaysDialogueAndReturnsToCurrentCueForEditing() {
+        let app = launchShortChapterReader(byPage: true, chapter: """
+        春雨落在乌篷船的顶上，河面泛起细密的涟漪。
+        林秋轻声问：“对岸那盏灯，昨晚也亮着吗？”
+        叶青说：“亮着。我在这里等了一夜。”
+        “那就再等一会儿吧。”
+        """)
+        let toggle = openCastSettings(app)
+        let enabled = toggle.value as? String == "1"
+        if !enabled { toggle.coordinate(withNormalizedOffset: .init(dx: 0.92, dy: 0.5)).tap() }
+        XCTAssertTrue(app.buttons["试听林秋"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["试听叶青"].exists)
+        attachScreenshot(app)
+        app.segmentedControls.buttons["本章台词"].tap()
+        let cues = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'cast.cue.'"))
+        XCTAssertTrue(cues.element(boundBy: 2).waitForExistence(timeout: 5))
+        XCTAssertTrue(cues.element(boundBy: 2).label.contains("林秋"))
+        attachScreenshot(app)
+        app.navigationBars["多人朗读"].buttons["完成"].tap()
+        let reader = app.textViews["reader.text"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 5))
+        if !app.buttons["朗读"].exists { reader.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap() }
+        app.buttons["朗读"].tap()
+        let edit = app.buttons["多人朗读设置"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        edit.tap()
+        XCTAssertTrue(cues.firstMatch.waitForExistence(timeout: 5))
+        attachScreenshot(app)
+        if !enabled { toggle.coordinate(withNormalizedOffset: .init(dx: 0.92, dy: 0.5)).tap() }
+        app.navigationBars["多人朗读"].buttons["完成"].tap()
+        XCTAssertTrue(app.buttons["暂停朗读"].waitForExistence(timeout: 5))
+        app.buttons["停止"].tap()
+        XCTAssertTrue(app.buttons["朗读"].waitForExistence(timeout: 5))
+    }
+
+    func testReaderCastSettingsAddRoleAndReviewChapter() {
+        let app = launchShortChapterReader()
+        let toggle = openCastSettings(app)
+        let wasEnabled = toggle.value as? String == "1"
+        func changeCast() {
+            toggle.coordinate(withNormalizedOffset: .init(dx: 0.92, dy: 0.5)).tap()
+        }
+        if !wasEnabled { changeCast() }
+        let roles = app.segmentedControls.buttons["角色与音色"]
+        let lines = app.segmentedControls.buttons["本章台词"]
+        XCTAssertTrue(roles.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["试听旁白"].waitForExistence(timeout: 5))
+
+        // Demo books retain their cast across launches, including reruns of this test.
+        let sample = app.buttons["试听Mira"]
+        if !sample.exists {
+            let add = app.buttons["添加角色"]
+            for _ in 0..<3 where !add.isHittable { app.swipeUp() }
+            XCTAssertTrue(add.isHittable)
+            add.tap()
+            let field = app.textFields["角色姓名或称呼"]
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.tap()
+            field.typeText("Mira")
+            app.buttons["添加"].tap()
+        }
+        XCTAssertTrue(sample.waitForExistence(timeout: 5))
+        for _ in 0..<3 where !lines.isHittable { app.swipeDown() }
+        lines.tap()
+        let excerpt = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "短章正文")).firstMatch
+        XCTAssertTrue(excerpt.waitForExistence(timeout: 5))
+        let assignment = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'cast.cue.'")).firstMatch
+        XCTAssertTrue(assignment.waitForExistence(timeout: 5))
+        assignment.tap()
+        let choice = app.buttons["Mira"]
+        XCTAssertTrue(choice.waitForExistence(timeout: 5))
+        choice.tap()
+        expectation(for: NSPredicate(format: "label CONTAINS 'Mira'"), evaluatedWith: assignment)
+        waitForExpectations(timeout: 5)
+        attachScreenshot(app)
+        assignment.tap()
+        app.buttons["恢复自动判断"].tap()
+        roles.tap()
+        XCTAssertTrue(sample.waitForExistence(timeout: 5))
+        if !wasEnabled {
+            changeCast()
+            let hidden = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: roles)
+            wait(for: [hidden], timeout: 5)
+        }
+        app.navigationBars["多人朗读"].buttons["完成"].tap()
+        XCTAssertTrue(app.textViews["reader.text"].waitForExistence(timeout: 5))
+    }
+
     func testPausedSpeechCanResumeAndStopFromReaderToolbar() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -59,7 +199,7 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertTrue((reader.value as? String ?? "").contains("第22章"))
     }
 
-    private func launchShortChapterReader(engine: String = "", byPage: Bool = false, chapterTimer: Int = 0) -> XCUIApplication {
+    private func launchShortChapterReader(engine: String = "", byPage: Bool = false, chapterTimer: Int = 0, chapter: String? = nil, night: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = [
@@ -67,6 +207,8 @@ final class ReaderScrollGestureTests: XCTestCase {
             "-pageAnim", "0", "-readAloudByPage", byPage ? "YES" : "NO", "-ttsFollowSys", "NO", "-ttsSpeechRate", "5",
             "-ttsChapterTimer", String(chapterTimer), "-ttsTimer", "0", "-appTtsEngine", engine
         ]
+        if night { app.launchArguments += ["-themeMode", "2", "-linkReadingAppearance", "YES", "-readerTheme", "night"] }
+        app.launchEnvironment["LEGADO_TEST_CHAPTER"] = chapter
         app.launch()
         let body = app.textViews["reader.text"]
         XCTAssertTrue(body.waitForExistence(timeout: 15))

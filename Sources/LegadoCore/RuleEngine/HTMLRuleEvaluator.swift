@@ -16,6 +16,68 @@ public struct HTMLRuleEvaluator: Sendable {
 
     public init() {}
 
+    /// One rule execution owns these parsed roots. Element lists cross the JS
+    /// boundary as markup, so they also work as input to the next rule stage.
+    final class ScriptDOM {
+        private let parser = HTMLRuleEvaluator()
+        private let baseURL: String
+        private let outputLimit: Int
+        private var previous: (input: [String], roots: [Element])?
+
+        init(baseURL: String, outputLimit: Int) {
+            self.baseURL = baseURL
+            self.outputLimit = outputLimit
+        }
+
+        func read(_ method: String, from input: [String], argument: String) throws -> Any {
+            let roots: [Element]
+            if let previous, previous.input == input {
+                roots = previous.roots
+            } else {
+                roots = try input.map { try parser.parseRoot($0, baseURL: baseURL, isFragment: true) }
+                previous = (input, roots)
+            }
+
+            let matches = Elements(roots)
+            let selected: [Element]
+            switch method {
+            case "text": return try matches.text()
+            case "ownText": return roots.map { $0.ownText() }.joined(separator: " ")
+            case "eachText": return try matches.eachText()
+            case "html": return try matches.html()
+            case "outerHtml": return input.joined(separator: "\n")
+            case "tagName": return roots.first?.tagName() ?? ""
+            case "attr": return try matches.attr(argument)
+            case "hasAttr": return matches.hasAttr(argument)
+            case "absUrl": return try matches.attr("abs:" + argument)
+            case "eachAttr": return try roots.filter { $0.hasAttr(argument) }.map { try $0.attr(argument) }
+            case "hasClass": return matches.hasClass(argument)
+            case "children": selected = roots.flatMap { $0.children().array() }
+            case "getElementsByTag": selected = try roots.flatMap { try $0.getElementsByTag(argument).array() }
+            case "getElementsByClass":
+                let names = argument.split(whereSeparator: \.isWhitespace).map(String.init)
+                guard let first = names.first else { return [String]() }
+                selected = try roots.flatMap { try $0.getElementsByClass(first).array() }
+                    .filter { element in names.dropFirst().allSatisfy { element.hasClass($0) } }
+            case "getElementById": selected = try roots.compactMap { try $0.getElementById(argument) }
+            case "select", "selectFirst": selected = try matches.select(argument).array()
+            default: throw RuleEngineError.unsupportedRule(rule: method, feature: "HTML 元素操作")
+            }
+
+            // Deeply nested matches can reproduce the same subtree many times.
+            var remaining = outputLimit
+            let firstOnly = method == "selectFirst" || method == "getElementById"
+            return try selected.prefix(firstOnly ? 1 : selected.count).map { element in
+                let html = try element.outerHtml()
+                remaining -= html.utf8.count
+                guard remaining >= 0 else {
+                    throw RuleEngineError.resourceLimit(rule: argument, detail: "HTML 选取结果超过长度上限")
+                }
+                return html
+            }
+        }
+    }
+
     public func selectCSSFragments(_ rule: String, html: String, baseURL: String = "", isFragment: Bool = false) throws -> [String] {
         do {
             let root = try parseRoot(html, baseURL: baseURL, isFragment: isFragment)

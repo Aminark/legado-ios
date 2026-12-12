@@ -665,7 +665,7 @@ struct SourceNetworkPolicyTests {
             headers: ["Content-Type": "application/json"],
             finalURL: url
         )
-        let transport = RecordingPolicyTransport(results: Array(repeating: .success(response), count: 6))
+        let transport = RecordingPolicyTransport(results: [.success(response)])
         let engine = HttpTTS(id: 10, name: "错误", url: url.absoluteString)
         let cache = HttpTTSAudioCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
 
@@ -676,7 +676,7 @@ struct SourceNetworkPolicyTests {
                 cache: cache
             ).audio(engine: engine, text: "测试", speechRate: 5)
         }
-        #expect(await transport.requests().count == 6)
+        #expect(await transport.requests().count == 1)
     }
 
     @Test func httpTTSRebuildsRequestWhenLoginCheckInitializesURL() async throws {

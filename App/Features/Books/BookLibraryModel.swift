@@ -57,6 +57,69 @@ enum BookshelfSort: Int, CaseIterable, Identifiable {
     }
 }
 
+struct ShelfUpdateProgress: Equatable {
+    let total: Int
+    var checked = 0
+    var added = 0
+    var failed = 0
+    var skipped = 0
+    var isCancelling = false
+
+    var summary: String {
+        if isCancelling { return "更新已取消，已检查 \(checked) 本，发现 \(added) 个新章节。" }
+        guard total > 0 else { return "书架里暂时没有可更新的网络书籍。" }
+        if failed == 0, skipped == 0 {
+            return added > 0 ? "更新完成，共发现 \(added) 个新章节。" : "更新完成，已是最新目录。"
+        }
+        var text = "已检查 \(checked) 本，发现 \(added) 个新章节。"
+        if failed > 0 { text += "\(failed) 本因书源不可用、解析或保存失败未更新。" }
+        if skipped > 0 { text += "\(skipped) 本因书籍或书源已变更而跳过。" }
+        return text
+    }
+}
+
+/// Each ticket permits one outstanding directory request for its source.
+/// Offer one to every source before filling spare slots from the same site.
+private struct ShelfUpdateQueue {
+    static let limit = 4
+    private var pending: [String: ArraySlice<Book>]
+    private var tickets: [String] = []
+    private var cursor = 0
+    private(set) var unavailable = 0
+
+    init(books: [Book], sources: [String: BookSource]) {
+        pending = Dictionary(grouping: books, by: \.origin).mapValues { $0[...] }
+        var seen = Set<String>()
+        var limits: [(String, Int)] = []
+        for book in books where seen.insert(book.origin).inserted {
+            let count = pending[book.origin]?.count ?? 0
+            guard let source = sources[book.origin], source.enabled else {
+                unavailable += count
+                continue
+            }
+            // The HTTP layer still enforces the actual time window on every page.
+            let allowed = SourceRateLimit(rawValue: source.concurrentRate)?.accessLimit ?? Self.limit
+            limits.append((book.origin, min(count, allowed)))
+        }
+        for slot in 0..<Self.limit {
+            for (origin, limit) in limits where slot < limit { tickets.append(origin) }
+        }
+    }
+
+    mutating func take() -> Book? {
+        while cursor < tickets.count {
+            let origin = tickets[cursor]
+            cursor += 1
+            if let book = pending[origin]?.popFirst() { return book }
+        }
+        return nil
+    }
+
+    mutating func release(_ origin: String) {
+        if pending[origin]?.isEmpty == false { tickets.append(origin) }
+    }
+}
+
 @MainActor
 final class BookLibraryModel: ObservableObject {
     let bookURLChanges = PassthroughSubject<(from: String, to: String), Never>()
@@ -64,7 +127,10 @@ final class BookLibraryModel: ObservableObject {
     @Published private(set) var groups: [BookGroup] = []
     @Published private(set) var errorMessage: String?
     @Published private(set) var updateMessage: String?
-    @Published private(set) var isCheckingUpdates = false
+    @Published private(set) var shelfUpdate: ShelfUpdateProgress?
+    var isCheckingUpdates: Bool { shelfUpdate != nil }
+    private var shelfUpdateTask: Task<Void, Never>?
+    private var discardedUpdateURLs = Set<String>()
 
     private let repository: any BookRepository
     private let localDirectory: URL
@@ -165,6 +231,7 @@ final class BookLibraryModel: ObservableObject {
             let loadedGroups = try await storedGroups
             guard generation == loadGeneration, !Task.isCancelled else { return }
             if booksGeneration == bookSaveGeneration, sourceSwitchSaveTask == nil {
+                cancelShelfUpdate()
                 books = loadedBooks
                 persistedBooks = loadedBooks
             }
@@ -262,6 +329,7 @@ final class BookLibraryModel: ObservableObject {
                                                      repository: repository, chapterRepository: chapterRepository)
             }
         }
+        if succeeded, isCheckingUpdates { discardedUpdateURLs.insert(book.bookUrl) }
         if succeeded, let pending, pendingProgress[book.bookUrl] == pending {
             pendingProgress[book.bookUrl] = nil
             persistPendingProgress()
@@ -279,10 +347,16 @@ final class BookLibraryModel: ObservableObject {
         guard let index = updated.firstIndex(where: { $0.bookUrl == oldBookURL }) else { return false }
         updated[index] = book
         let succeeded = await persist(updated)
+        if succeeded, isCheckingUpdates { discardedUpdateURLs.formUnion([oldBookURL, book.bookUrl]) }
         if succeeded, oldBookURL != book.bookUrl {
             await cleanupRemovedBooks([oldBookURL])
         }
         return succeeded
+    }
+
+    func sourceSwitchConflict(oldBookURL: String, targetURL: String) -> String? {
+        guard oldBookURL != targetURL, books.contains(where: { $0.bookUrl == targetURL }) else { return nil }
+        return "此书源的版本已在书架中。请从书架打开该版本，或选择其他书源。两本书的目录和阅读进度均已保留。"
     }
 
     /// Commit only after validation. Keep other shelf mutations outside the
@@ -293,9 +367,14 @@ final class BookLibraryModel: ObservableObject {
         let save = Task { @MainActor [self, repository, chapterRepository] in
             defer { sourceSwitchSaveTask = nil }
             _ = await bookSaveTask?.value
-            guard books.contains(where: { $0.bookUrl == oldBookURL }), !report.chapters.isEmpty else { return false }
-            var updated = books.filter { $0.bookUrl == oldBookURL || $0.bookUrl != report.book.bookUrl }
-            guard let index = updated.firstIndex(where: { $0.bookUrl == oldBookURL }) else { return false }
+            guard let index = books.firstIndex(where: { $0.bookUrl == oldBookURL }),
+                  !report.chapters.isEmpty else { return false }
+            // A second edition may have joined the shelf while the preview was open.
+            if let conflict = sourceSwitchConflict(oldBookURL: oldBookURL, targetURL: report.book.bookUrl) {
+                errorMessage = conflict
+                return false
+            }
+            var updated = books
             let customCover = updated[index].customCoverUrl
             updated[index] = report.book
             updated[index].customCoverUrl = customCover
@@ -304,6 +383,7 @@ final class BookLibraryModel: ObservableObject {
                 try await Self.writeBooksAndChapters(snapshot, chapters: report.chapters, bookURL: report.book.bookUrl,
                                                      repository: repository, chapterRepository: chapterRepository)
             }
+            if succeeded, isCheckingUpdates { discardedUpdateURLs.formUnion([oldBookURL, report.book.bookUrl]) }
             if succeeded, oldBookURL != report.book.bookUrl {
                 bookURLChanges.send((oldBookURL, report.book.bookUrl))
                 await cleanupRemovedBooks([oldBookURL])
@@ -357,6 +437,7 @@ final class BookLibraryModel: ObservableObject {
             persistPendingProgress()
             return
         }
+        guard books[index].origin == book.origin else { return }
         var updated = books
         if epubLocation != nil, updated[index].readConfig == nil { updated[index].readConfig = BookReadConfig() }
         updated[index].readConfig?.epubLocation = epubLocation
@@ -406,68 +487,127 @@ final class BookLibraryModel: ObservableObject {
         }
     }
 
-    func checkForUpdates(sources: [BookSource], onlyRead: Bool = false, group: BookGroup? = nil) async {
-        await waitForSourceSwitch()
-        guard !isCheckingUpdates else { return }
-        isCheckingUpdates = true
-        updateMessage = nil
-        defer { isCheckingUpdates = false }
+    func cancelShelfUpdate() {
+        guard let shelfUpdateTask, !shelfUpdateTask.isCancelled else { return }
+        shelfUpdate?.isCancelling = true
+        shelfUpdateTask.cancel()
+    }
 
-        let sourceByURL = Dictionary(sources.map { ($0.bookSourceUrl, $0) }, uniquingKeysWith: { _, latest in latest })
+    func checkForUpdates(sourceLibrary: SourceLibraryModel, onlyRead: Bool = false, group: BookGroup? = nil) async {
+        await checkForUpdates(sources: sourceLibrary.sources, onlyRead: onlyRead, group: group, sourceLibrary: sourceLibrary)
+    }
+
+    func checkForUpdates(
+        sources: [BookSource], onlyRead: Bool = false, group: BookGroup? = nil,
+        sourceLibrary: SourceLibraryModel? = nil
+    ) async {
+        guard !isCheckingUpdates else { return }
+        await waitForSourceSwitch()
+        guard !isCheckingUpdates, !Task.isCancelled else { return }
+
         let onlyCaughtUp = group?.onlyUpdateRead ?? onlyRead
         let candidates = group.map { books(in: $0) } ?? books
-        let requestedBooks = candidates.filter {
+        let requested = candidates.filter {
             $0.canUpdate && $0.origin != "local"
                 && (!onlyCaughtUp || $0.durChapterIndex >= max($0.totalChapterNum, 1) - 1)
         }
-        var checked = 0
-        var added = 0
-        var failed = 0
-        for requestedBook in requestedBooks {
-            guard !Task.isCancelled else { break }
-            guard let source = sourceByURL[requestedBook.origin], source.enabled else {
-                failed += 1
-                continue
-            }
-            let report = await updateCoordinator.refresh(book: requestedBook, source: source, persistDirectory: false)
-            await waitForSourceSwitch()
-            guard !Task.isCancelled else { break }
-            checked += 1
-            if report.refreshed {
-                // Network requests suspend this actor. Merge the new directory
-                // into the current shelf, including any progress or edits made
-                // while the request was running, and never resurrect removals.
-                guard books.contains(where: {
-                    $0.bookUrl == requestedBook.bookUrl && $0.origin == requestedBook.origin
-                }) else { continue }
-                let succeeded = await commitPreparedUpdate(requestedBook: requestedBook, report: report)
-                if succeeded { added += report.addedChapterCount }
-                else { failed += 1 }
-            } else {
-                failed += 1
-            }
-        }
+        let origins = Set(requested.map(\.origin))
+        var byOrigin: [String: BookSource] = [:]
+        for source in sources where origins.contains(source.id) { byOrigin[source.id] = source }
 
-        if Task.isCancelled {
-            updateMessage = "更新已取消，已检查 \(checked) 本，发现 \(added) 个新章节。"
-        } else if checked == 0 && failed == 0 {
-            updateMessage = "书架里暂时没有可更新的网络书籍。"
-        } else if failed > 0 {
-            updateMessage = "已检查 \(checked) 本，发现 \(added) 个新章节；另有 \(failed) 本因书源不可用、解析或保存失败未更新。"
-        } else {
-            updateMessage = added > 0 ? "更新完成，共发现 \(added) 个新章节。" : "更新完成，已是最新目录。"
+        updateMessage = nil
+        shelfUpdate = ShelfUpdateProgress(total: requested.count)
+        let task = Task { await refreshDirectories(requested, sources: byOrigin, sourceLibrary: sourceLibrary) }
+        shelfUpdateTask = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        if task.isCancelled || Task.isCancelled { shelfUpdate?.isCancelling = true }
+        let summary = shelfUpdate?.summary
+        shelfUpdateTask = nil
+        discardedUpdateURLs.removeAll()
+        shelfUpdate = nil
+        updateMessage = summary
+    }
+
+    private func refreshDirectories(
+        _ requested: [Book], sources: [String: BookSource], sourceLibrary: SourceLibraryModel?
+    ) async {
+        var queue = ShelfUpdateQueue(books: requested, sources: sources)
+        var progress = ShelfUpdateProgress(total: requested.count, checked: queue.unavailable, failed: queue.unavailable)
+        guard !Task.isCancelled else { return }
+        shelfUpdate = progress
+        let coordinator = updateCoordinator
+        await withTaskGroup(of: (Book, BookUpdateReport).self) { tasks in
+            var active = 0
+            while !Task.isCancelled {
+                while active < ShelfUpdateQueue.limit, !Task.isCancelled, let book = queue.take() {
+                    guard let source = sources[book.origin],
+                          updateIsCurrent(book, source: source, sourceLibrary: sourceLibrary) else {
+                        queue.release(book.origin)
+                        progress.skipped += 1
+                        progress.checked += 1
+                        continue
+                    }
+                    guard tasks.addTaskUnlessCancelled(operation: {
+                        let report = await coordinator.refresh(book: book, source: source, persistDirectory: false)
+                        return (book, report)
+                    }) else { break }
+                    active += 1
+                }
+                if shelfUpdate != progress, !Task.isCancelled { shelfUpdate = progress }
+                guard let (book, report) = await tasks.next(), !Task.isCancelled else { break }
+                active -= 1
+                queue.release(book.origin)
+                await waitForSourceSwitch()
+                guard !Task.isCancelled else { break }
+
+                // Only network preparation runs in parallel. Read the current shelf
+                // again after waiting for the previous atomic directory write.
+                if let source = sources[book.origin],
+                   updateIsCurrent(book, source: source, sourceLibrary: sourceLibrary) {
+                    if !report.refreshed {
+                        progress.failed += 1
+                    } else if await commitPreparedUpdate(requestedBook: book, report: report, stillCurrent: {
+                        self.updateIsCurrent(book, source: source, sourceLibrary: sourceLibrary)
+                    }) {
+                        progress.added += report.addedChapterCount
+                    } else if Task.isCancelled {
+                        break
+                    } else if updateIsCurrent(book, source: source, sourceLibrary: sourceLibrary) {
+                        progress.failed += 1
+                    } else {
+                        progress.skipped += 1
+                    }
+                } else {
+                    progress.skipped += 1
+                }
+                progress.checked += 1
+                progress.isCancelling = Task.isCancelled
+                shelfUpdate = progress
+            }
         }
     }
 
-    func commitPreparedUpdate(requestedBook: Book, report: BookUpdateReport) async -> Bool {
+    private func updateIsCurrent(_ requested: Book, source: BookSource, sourceLibrary: SourceLibraryModel?) -> Bool {
+        guard !discardedUpdateURLs.contains(requested.bookUrl),
+              let current = books.first(where: { $0.bookUrl == requested.bookUrl }),
+              current.canUpdate, current.origin == requested.origin, current.tocUrl == requested.tocUrl,
+              current.lastCheckTime == requested.lastCheckTime else { return false }
+        if let sourceLibrary, sourceLibrary.source(id: source.id) != source { return false }
+        return true
+    }
+
+    func commitPreparedUpdate(
+        requestedBook: Book, report: BookUpdateReport, stillCurrent: (@MainActor () -> Bool)? = nil
+    ) async -> Bool {
         await waitForSourceSwitch()
         guard !Task.isCancelled else { return false }
         let save = Task { @MainActor [self, repository, chapterRepository, chapterCache] in
             defer { sourceSwitchSaveTask = nil }
             _ = await bookSaveTask?.value
-            guard let index = books.firstIndex(where: {
-                $0.bookUrl == requestedBook.bookUrl && $0.origin == requestedBook.origin
-            }) else { return false }
+            guard !Task.isCancelled, stillCurrent?() != false,
+                  let index = books.firstIndex(where: {
+                      $0.bookUrl == requestedBook.bookUrl && $0.origin == requestedBook.origin
+                  }) else { return false }
             if report.book.bookUrl != requestedBook.bookUrl,
                books.contains(where: { $0.bookUrl == report.book.bookUrl }) {
                 errorMessage = "更新前脚本返回的书籍地址已属于另一条书架记录，已保留原书籍。"
@@ -478,7 +618,7 @@ final class BookLibraryModel: ObservableObject {
             let oldChapters: [BookChapter]
             do { oldChapters = try await chapterRepository.load(bookURL: requestedBook.bookUrl) }
             catch { errorMessage = error.localizedDescription; return false }
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled, stillCurrent?() != false else { return false }
             var updated = books
             updated[index] = merger.merge(book: prepared, oldChapters: oldChapters, newChapters: report.chapters,
                                            now: report.book.lastCheckTime).book
@@ -663,6 +803,7 @@ final class BookLibraryModel: ObservableObject {
     }
 
     private func cleanupRemovedBooks(_ urls: Set<String>) async {
+        if isCheckingUpdates { discardedUpdateURLs.formUnion(urls) }
         for url in urls where !books.contains(where: { $0.bookUrl == url }) {
             pendingProgress[url] = nil
             try? await chapterRepository.remove(bookURL: url)
@@ -789,6 +930,7 @@ final class BookLibraryModel: ObservableObject {
             pendingProgress[target.absoluteString] = progress
             persistPendingProgress()
         }
+        bookURLChanges.send((url.absoluteString, target.absoluteString))
         try? await chapterRepository.remove(bookURL: url.absoluteString)
     }
 

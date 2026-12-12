@@ -3,6 +3,69 @@ import Testing
 @testable import LegadoCore
 
 struct NestedRuleBridgeTests {
+    @Test func structuredInputStringifiesWithoutChangingPlainExpressionsOrDataProperties() throws {
+        let value = try JavaScriptRuleEvaluator().evaluate(script: """
+            result.id++;
+            [JSON.parse(String(result)).id, result.toString, JSON.parse(String($)).id,
+             Object.keys(result).sort().join(','), String({id: 9}), String([8,9])]
+            """, result: .object(["id": .number(4), "toString": .string("字段")]), executionContext: .init())
+        #expect(value.value == .array([
+            .number(5), .string("字段"), .number(4), .string("id,toString"), .string("[object Object]"), .string("8,9")
+        ]))
+
+        let list = try JavaScriptRuleEvaluator().evaluate(script: """
+            [JSON.parse(String(result)), 'ids=' + result, result.join('-'), result.map(v => v * 2)]
+            """, result: .array([.number(2), .number(7)]), executionContext: .init())
+        #expect(list.value == .array([
+            .array([.number(2), .number(7)]), .string("ids=2,7"), .string("2-7"), .array([.number(4), .number(14)])
+        ]))
+    }
+
+    @Test func htmlContentCanBeQueriedWithoutBoxingStringsOrPollutingLists() throws {
+        let html = #"<a href="/chapter"><span data-rank="2">第二回</span><span>序言</span></a>"#
+        let output = try JavaScriptRuleEvaluator().evaluate(script: """
+            const labels = result.select('span');
+            const empty = result.select('.missing');
+            [typeof result, result === $, result.attr('href'), result.absUrl('href'), labels.size(),
+             labels.text(), labels.hasAttr('data-rank'), labels.first().attr('data-rank'),
+             labels.eachText().get(1), labels.last().outerHtml(), labels[0].html(),
+             labels.get(0).replace('回','章').text(), Object.keys(labels).join('-'),
+             empty.text(), empty.attr('src'), empty.first(), empty.isEmpty(),
+             typeof '普通文本'.select, typeof [1].size, typeof ({name:'A'}).attr].join('|')
+            """, result: .string(html), executionContext: .init(baseURL: "https://books.test/shelf"))
+        #expect(output.value.stringValue == "string|true|/chapter|https://books.test/chapter|2|第二回 序言|true|2|序言|<span>序言</span>|第二回|第二章|0-1||||true|undefined|undefined|undefined")
+    }
+
+    @Test func directDOMAndNestedRuleSelectionsPreserveRowsAcrossJavaScriptBridge() throws {
+        let rows: JSONValue = .array([
+            .string("<tr><td>月</td></tr>"), .string("<tr><td>日</td></tr>")
+        ])
+        let output = try JavaScriptRuleEvaluator().evaluate(script: """
+            const cells = result.select('td');
+            [result, cells.eachText(), $.get(1).selectFirst('td').text(), result.text()]
+            """, result: rows, executionContext: .init())
+        #expect(output.value == .array([rows, .array([.string("月"), .string("日")]), .string("日"), .string("月 日")]))
+    }
+
+    @Test func documentQueriesAndNestedContentRemainLocalToOneRule() throws {
+        let html = #"<ul><li class="current page"><a href="/a">甲</a></li><li class="page"><a href="/b">乙</a></li></ul>"#
+        let evaluator = JavaScriptRuleEvaluator()
+        let output = try evaluator.evaluate(script: """
+            const doc = org.jsoup.Jsoup.parse(result);
+            const links = doc.getElementsByTag('li').select('a');
+            const route = doc.getElementsByClass('page current').first().selectFirst('a');
+            const first = java.getElement('tag.a');
+            java.setContent('<p>新内容</p>');
+            [links.eachAttr('href').join(','), route.text(), first.attr('href'),
+             first.get(1).text(), java.getString('tag.p@text'), java.getString('tag.a@text', result)]
+            """, result: .string(html), executionContext: .init())
+        #expect(output.value == .array([
+            .string("/a,/b"), .string("甲"), .string("/a"), .string("乙"), .string("新内容"), .string("甲\n乙")
+        ]))
+        let fresh = try evaluator.evaluate(script: "java.getString('tag.p@text')", result: .string("<p>其他</p>"), executionContext: .init())
+        #expect(fresh.value == .string("其他"))
+    }
+
     @Test func exceptionsWhoseStringConversionThrowsAreReportedWithoutHandlerRecursion() async throws {
         let script = "throw {toString: function () { throw new Error('string conversion failed'); }}"
         #expect(throws: (any Error).self) {
@@ -65,9 +128,9 @@ struct NestedRuleBridgeTests {
             var object = java.getElement('$.book', {book:{title:'object'}});
             var captures = java.getElements(':(a)(b)', 'ab');
             [rows.size(), second.text(), second.attr('data-id'), second.select('a').get(0).attr('href'),
-             java.getString('a@text', first), json[0].name, object.title, captures[0].join(',')].join('|')
+             java.getString('a@text', first), json[0].name, object.title, captures[0].join(','), captures.get(0).get(2)].join('|')
             """, result: .string(html), executionContext: .init(baseURL: "https://nested-rule.test"))
-        #expect(result.value.stringValue == "2|Two|2|/two|One|JSON|object|ab,a,b")
+        #expect(result.value.stringValue == "2|Two|2|/two|One|JSON|object|ab,a,b|b")
     }
 
     @Test func everyNestedEntryReturnsVariableAndArticleUpdates() throws {

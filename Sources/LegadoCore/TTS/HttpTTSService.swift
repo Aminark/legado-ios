@@ -65,7 +65,7 @@ public actor HttpTTSAudioCache {
 
     public func data(for key: String) -> Data? {
         let url = directory.appendingPathComponent(key + ".audio")
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         return data
     }
@@ -119,142 +119,135 @@ public actor HttpTTSService {
         self.cache = cache
     }
 
-    public func audio(engine: HttpTTS, text: String, speechRate: Int) async throws -> HttpTTSAudio {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw HttpTTSServiceError.emptyText }
-        let source = engine.bookSourceAdapter
-        let cacheKey = try Self.cacheKey(engine: engine, text: text, speechRate: speechRate)
-        if let data = await cache.data(for: cacheKey) {
-            return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
-        }
-        let context = URLTemplateContext(
-            key: text,
-            variables: [
-                "speakText": text,
-                "speakSpeed": String(speechRate)
-            ],
-            source: source
-        )
-        var lastError: Error = HttpTTSServiceError.emptyText
-        for attempt in 0..<6 {
+    private static let timeout: TimeInterval = 30
+    private static let maximumSegmentBytes = 32 * 1_024 * 1_024
+
+    private struct Segment: Encodable {
+        let engine: HttpTTS
+        let text: String
+        let speechRate: Int
+        // Omit the key for ordinary playback to retain the existing on-disk cache.
+        let voice: String?
+
+        init(engine: HttpTTS, text: String, speechRate: Int, voice: String) throws {
             try Task.checkCancellation()
-            do {
-                let prepared = try urlBuilder.prepare(
-                    engine.url,
-                    context: context,
-                    defaultHeaders: try BookSourceHeaderResolver().resolve(source)
-                )
-                var response = try await networkPolicy.execute(
-                    prepared,
-                    source: source,
-                    transport: transport,
-                    timeout: 300
-                )
-                if try evaluateLoginCheckIfNeeded(engine: engine, source: source, response: response) {
-                    let rebuilt = try urlBuilder.prepare(
-                        engine.url,
-                        context: context,
-                        defaultHeaders: try BookSourceHeaderResolver().resolve(source)
-                    )
-                    response = try await networkPolicy.execute(
-                        rebuilt,
-                        source: source,
-                        transport: transport,
-                        timeout: 300
-                    )
-                }
-                let contentType = response.headers.first {
-                    $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame
-                }?.value.components(separatedBy: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines)
-                try validateContentType(engine: engine, response: response, contentType: contentType)
-                await cache.store(response.data, for: cacheKey)
-                return .init(data: response.data, contentType: contentType, finalURL: response.finalURL)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch HTTPClientError.statusResponse(let response) {
-                if try evaluateLoginCheckIfNeeded(engine: engine, source: source, response: response) {
-                    let rebuilt = try urlBuilder.prepare(
-                        engine.url,
-                        context: context,
-                        defaultHeaders: try BookSourceHeaderResolver().resolve(source)
-                    )
-                    let recovered = try await networkPolicy.execute(
-                        rebuilt,
-                        source: source,
-                        transport: transport,
-                        timeout: 300
-                    )
-                    let contentType = Self.contentType(from: recovered.headers)
-                    try validateContentType(engine: engine, response: recovered, contentType: contentType)
-                    await cache.store(recovered.data, for: cacheKey)
-                    return .init(data: recovered.data, contentType: contentType, finalURL: recovered.finalURL)
-                }
-                lastError = HTTPClientError.statusResponse(response)
-                if attempt == 5 { throw lastError }
-            } catch let error as RuleEngineError {
-                throw error
-            } catch {
-                lastError = error
-                if attempt == 5 { throw error }
-            }
+            self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !self.text.isEmpty else { throw HttpTTSServiceError.emptyText }
+            self.engine = engine
+            self.speechRate = speechRate
+            self.voice = voice.isEmpty ? nil : voice
         }
-        throw lastError
+
+        var variables: [String: String] {
+            ["speakText": text, "speakSpeed": String(speechRate), "speakVoice": voice ?? ""]
+        }
+
+        func cacheKey() throws -> String {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            return SHA256.hash(data: try encoder.encode(self)).map { String(format: "%02x", $0) }.joined()
+        }
     }
 
-    public func audioStream(engine: HttpTTS, text: String, speechRate: Int) async throws -> HttpTTSAudioStream {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw HttpTTSServiceError.emptyText }
-        let cacheKey = try Self.cacheKey(engine: engine, text: text, speechRate: speechRate)
-        if let data = await cache.data(for: cacheKey) {
-            return Self.bufferedStream(
-                data: data,
-                contentType: engine.contentType,
-                finalURL: cacheURL(engine: engine)
-            )
+    private func prepare(_ segment: Segment) throws -> PreparedRequest {
+        try Task.checkCancellation()
+        let source = segment.engine.bookSourceAdapter
+        var context = URLTemplateContext(key: segment.text, variables: segment.variables, source: source)
+        context.requestTimeout = Self.timeout
+        context.maximumResponseBytes = Self.maximumSegmentBytes
+        let headers = try BookSourceHeaderResolver().resolve(
+            source, cancellation: nil, requestTimeout: Self.timeout, maximumResponseBytes: Self.maximumSegmentBytes,
+            variables: segment.variables
+        )
+        var prepared = try urlBuilder.prepare(segment.engine.url, context: context, defaultHeaders: headers)
+        // Retrying a synthesis request can bill twice. The playback session
+        // decides whether the current segment is still needed after an outage.
+        prepared.retry = 0
+        prepared.maximumResponseBytes = Self.maximumSegmentBytes
+        return prepared
+    }
+
+    public func audio(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") async throws -> HttpTTSAudio {
+        let segment = try Segment(engine: engine, text: text, speechRate: speechRate, voice: voice)
+        let key = try segment.cacheKey()
+        if let data = await cache.data(for: key) {
+            try Task.checkCancellation()
+            return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
         }
-        let requiresBufferedValidation = engine.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        guard !requiresBufferedValidation,
-              let streamingTransport = transport as? any StreamingHTTPTransport else {
-            let value = try await audio(engine: engine, text: text, speechRate: speechRate)
-            return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
-        }
+        return try await load(segment, request: prepare(segment), key: key)
+    }
+
+    private func load(_ segment: Segment, request: PreparedRequest, key: String) async throws -> HttpTTSAudio {
+        let engine = segment.engine
         let source = engine.bookSourceAdapter
-        let context = URLTemplateContext(
-            key: text,
-            variables: ["speakText": text, "speakSpeed": String(speechRate)],
-            source: source
-        )
-        let prepared = try urlBuilder.prepare(
-            engine.url,
-            context: context,
-            defaultHeaders: try BookSourceHeaderResolver().resolve(source)
-        )
-        if prepared.bodyJavaScript != nil || prepared.responseType != nil || prepared.proxy != nil || prepared.useWebView {
-            let value = try await audio(engine: engine, text: text, speechRate: speechRate)
+        var prepared = request
+        var response: HTTPResponse
+        do {
+            response = try await networkPolicy.execute(prepared, source: source, transport: transport, timeout: Self.timeout)
+        } catch HTTPClientError.statusResponse(let failed) {
+            response = failed
+        }
+        try Task.checkCancellation()
+        // A login script may request one fresh synthesis after refreshing the
+        // engine's headers. Never run it again on the replacement response.
+        if try evaluateLoginCheckIfNeeded(segment: segment, response: response) {
+            prepared = try prepare(segment)
+            response = try await networkPolicy.execute(prepared, source: source, transport: transport, timeout: Self.timeout)
+        } else if !(200...299).contains(response.statusCode) {
+            throw HTTPClientError.statusResponse(response)
+        }
+        try Task.checkCancellation()
+        let contentType = Self.contentType(from: response.headers)
+        try validateContentType(engine: engine, contentType: contentType, response: response)
+        let transformed = prepared.useWebView || prepared.bodyJavaScript != nil || prepared.responseType != nil
+        let expected = transformed ? nil : try Self.decodedLength(response.statusCode, headers: response.headers)
+        try Self.validateLength(response.data.count, expected: expected, finished: true)
+        await cache.store(response.data, for: key)
+        return .init(data: response.data, contentType: contentType, finalURL: response.finalURL)
+    }
+
+    public func audioStream(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") async throws -> HttpTTSAudioStream {
+        let segment = try Segment(engine: engine, text: text, speechRate: speechRate, voice: voice)
+        let cacheKey = try segment.cacheKey()
+        if let data = await cache.data(for: cacheKey) {
+            try Task.checkCancellation()
+            return Self.bufferedStream(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
+        }
+        let request = try prepare(segment)
+        let requiresLogin = engine.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        guard !requiresLogin, let streamingTransport = transport as? any StreamingHTTPTransport,
+              request.url.scheme?.lowercased() != "data", !request.useWebView,
+              request.bodyJavaScript == nil, request.responseType == nil, request.proxy == nil else {
+            let value = try await load(segment, request: request, key: cacheKey)
             return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
         }
         let response = try await networkPolicy.executeStream(
-            prepared,
-            source: source,
-            transport: streamingTransport,
-            timeout: 300
+            request, source: engine.bookSourceAdapter, transport: streamingTransport, timeout: Self.timeout
         )
+        try Task.checkCancellation()
+        guard (200...299).contains(response.statusCode) else { throw HTTPClientError.statusCode(response.statusCode) }
         let contentType = Self.contentType(from: response.headers)
-        try validateStreamContentType(engine: engine, contentType: contentType)
+        try validateContentType(engine: engine, contentType: contentType)
+        let expected = try Self.decodedLength(response.statusCode, headers: response.headers, fallback: response.expectedContentLength)
+        try Self.validateLength(0, expected: expected, finished: false)
         let upstream = response.chunks
         let cache = self.cache
         let cachedChunks = AsyncThrowingStream<Data, Error> { continuation in
             let task = Task {
                 var complete = Data()
-                if let length = response.expectedContentLength, length > 0, length <= Int64(Int.max) {
-                    complete.reserveCapacity(Int(length))
-                }
+                if let expected { complete.reserveCapacity(min(Int(expected), 128 * 1_024)) }
                 do {
                     for try await chunk in upstream {
                         try Task.checkCancellation()
+                        guard !chunk.isEmpty else { continue }
+                        try Self.validateLength(complete.count + chunk.count, expected: expected, finished: false)
                         complete.append(chunk)
-                        continuation.yield(chunk)
+                        if case .terminated = continuation.yield(chunk) { return }
                     }
+                    // A cancelled AsyncThrowingStream can end with nil, just like
+                    // a successful EOF. Never promote partial audio to the cache.
+                    try Task.checkCancellation()
+                    try Self.validateLength(complete.count, expected: expected, finished: true)
                     await cache.store(complete, for: cacheKey)
                     continuation.finish()
                 } catch {
@@ -263,27 +256,41 @@ public actor HttpTTSService {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
-        return .init(
-            contentType: contentType,
-            finalURL: response.finalURL,
-            expectedContentLength: response.expectedContentLength,
-            chunks: cachedChunks,
-            isIncremental: true
-        )
+        return .init(contentType: contentType, finalURL: response.finalURL, expectedContentLength: expected,
+                     chunks: cachedChunks, isIncremental: true)
     }
 
-    private static func cacheKey(engine: HttpTTS, text: String, speechRate: Int) throws -> String {
-        struct CacheInput: Encodable {
-            let engine: HttpTTS
-            let text: String
-            let speechRate: Int
+    private static func decodedLength(_ status: Int, headers: [String: String], fallback: Int64? = nil) throws -> Int64? {
+        func field(_ name: String) -> String? {
+            headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?
+                .value.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        // Voices can share an endpoint and select their speaker through headers
-        // or JavaScript. Include the complete configuration and source identity.
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        let data = try encoder.encode(CacheInput(engine: engine, text: text, speechRate: speechRate))
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        var length = field("Content-Length").flatMap(Int64.init) ?? fallback
+        // A range response can satisfy its own Content-Length while still
+        // missing the beginning or end of the requested clip.
+        if status == 206 {
+            let range = field("Content-Range")?.lowercased().split(separator: "/")
+            guard let range, range.count == 2, let size = Int64(range[1]), size > 0,
+                  range[0] == "bytes 0-\(size - 1)" else { throw URLError(.networkConnectionLost) }
+            length = size
+        }
+        // URLSession decompresses response bodies. Content-Length in that case
+        // measures the wire representation and cannot be compared to the audio.
+        if let encoding = field("Content-Encoding"), !encoding.isEmpty, encoding.lowercased() != "identity" {
+            return nil
+        }
+        guard let length, length >= 0 else { return nil }
+        return length
+    }
+
+    private static func validateLength(_ count: Int, expected: Int64?, finished: Bool) throws {
+        guard count <= maximumSegmentBytes, (expected ?? 0) <= Int64(maximumSegmentBytes) else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        if let expected, Int64(count) > expected { throw URLError(.cannotDecodeContentData) }
+        if finished, count == 0 || Int64(count) < (expected ?? 0) {
+            throw URLError(.networkConnectionLost)
+        }
     }
 
     private static func bufferedStream(data: Data, contentType: String?, finalURL: URL) -> HttpTTSAudioStream {
@@ -309,8 +316,8 @@ public actor HttpTTSService {
             ?? URL(fileURLWithPath: "/httpTTS-cache")
     }
 
-    private func evaluateLoginCheckIfNeeded(engine: HttpTTS, source: BookSource, response: HTTPResponse) throws -> Bool {
-        guard let script = engine.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines),
+    private func evaluateLoginCheckIfNeeded(segment: Segment, response: HTTPResponse) throws -> Bool {
+        guard let script = segment.engine.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines),
               !script.isEmpty else { return false }
         let headers = response.headers.mapValues(JSONValue.string)
         let input = JSONValue.object([
@@ -348,15 +355,14 @@ public actor HttpTTSService {
               return { rebuildRequest: rebuildRequest };
             })()
             """
-        let result = try JavaScriptRuleEvaluator().evaluate(
-            script: wrapped,
-            result: input,
-            executionContext: .init(
-                variables: ["speakSpeed": "", "speakText": ""],
-                baseURL: response.finalURL.absoluteString,
-                source: source
-            )
+        var context = RuleExecutionContext(
+            variables: segment.variables,
+            baseURL: response.finalURL.absoluteString,
+            source: segment.engine.bookSourceAdapter
         )
+        context.requestTimeout = Self.timeout
+        context.maximumResponseBytes = Self.maximumSegmentBytes
+        let result = try JavaScriptRuleEvaluator().evaluate(script: wrapped, result: input, executionContext: context)
         if case .object(let object) = result.value,
            case .bool(let requested)? = object["rebuildRequest"] {
             return requested
@@ -364,10 +370,11 @@ public actor HttpTTSService {
         return false
     }
 
-    private func validateContentType(engine: HttpTTS, response: HTTPResponse, contentType: String?) throws {
+    private func validateContentType(engine: HttpTTS, contentType: String?, response: HTTPResponse? = nil) throws {
         guard let contentType, !contentType.isEmpty else { return }
-        if contentType == "application/json" || contentType.hasPrefix("text/") {
-            throw HttpTTSServiceError.textResponse(contentType: contentType, body: response.decodedText)
+        let mime = contentType.lowercased()
+        if mime == "application/json" || mime.hasSuffix("+json") || mime.hasPrefix("text/") {
+            throw HttpTTSServiceError.textResponse(contentType: contentType, body: response?.decodedText ?? "TTS 返回了文本响应")
         }
         guard let expected = engine.contentType?.trimmingCharacters(in: .whitespacesAndNewlines),
               !expected.isEmpty else { return }
@@ -377,22 +384,8 @@ public actor HttpTTSService {
             throw HttpTTSServiceError.invalidContentType(
                 expected: expected,
                 actual: contentType,
-                body: response.decodedText
+                body: response?.decodedText ?? ""
             )
-        }
-    }
-
-    private func validateStreamContentType(engine: HttpTTS, contentType: String?) throws {
-        guard let contentType, !contentType.isEmpty else { return }
-        if contentType == "application/json" || contentType.hasPrefix("text/") {
-            throw HttpTTSServiceError.textResponse(contentType: contentType, body: "TTS 返回了文本响应")
-        }
-        guard let expected = engine.contentType?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !expected.isEmpty else { return }
-        let expression = try NSRegularExpression(pattern: expected)
-        let range = NSRange(contentType.startIndex..., in: contentType)
-        guard expression.firstMatch(in: contentType, range: range) != nil else {
-            throw HttpTTSServiceError.invalidContentType(expected: expected, actual: contentType, body: "")
         }
     }
 }

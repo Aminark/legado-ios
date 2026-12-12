@@ -70,7 +70,7 @@ struct LegadoApp: App {
                     async let loadSubs: Void = ruleSubscriptions.load()
                     _ = await (loadRules, loadActivity, loadRSS, loadSubs)
                     if UserDefaults.standard.bool(forKey: "auto_refresh") {
-                        await bookLibrary.checkForUpdates(sources: sourceLibrary.sources, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"))
+                        await bookLibrary.checkForUpdates(sourceLibrary: sourceLibrary, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"))
                     }
                     await ruleSubscriptions.checkAutomaticUpdates(bookSources: sourceLibrary, rssSources: rssLibrary, replaceRules: replaceRuleLibrary)
                     if !ProcessInfo.processInfo.arguments.contains("-uiDemo") {
@@ -83,6 +83,9 @@ struct LegadoApp: App {
                             await ruleSubscriptions.waitForLibraryWrites()
                         }
                     }
+                }
+                .onReceive(bookLibrary.bookURLChanges) { change in
+                    ReaderCast.transfer(from: change.from, to: change.to)
                 }
                 .onChange(of: scenePhase) { phase in
                     if phase == .background { AppDiagnostics.shared.flushBeforeSuspension() }

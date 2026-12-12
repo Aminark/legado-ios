@@ -186,6 +186,58 @@ struct BookSearchServiceTests {
         #expect(report.outcomes[0].diagnostics.isEmpty)
     }
 
+    @Test func stringifiedResponseAndDirectFieldsGiveTheSameBooks() async throws {
+        let endpoint = try #require(URL(string: "https://catalogue.test/find"))
+        let body = #"{"items":[{"name":"渡口","path":"/a"},{"name":"渡口外传","path":"/b"}]}"#
+        let transport = SearchMockTransport(response: .init(
+            data: Data(body.utf8), statusCode: 200, headers: [:], finalURL: endpoint
+        ))
+        var source = BookSource(bookSourceUrl: "https://catalogue.test", bookSourceName: "目录")
+        source.searchUrl = "/find?q={{key}}"
+        let service = BookSearchService(transport: transport)
+        for input in ["String(result)", "result", "result.toString()", "'' + result", "String(src)"] {
+            source.ruleSearch = .init(
+                bookList: """
+                @js:(function () {
+                  try { return JSON.parse(\(input)).items; }
+                  catch (_) { return []; }
+                })()
+                """,
+                name: "$.name", bookUrl: "$.path"
+            )
+            let report = await service.search(keyword: "渡口", page: 1, source: source)
+            #expect(report.diagnostics.isEmpty)
+            #expect(report.books.map(\.name) == ["渡口", "渡口外传"])
+            #expect(report.books.map(\.bookURL) == ["https://catalogue.test/a", "https://catalogue.test/b"])
+        }
+    }
+
+    @Test func scriptCanReturnElementsAndReadTheirFieldsAsHTMLStrings() async throws {
+        let endpoint = try #require(URL(string: "https://shelf.test/list"))
+        let body = """
+        <main>
+          <article data-path="/trail"><h2>山径</h2><small>小林</small></article>
+          <article data-path="/sea"><h2>海岸</h2><small>阿涛</small></article>
+        </main>
+        """
+        let transport = SearchMockTransport(response: .init(
+            data: Data(body.utf8), statusCode: 200, headers: [:], finalURL: endpoint
+        ))
+        var source = BookSource(bookSourceUrl: "https://shelf.test", bookSourceName: "书单")
+        source.searchUrl = "/list?q={{key}}"
+        source.ruleSearch = .init(
+            bookList: "@js:result.select('main').select('article')",
+            name: "@js:result.select('h2').text()",
+            author: "@js:result.select('small').get(0).text()",
+            bookUrl: "@js:result.attr('data-path')"
+        )
+        let report = await BookSearchService(transport: transport).search(keyword: "山", page: 1, source: source)
+        #expect(report.diagnostics.isEmpty)
+        #expect(report.books.map(\.name) == ["山径", "海岸"])
+        #expect(report.books.map(\.author) == ["小林", "阿涛"])
+        #expect(report.books.map(\.bookURL) == ["https://shelf.test/trail", "https://shelf.test/sea"])
+    }
+
     @Test func mergesSameBookAcrossSources() async throws {
         let finalURL = try #require(URL(string: "https://api.example.test/search"))
         let data = Data(#"{"books":[{"name":"同一本书","author":"作者","url":"/book/1"}]}"#.utf8)

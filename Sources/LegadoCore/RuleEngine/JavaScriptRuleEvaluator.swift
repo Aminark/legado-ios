@@ -530,8 +530,10 @@ public struct JavaScriptRuleEvaluator: Sendable {
         context.setObject(executionContext.baseURL, forKeyedSubscript: "baseUrl" as NSString)
         context.setObject(executionContext.key ?? "", forKeyedSubscript: "key" as NSString)
         context.setObject(executionContext.page ?? 0, forKeyedSubscript: "page" as NSString)
-        if let text = executionContext.variables["speakText"] {
-            context.setObject(text, forKeyedSubscript: "speakText" as NSString)
+        for key in ["speakText", "speakVoice"] {
+            if let value = executionContext.variables[key] {
+                context.setObject(value, forKeyedSubscript: key as NSString)
+            }
         }
         // Android exposes a numeric rate in expressions, while java.get reads the original string.
         if let rate = executionContext.variables["speakSpeed"].flatMap(Int.init) {
@@ -550,6 +552,26 @@ public struct JavaScriptRuleEvaluator: Sendable {
         let articleObject = installRSSArticle(in: context, article: executionContext.rssArticle, variables: box)
         context.evaluateScript("""
             (function () {
+              // Coerce only the input bindings. Keep field names (including
+              // "toString") and normal array concatenation available to rules.
+              const encode = JSON.stringify;
+              function bindJSON(input) {
+                if (!input || typeof input !== 'object') return;
+                if (!Object.prototype.hasOwnProperty.call(input, 'toString')) {
+                  Object.defineProperty(input, 'toString', {
+                    configurable: true, writable: true,
+                    value() { return encode(this); }
+                  });
+                }
+                const joinArray = Array.isArray(input) ? Array.prototype.toString : null;
+                Object.defineProperty(input, Symbol.toPrimitive, {
+                  configurable: true,
+                  value(hint) { return joinArray && hint !== 'string' ? joinArray.call(this) : encode(this); }
+                });
+              }
+              bindJSON(result);
+              bindJSON($);
+              bindJSON(src);
               var nativeParse = JSON.parse;
               JSON.parse = function (value) {
                 if (typeof value !== 'string') return value;
@@ -842,6 +864,18 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 return ["error": error.localizedDescription]
             }
         }
+        let dom = HTMLRuleEvaluator.ScriptDOM(baseURL: executionContext.baseURL, outputLimit: maximumResultLength)
+        let readElements: @convention(block) (String, Any?, String) -> [String: Any] = { method, input, argument in
+            guard let markup = input as? [String] else { return ["error": "HTML 元素类型不正确"] }
+            do {
+                try executionContext.checkCancellation()
+                let value = try dom.read(method, from: markup, argument: argument)
+                try executionContext.checkCancellation()
+                return ["value": value]
+            } catch {
+                return ["error": error.localizedDescription]
+            }
+        }
         let md5Block: @convention(block) (String) -> String = { value in
             Insecure.MD5.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
         }
@@ -1018,6 +1052,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
         java?.setObject(putBlock, forKeyedSubscript: "put" as NSString)
         java?.setObject(putVolumeBlock, forKeyedSubscript: "putVolume" as NSString)
         java?.setObject(getRuleBlock, forKeyedSubscript: "__getRule" as NSString)
+        java?.setObject(readElements, forKeyedSubscript: "__readElements" as NSString)
         java?.setObject(md5Block, forKeyedSubscript: "md5Encode" as NSString)
         java?.setObject(base64Encode, forKeyedSubscript: "base64Encode" as NSString)
         java?.setObject(base64Decode, forKeyedSubscript: "base64Decode" as NSString)
@@ -1091,9 +1126,12 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 }
                 return responseOf(java.__directRequest('GET', target, null, headers || {}, timeout));
               };
+              var nestedContent;
+              java.setContent = function (value) { nestedContent = value; };
               function extractRule(rule, content, mode, isUrl, unescape) {
-                var fragment = content && typeof content === 'object' && typeof content.__legadoHTML === 'string';
-                var response = java.__getRule(String(rule == null ? '' : rule), fragment ? content.__legadoHTML : content == null ? src : content,
+                var input = content == null ? (nestedContent === undefined ? src : nestedContent) : content;
+                var fragment = (content != null || nestedContent !== undefined) && isMarkup(input);
+                var response = java.__getRule(String(rule == null ? '' : rule), input,
                   mode, Boolean(isUrl), Boolean(fragment), unescape !== false);
                 if (response.error) throw new Error(response.error);
                 return response.value;
@@ -1103,25 +1141,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 Object.defineProperties(values, {
                   get: {value: function (index) { return this[index]; }},
                   size: {value: function () { return this.length; }},
+                  first: {value: function () { return this.length ? this[0] : null; }},
+                  last: {value: function () { return this.length ? this[this.length - 1] : null; }},
                   isEmpty: {value: function () { return this.length === 0; }}
                 });
                 return values;
               }
-              function elementOf(value) {
-                if (Array.isArray(value)) return listOf(value.map(elementOf));
-                if (typeof value !== 'string' || !/^\\s*</.test(value)) return value;
-                // HTML fragments come from the real HTML parser. Keep them
-                // usable as explicit content for subsequent nested rules.
-                return {
-                  __legadoHTML: value,
-                  toString: function () { return this.__legadoHTML; },
-                  outerHtml: function () { return this.__legadoHTML; },
-                  text: function () { return extractRule('@CSS:@text', this, 'string', false); },
-                  ownText: function () { return extractRule('@CSS:@ownText', this, 'string', false); },
-                  attr: function (name) { return extractRule('@CSS:@' + String(name), this, 'string', false); },
-                  select: function (rule) { return elementOf(extractRule('@CSS:' + rule, this, 'elements', false)); }
-                };
-              }
+              \(Self.scriptDOMBootstrap)
               java.getString = function (rule, content, isUrl) {
                 if (arguments.length === 2 && typeof content === 'boolean') return extractRule(rule, null, 'string', false, content);
                 return extractRule(rule, content, 'string', isUrl);
@@ -1871,6 +1897,64 @@ public struct JavaScriptRuleEvaluator: Sendable {
         })
     }
 
+    // Each evaluation creates a new JSContext. Return primitive strings across
+    // the bridge so strict equality, JSON output and chained rule inputs agree.
+    private static let scriptDOMBootstrap = #"""
+        const readElements = java.__readElements;
+        delete java.__readElements;
+        const collectionMethods = {};
+        function isMarkup(value) {
+          return typeof value === 'string' && /^\s*<(?:[a-z]|!|\?)/i.test(value);
+        }
+        function elementOf(value) {
+          if (!Array.isArray(value)) return value;
+          listOf(value);
+          if (value.every(isMarkup)) Object.defineProperties(value, collectionMethods);
+          else value.forEach(function (item) { if (Array.isArray(item)) elementOf(item); });
+          return value;
+        }
+        function expose(method, apply) {
+          collectionMethods[method] = { value: apply };
+          // Never change Array.prototype. Primitive HTML can only expose an
+          // accessor via this realm's string prototype. Other strings see
+          // their usual properties, including the native string methods.
+          if (method in String.prototype) return;
+          Object.defineProperty(String.prototype, method, {
+            configurable: true,
+            get() {
+              'use strict';
+              return isMarkup(this) ? apply : undefined;
+            }
+          });
+        }
+        const nodes = ['select', 'children', 'getElementsByClass', 'getElementsByTag'];
+        const single = ['getElementById', 'selectFirst'];
+        const values = ['eachText', 'eachAttr'];
+        const scalar = ['text', 'ownText', 'attr', 'hasAttr', 'absUrl', 'hasClass', 'html', 'outerHtml', 'tagName'];
+        nodes.concat(single, values, scalar).forEach(function (method) {
+          expose(method, function (arg) {
+            'use strict';
+            const markup = Array.isArray(this) ? this : [String(this)];
+            const response = readElements(method, markup, arg == null ? '' : String(arg));
+            if (response.error) throw new Error(response.error);
+            const data = response.value;
+            if (nodes.includes(method)) return elementOf(data);
+            if (single.includes(method)) return data.length ? data[0] : null;
+            if (values.includes(method)) return listOf(data);
+            return data;
+          });
+        });
+        [result, $, src].forEach(function (input) {
+          if (Array.isArray(input) && input.every(isMarkup)) elementOf(input);
+        });
+        java.__parseDocument = function (html) {
+          const markup = String(html == null ? '' : html);
+          const doc = elementOf([isMarkup(markup) ? markup : '<body>' + markup + '</body>']);
+          Object.defineProperty(doc, 'title', {value: function () { return this.select('title').text(); }});
+          return doc;
+        };
+        """#
+
     private static let javaImporterBootstrap = #"""
         (function (global) {
           'use strict';
@@ -2016,7 +2100,12 @@ public struct JavaScriptRuleEvaluator: Sendable {
             parseBase64Binary: function (value) { return __legadoBase64DecodeBytes(NativeString(value)); },
             printHexBinary: function (bytes) { return __legadoHexEncodeBytes(checkedBytes(bytes)); }
           });
+          const Jsoup = javaClass('Jsoup', {parse: java.__parseDocument});
+          delete java.__parseDocument;
+          global.org = Object.freeze({jsoup: Object.freeze({Jsoup: Jsoup})});
+          global.Jsoup = Jsoup;
           var packages = {
+            org: global.org,
             javax: {
               crypto: { Mac: Mac, Cipher: Cipher, spec: { SecretKeySpec: SecretKeySpec, IvParameterSpec: IvParameterSpec } },
               xml: { bind: { DatatypeConverter: DatatypeConverter } }
@@ -2039,7 +2128,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
           global.JavaImporter = Object.freeze(function () {
             var imported = Object.create(null);
             var allowedPackages = [packages.java.lang, packages.java.net, packages.java.util,
-              packages.javax.crypto, packages.javax.crypto.spec, packages.javax.xml.bind, packages.android.util];
+              packages.javax.crypto, packages.javax.crypto.spec, packages.javax.xml.bind, packages.android.util, packages.org.jsoup];
             function addClass(value) {
               if (!value || typeof value.__javaSimpleName !== 'string') throw new TypeError('Unsupported Java class import');
               if (!Object.prototype.hasOwnProperty.call(imported, value.__javaSimpleName)) {

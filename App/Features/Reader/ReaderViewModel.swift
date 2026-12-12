@@ -287,7 +287,12 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var requestedPosition: Int
     @Published private(set) var loadedFromCache = false
     @Published private(set) var hasLoadedCurrentChapter = false {
-        didSet { if !hasLoadedCurrentChapter, !changePreviews.isEmpty { changePreviews = [] } }
+        didSet {
+            // A retry or a new visible scroll chapter can replace the content
+            // without changing chapterLoadGeneration.
+            resetChapterLookup()
+            if !hasLoadedCurrentChapter, !changePreviews.isEmpty { changePreviews = [] }
+        }
     }
     @Published private(set) var previousTitle = ""
     @Published private(set) var previousContent = ""
@@ -427,6 +432,7 @@ final class ReaderViewModel: ObservableObject {
 
     func retryContinuousChapter(index: Int, rules: [ReplaceRule]) async {
         guard chapters.indices.contains(index), !scrollRetries.contains(index) else { return }
+        if currentIndex == index { resetChapterLookup() }
         let revision = scrollRevision
         scrollRetries.insert(index)
         defer { if revision == scrollRevision { scrollRetries.remove(index) } }
@@ -442,6 +448,8 @@ final class ReaderViewModel: ObservableObject {
     func updateContinuousPosition(chapter index: Int) -> Bool {
         guard index != currentIndex,
               let chapter = scrollChapters.first(where: { $0.id == index }) else { return false }
+        // A restored offset belongs to the chapter that was opened, never its neighbors.
+        requestedPosition = 0
         setContinuousChapter(chapter)
         return true
     }
@@ -549,6 +557,81 @@ final class ReaderViewModel: ObservableObject {
         return scrollChapters.first(where: { $0.id == currentIndex })?.error
             ?? diagnostics.first(where: { $0.severity == .error })?.message
             ?? (source != nil && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前书源没有返回正文。" : nil)
+    }
+
+    /// Error placeholders and partial downloads cannot provide a reliable reading offset.
+    var chapterForProgress: BookChapter? {
+        guard hasLoadedCurrentChapter, !isLoading, currentChapterError == nil else { return nil }
+        return currentChapter
+    }
+
+    enum ChapterLookup {
+        case idle
+        case checking(completed: Int, total: Int)
+        indirect case suggested(AvailableBookSource)
+        case notFound, timedOut, cancelled
+    }
+
+    @Published private(set) var chapterLookup: ChapterLookup = .idle
+    private var lookupRevision = 0
+    private var lookupTask: Task<Void, Never>?
+
+    var failedChapterRequest: Int? {
+        guard let source, source.id == book.origin, book.origin != "local",
+              source.bookSourceType == 0 || source.bookSourceType == 2,
+              let chapter = currentChapter, !chapter.isVolume, !chapter.title.isEmpty,
+              !scrollRetries.contains(currentIndex), currentChapterError != nil else { return nil }
+        return lookupRevision
+    }
+
+    func cancelChapterLookup() {
+        guard case .checking = chapterLookup else { return }
+        resetChapterLookup()
+        chapterLookup = .cancelled
+    }
+
+    func resetChapterLookup() {
+        lookupRevision &+= 1
+        lookupTask?.cancel()
+        lookupTask = nil
+        if case .idle = chapterLookup { return }
+        chapterLookup = .idle
+    }
+
+    @discardableResult
+    func startChapterLookup(
+        request: Int, sources: [BookSource], shelfURLs: Set<String> = [], service: BookSourceSwitchService = .init(),
+        timeoutNanoseconds: UInt64 = 25_000_000_000
+    ) -> Task<Void, Never>? {
+        guard request == failedChapterRequest, case .idle = chapterLookup, let source else { return nil }
+        let target = bookForSourceSwitch(position: requestedPosition)
+        chapterLookup = .checking(completed: 0, total: 0)
+        let task = Task { [weak self] in
+            let timeout = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: timeoutNanoseconds) } catch { return }
+                guard !Task.isCancelled, let self, self.failedChapterRequest == request,
+                      case .checking = self.chapterLookup else { return }
+                self.resetChapterLookup()
+                self.chapterLookup = .timedOut
+            }
+            defer { timeout.cancel() }
+            let result = await service.findReadableChapter(
+                for: target, sourceType: source.bookSourceType, sources: sources, shelfURLs: shelfURLs
+            ) {
+                [weak self] checked, total in
+                await self?.updateChapterLookup(request: request, checked: checked, total: total)
+            }
+            guard !Task.isCancelled, let self, self.failedChapterRequest == request else { return }
+            self.lookupTask = nil
+            self.chapterLookup = result.map(ChapterLookup.suggested) ?? .notFound
+        }
+        lookupTask = task
+        return task
+    }
+
+    private func updateChapterLookup(request: Int, checked: Int, total: Int) {
+        guard !Task.isCancelled, request == failedChapterRequest else { return }
+        chapterLookup = .checking(completed: checked, total: total)
     }
 
     func bookForSourceSwitch(position: Int) -> Book {
@@ -1133,6 +1216,7 @@ final class ReaderViewModel: ObservableObject {
     }
 
     func stopBackgroundReading() {
+        resetChapterLookup()
         if let directoryUpdateTask {
             directoryUpdateTask.cancel()
             self.directoryUpdateTask = nil
