@@ -686,9 +686,110 @@ final class ReaderPagingGeometryTests: XCTestCase {
         (view as? UITextView) ?? view.subviews.lazy.compactMap(findTextView).first
     }
 
+    func testTitleTopSpacingShiftsHeadingDownInPagedAndScrollLayouts() throws {
+        let content = "正文第一段内容，用于验证标题上间距在首段时是否生效。"
+        let title = "第一章 标题上间距"
+
+        func pagedHeadingMetrics(spacing: Double) throws -> (baselineY: CGFloat, bodyMinY: CGFloat) {
+            let reader = pagedReader(text: content, title: title, animation: 0, fontSize: 20, titleTopSpacing: spacing)
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 800))
+            let host = UIHostingController(rootView: reader)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.layoutIfNeeded()
+            defer { window.isHidden = true }
+            let view = try XCTUnwrap(findTextView(host.view))
+            view.layoutManager.ensureLayout(for: view.textContainer)
+            let text = view.attributedText.string as NSString
+            let titleRange = text.range(of: title)
+            let bodyRange = text.range(of: "正文第一段")
+            XCTAssertEqual(titleRange.location, 0)
+            XCTAssertNotEqual(bodyRange.location, NSNotFound)
+            let titleGlyph = view.layoutManager.glyphIndexForCharacter(at: titleRange.location)
+            let bodyGlyph = view.layoutManager.glyphIndexForCharacter(at: bodyRange.location)
+            let baselineY = view.layoutManager.lineFragmentRect(forGlyphAt: titleGlyph, effectiveRange: nil).minY
+                + view.layoutManager.location(forGlyphAt: titleGlyph).y
+            let bodyMinY = view.layoutManager.lineFragmentRect(forGlyphAt: bodyGlyph, effectiveRange: nil).minY
+            return (baselineY, bodyMinY)
+        }
+
+        let pagedZero = try pagedHeadingMetrics(spacing: 0)
+        let pagedSpaced = try pagedHeadingMetrics(spacing: 36)
+        XCTAssertEqual(pagedSpaced.baselineY - pagedZero.baselineY, 36, accuracy: 1, "titleTopSpacing must shift the chapter title baseline downward in paged mode (#44)")
+        XCTAssertEqual(pagedSpaced.bodyMinY - pagedZero.bodyMinY, 36, accuracy: 1, "titleTopSpacing must push following body lines down in paged mode (#44)")
+
+        func scrollHeadingMetrics(spacing: Double) throws -> (baselineY: CGFloat, bodyMinY: CGFloat) {
+            let config = pagedReader(text: content, title: title, animation: 3, fontSize: 20, titleTopSpacing: spacing)
+            let chapter = ReaderScrollChapter(id: 0, title: title, content: content)
+            let layout = ReaderScrollChapterLayout(chapter: chapter, configuration: config, width: 350)
+            layout.manager.ensureLayout(for: layout.container)
+            let text = layout.storage.string as NSString
+            let titleRange = text.range(of: title)
+            let bodyRange = text.range(of: "正文第一段")
+            XCTAssertEqual(titleRange.location, 0)
+            XCTAssertNotEqual(bodyRange.location, NSNotFound)
+            let titleGlyph = layout.manager.glyphIndexForCharacter(at: titleRange.location)
+            let bodyGlyph = layout.manager.glyphIndexForCharacter(at: bodyRange.location)
+            let baselineY = layout.manager.lineFragmentRect(forGlyphAt: titleGlyph, effectiveRange: nil).minY
+                + layout.manager.location(forGlyphAt: titleGlyph).y
+            let bodyMinY = layout.manager.lineFragmentRect(forGlyphAt: bodyGlyph, effectiveRange: nil).minY
+            return (baselineY, bodyMinY)
+        }
+
+        let scrollZero = try scrollHeadingMetrics(spacing: 0)
+        let scrollSpaced = try scrollHeadingMetrics(spacing: 36)
+        XCTAssertEqual(scrollSpaced.baselineY - scrollZero.baselineY, 36, accuracy: 1, "titleTopSpacing must shift the chapter title baseline downward in continuous scroll mode (#44)")
+        XCTAssertEqual(scrollSpaced.bodyMinY - scrollZero.bodyMinY, 36, accuracy: 1, "titleTopSpacing must push following body lines down in continuous scroll mode (#44)")
+    }
+
+    func testPageTurnDefersPageCallbacksDuringOverlayAndFlushesOnCompletion() async throws {
+        let text = String(repeating: "横滑翻页时应避免在动画中途触发整个阅读页状态重绘。\n", count: 160)
+        var currentPage = 1
+        var totalPages = 1
+        var position = 0
+        var pageChangeCount = 0
+        let flushed = expectation(description: "Deferred page turn callback flushed after cancelTurn")
+        let reader = pagedReader(
+            text: text,
+            title: "流畅翻页",
+            animation: 0,
+            currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+            totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }),
+            position: Binding(get: { position }, set: { position = $0 }),
+            onPageChanged: {
+                pageChangeCount += 1
+                if pageChangeCount == 1 { flushed.fulfill() }
+            }
+        )
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 850))
+        let host = UIHostingController(rootView: reader)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        defer { window.isHidden = true }
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        coordinator.scroll(to: 0, in: view)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        pageChangeCount = 0
+
+        coordinator.turnPage(1)
+        XCTAssertNotNil(findPageTurnView(in: window))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(pageChangeCount, 0)
+
+        coordinator.cancelTurn()
+        await fulfillment(of: [flushed], timeout: 2)
+        XCTAssertEqual(pageChangeCount, 1)
+        XCTAssertEqual(currentPage, 2)
+        XCTAssertGreaterThan(position, 0)
+    }
+
     private func pagedReader(text: String, title: String, animation: Int = 4,
                              fontSize: Double = 32, lineSpacing: Double = 8, paragraphSpacing: Double = 12,
                              paddingLeft: Double = 18, paddingRight: Double = 18,
+                             titleTopSpacing: Double = 16,
                              isSelectable: Bool = false,
                              ranges: Binding<[NSRange]> = .constant([]),
                              currentPage: Binding<Int> = .constant(1),
@@ -702,7 +803,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             fontSize: fontSize, fontPath: "", letterSpacing: 0, lineSpacing: lineSpacing, paragraphSpacing: paragraphSpacing,
             paragraphIndent: "　　", paddingLeft: paddingLeft, paddingRight: paddingRight, paddingTop: 16, paddingBottom: 16,
             headerInset: 0, footerInset: 0, fontWeight: 0, titleMode: 0, titleSize: 4,
-            titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: isSelectable,
+            titleTopSpacing: titleTopSpacing, titleBottomSpacing: 24, underlineMode: 0, isSelectable: isSelectable,
             fullJustify: true, pageAnimation: animation, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
             backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
             renderRevision: 0, readerPosition: position, pageRanges: ranges,
@@ -1584,6 +1685,200 @@ extension ReaderInlineInteractionTests {
         let reply = try await job.value
         XCTAssertTrue(reply.value.stringValue.contains("account-ready"))
         XCTAssertFalse(session.isPresenting)
+    }
+
+    func testScriptToastDoesNotBlockStartBrowserAwait() async throws {
+        let session = SourceInteractionSession()
+        let source = BookSource(bookSourceUrl: "https://reader.invalid", bookSourceName: "验证码弹窗测试")
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = UIHostingController(rootView: Text("登录").sourceInteraction(session, source: source))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        host.view.layoutIfNeeded()
+        await Task.yield()
+        let page = Data("<html><body>captcha-page</body></html>".utf8).base64EncodedString()
+        let job = Task {
+            try await session.evaluator.evaluateAsync(
+                script: "java.toast('获取验证码中'); java.startBrowserAwait(result, '登录验证').body()",
+                result: .string("data:text/html;base64," + page),
+                executionContext: .init(source: source)
+            )
+        }
+        defer { job.cancel() }
+        func browser(in controller: UIViewController) -> UINavigationController? {
+            if let nav = controller as? UINavigationController, nav.topViewController?.view is WKWebView { return nav }
+            return controller.children.lazy.compactMap(browser(in:)).first
+        }
+        var presented: UINavigationController?
+        for _ in 0..<120 {
+            if let sheet = host.presentedViewController, let nav = browser(in: sheet),
+               let web = nav.topViewController?.view as? WKWebView,
+               (try? await web.evaluateJavaScript("document.body.textContent") as? String) == "captcha-page" {
+                presented = nav
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let nav = try XCTUnwrap(presented, "java.toast before java.startBrowserAwait must not block sheet presentation (#45)")
+        let done = try XCTUnwrap(nav.topViewController?.navigationItem.rightBarButtonItem)
+        let selector = try XCTUnwrap(done.action)
+        XCTAssertTrue(UIApplication.shared.sendAction(selector, to: done.target, from: done, for: nil))
+        let reply = try await job.value
+        XCTAssertTrue(reply.value.stringValue.contains("captcha-page"))
+        XCTAssertFalse(session.isPresenting)
+    }
+
+    func testScriptToastAndVerificationCodeSheetResolvesEnteredCode() async throws {
+        let session = SourceInteractionSession()
+        let source = BookSource(bookSourceUrl: "https://captcha.invalid", bookSourceName: "图形验证码测试")
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = UIHostingController(rootView: Text("登录").sourceInteraction(session, source: source))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        host.view.layoutIfNeeded()
+        await Task.yield()
+
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 32)).pngData { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 80, height: 32))
+        }
+        let dataURL = "data:image/png;base64," + png.base64EncodedString()
+        let job = Task {
+            try await session.evaluator.evaluateAsync(
+                script: "java.toast('获取验证码中'); java.getVerificationCode(result)",
+                result: .string(dataURL),
+                executionContext: .init(source: source)
+            )
+        }
+        defer { job.cancel() }
+
+        func findTextField(in view: UIView) -> UITextField? {
+            if let field = view as? UITextField { return field }
+            return view.subviews.lazy.compactMap(findTextField(in:)).first
+        }
+        func findImageView(in view: UIView) -> UIImageView? {
+            if let imageView = view as? UIImageView, imageView.image != nil { return imageView }
+            return view.subviews.lazy.compactMap(findImageView(in:)).first
+        }
+
+        var field: UITextField?
+        var decodedImage = false
+        for _ in 0..<120 {
+            if let sheetView = host.presentedViewController?.view {
+                sheetView.layoutIfNeeded()
+                field = findTextField(in: sheetView)
+                decodedImage = findImageView(in: sheetView) != nil
+                if field != nil && decodedImage { break }
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let input = try XCTUnwrap(field, "SourceVerificationCodeSheet text field should present after java.toast (#45)")
+        XCTAssertTrue(decodedImage, "Captcha data URL image should decode and render")
+        input.becomeFirstResponder()
+        input.text = "7391"
+        input.sendActions(for: .editingChanged)
+        NotificationCenter.default.post(name: UITextField.textDidChangeNotification, object: input)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // Trigger SwiftUI .onSubmit via editingDidEndOnExit / delegate, or tap the 确定 toolbar button.
+        input.sendActions(for: .editingDidEndOnExit)
+        _ = input.delegate?.textFieldShouldReturn?(input)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        if session.isPresenting, let presented = host.presentedViewController {
+            func findNavigationController(in controller: UIViewController) -> UINavigationController? {
+                if let nav = controller as? UINavigationController { return nav }
+                return controller.children.lazy.compactMap(findNavigationController(in:)).first
+            }
+            func findButton(titled title: String, in view: UIView) -> UIButton? {
+                if let button = view as? UIButton,
+                   button.currentTitle == title || button.titleLabel?.text == title || button.accessibilityLabel == title {
+                    return button
+                }
+                return view.subviews.lazy.compactMap { findButton(titled: title, in: $0) }.first
+            }
+            if let button = findButton(titled: "确定", in: presented.view) {
+                button.sendActions(for: .touchUpInside)
+            } else if let done = findNavigationController(in: presented)?.topViewController?.navigationItem.rightBarButtonItem,
+                      let action = done.action {
+                _ = UIApplication.shared.sendAction(action, to: done.target, from: done, for: nil)
+            }
+        }
+
+        var settled = false
+        for _ in 0..<80 {
+            if !session.isPresenting { settled = true; break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(settled, "Verification code sheet should dismiss after submission")
+        guard settled else { return }
+        let reply = try await job.value
+        XCTAssertEqual(reply.value.stringValue, "7391")
+        XCTAssertFalse(session.isPresenting)
+    }
+
+    func testSourceCredentialsFormSkipsInitialFieldActionAndSupportsResultMap() async throws {
+        let sourceID = "https://\(UUID().uuidString.lowercased()).invalid"
+        let sourceJSON = """
+        {
+          "bookSourceUrl": "\(sourceID)",
+          "bookSourceName": "表单登录测试",
+          "loginUi": [
+            {"name": "账号", "type": "text", "default": "demo", "action": "onFieldChange()"}
+          ],
+          "loginUrl": "@js:function onFieldChange(){ source.setVariable('yes'); var user = result.get('账号'); result.put('tag', 'ok'); source.putLoginHeader(JSON.stringify({'X-User': user + '-' + result.get('tag')})); }"
+        }
+        """
+        let source = try JSONDecoder().decode(BookSource.self, from: Data(sourceJSON.utf8))
+        let store = BookSourceRuntimeStore.shared
+        defer {
+            store.put(sourceID: source.id, key: "sourceVariable", value: "")
+            store.put(sourceID: source.id, key: "loginHeader", value: "")
+            store.put(sourceID: source.id, key: "loginInfo", value: "")
+        }
+
+        let form = ReadingNavigationStack {
+            SourceCredentialsForm(source: source) { _ in }
+        }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = UIHostingController(rootView: form)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        host.view.layoutIfNeeded()
+
+        func findTextField(in view: UIView) -> UITextField? {
+            if let field = view as? UITextField { return field }
+            return view.subviews.lazy.compactMap(findTextField(in:)).first
+        }
+
+        var loadedField: UITextField?
+        for _ in 0..<80 {
+            host.view.layoutIfNeeded()
+            if let field = findTextField(in: host.view), field.text == "demo" {
+                loadedField = field
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let field = try XCTUnwrap(loadedField, "Form text field should populate default value")
+        // Initial default population must NOT trigger the 600ms debounced field action.
+        try await Task.sleep(nanoseconds: 750_000_000)
+        XCTAssertEqual(store.get(sourceID: source.id, key: "sourceVariable"), "")
+
+        // User edit triggers field action with Rhino result.get/put compatibility.
+        field.becomeFirstResponder()
+        field.text = "alice"
+        field.sendActions(for: .editingChanged)
+        NotificationCenter.default.post(name: UITextField.textDidChangeNotification, object: field)
+        for _ in 0..<80 {
+            if !store.get(sourceID: source.id, key: "loginHeader").isEmpty { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(store.get(sourceID: source.id, key: "sourceVariable"), "yes")
+        XCTAssertTrue(store.get(sourceID: source.id, key: "loginHeader").contains("alice-ok"))
     }
 }
 

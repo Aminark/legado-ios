@@ -230,7 +230,7 @@ struct SourceBatchTestView: View {
             }
         }
         .sheet(isPresented: $showsDeepCheck) {
-            SourceDeepCheckView(sources: includesDisabled ? library.sources : library.sources.filter(\.enabled), keyword: keyword)
+            SourceDeepCheckView(includesDisabled: includesDisabled, keyword: keyword)
         }
         .navigationTitle("书源测试")
         .navigationBarTitleDisplayMode(.inline)
@@ -344,35 +344,80 @@ private struct SourceBatchTestRow: View, Equatable {
 }
 
 private struct SourceDeepCheckView: View {
-    let sources: [BookSource]
+    let includesDisabled: Bool
     let keyword: String
+    @EnvironmentObject private var library: SourceLibraryModel
     @Environment(\.dismiss) private var dismiss
     @State private var selection = Set<String>()
     @State private var filter = ""
     @State private var reports: [String: BookSourceDebugReport] = [:]
     @State private var run: Task<Void, Never>?
     @State private var current: String?
+    @State private var confirmsDelete = false
+
+    private var sources: [BookSource] {
+        includesDisabled ? library.sources : library.sources.filter(\.enabled)
+    }
+
+    private var matches: [BookSource] {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return sources }
+        return sources.filter {
+            $0.bookSourceName.localizedCaseInsensitiveContains(query)
+                || $0.bookSourceGroup?.localizedCaseInsensitiveContains(query) == true
+        }
+    }
+
+    private var allMatchesSelected: Bool {
+        !matches.isEmpty && matches.allSatisfy { selection.contains($0.id) }
+    }
+
+    private var failedIDs: Set<String> {
+        let liveIDs = Set(sources.map(\.id))
+        return Set(reports.compactMap { id, report in
+            !report.passed && liveIDs.contains(id) ? id : nil
+        })
+    }
 
     var body: some View {
+        let visible = matches
         ReadingNavigationStack {
             List {
-                let matches = filter.isEmpty ? sources : sources.filter {
-                    $0.bookSourceName.localizedCaseInsensitiveContains(filter) || $0.bookSourceGroup?.localizedCaseInsensitiveContains(filter) == true
-                }
-                ForEach(matches) { source in
-                    Button {
-                        if !selection.insert(source.id).inserted { selection.remove(source.id) }
-                    } label: {
+                if !reports.isEmpty || run != nil {
+                    Section {
                         HStack {
-                            Image(systemName: selection.contains(source.id) ? "checkmark.circle.fill" : "circle")
-                            Text(source.bookSourceName)
+                            Text("已测 \(reports.count) 个")
                             Spacer()
-                            if current == source.id { ProgressView() }
+                            Text("失败 \(failedIDs.count) · 已选 \(selection.count)")
+                                .foregroundStyle(failedIDs.isEmpty ? Color.secondary : Color.red)
                         }
-                    }.disabled(run != nil)
-                    if let report = reports[source.id] {
-                        DisclosureGroup(report.passed ? "已读到样本正文" : "查看诊断") {
-                            ForEach(report.steps) { step in DebugStepCard(step: step) }
+                        .font(.subheadline.monospacedDigit())
+                    }
+                }
+                Section("书源（\(visible.count)）") {
+                    ForEach(visible) { source in
+                        Button {
+                            if !selection.insert(source.id).inserted { selection.remove(source.id) }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: selection.contains(source.id) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selection.contains(source.id) ? ReadingTheme.accent : .secondary)
+                                Text(source.bookSourceName)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if current == source.id {
+                                    ProgressView()
+                                } else if let report = reports[source.id] {
+                                    Image(systemName: report.passed ? "checkmark.seal.fill" : "xmark.circle.fill")
+                                        .foregroundStyle(report.passed ? .green : .red)
+                                }
+                            }
+                        }
+                        .disabled(run != nil)
+                        if let report = reports[source.id] {
+                            DisclosureGroup(report.passed ? "已读到样本正文" : "查看诊断") {
+                                ForEach(report.steps) { step in DebugStepCard(step: step) }
+                            }
                         }
                     }
                 }
@@ -385,6 +430,57 @@ private struct SourceDeepCheckView: View {
                     if run != nil { Button("停止") { stop() } }
                     else { Button("深测（\(selection.count)）") { start() }.disabled(selection.isEmpty) }
                 }
+            }
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: 12) {
+                    Button(allMatchesSelected ? "取消全选" : "全选") {
+                        if allMatchesSelected {
+                            selection.subtract(visible.map(\.id))
+                        } else {
+                            selection.formUnion(visible.map(\.id))
+                        }
+                    }
+                    .disabled(run != nil || visible.isEmpty)
+                    .accessibilityIdentifier("deepCheck.selectAll")
+
+                    if !failedIDs.isEmpty {
+                        Button("选失败（\(failedIDs.count)）") {
+                            selection = failedIDs
+                        }
+                        .disabled(run != nil)
+                        .accessibilityIdentifier("deepCheck.selectFailed")
+                    }
+
+                    Spacer()
+
+                    Button("删除（\(selection.count)）", systemImage: "trash", role: .destructive) {
+                        confirmsDelete = true
+                    }
+                    .disabled(run != nil || selection.isEmpty)
+                    .accessibilityIdentifier("deepCheck.deleteSelected")
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial)
+            }
+            .alert("删除所选书源？", isPresented: $confirmsDelete) {
+                Button("删除", role: .destructive) {
+                    let ids = selection
+                    Task {
+                        await library.remove(sourceIDs: ids)
+                        selection.subtract(ids)
+                        for id in ids { reports.removeValue(forKey: id) }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将从书源库中永久删除已选中的 \(selection.count) 个书源。")
+            }
+            .onChange(of: library.catalogRevision) { _ in
+                let liveIDs = Set(sources.map(\.id))
+                selection.formIntersection(liveIDs)
+                reports = reports.filter { liveIDs.contains($0.key) }
             }
         }.onDisappear { stop() }
     }

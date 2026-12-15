@@ -83,10 +83,21 @@ private final class ReaderFacingPageView: UIView {
 private final class ReaderLayoutTextView: UITextView {
     private var margins = UIEdgeInsets.zero
     private var spreadGap: CGFloat?
+    // Keep all stored properties zero-initialized: UITextView(usingTextLayoutManager:)
+    // can allocate via UIKit's factory path without running non-zero Swift defaults.
+    private var headingSpacingDelegate: ReaderHeadingTopSpacingDelegate?
 
-    func configure(margins: UIEdgeInsets, spreadGap: CGFloat?) {
+    func configure(margins: UIEdgeInsets, spreadGap: CGFloat?, headingTopSpacing: CGFloat? = nil) {
         self.margins = margins
         self.spreadGap = spreadGap
+        if let headingTopSpacing {
+            let delegate = headingSpacingDelegate ?? ReaderHeadingTopSpacingDelegate()
+            headingSpacingDelegate = delegate
+            delegate.topSpacing = headingTopSpacing
+            if layoutManager.delegate !== delegate {
+                layoutManager.delegate = delegate
+            }
+        }
         updateColumnWidth()
     }
 
@@ -222,9 +233,11 @@ struct ReaderTextView: UIViewRepresentable {
         guard viewport.width > 0, viewport.height > 0 else { return [] }
         let view = Self.makeLayoutView()
         view.frame.size = viewport
-        view.configure(margins: textInsets, spreadGap: spreadGap)
+        let typography = ReaderTypography(configuration: self)
+        let startsWithHeading = (titleMode != 2 || isVolume) && !title.isEmpty
+        view.configure(margins: textInsets, spreadGap: spreadGap, headingTopSpacing: startsWithHeading ? typography.titleTopSpacing : 0)
         let rendered = NSMutableAttributedString(string: "")
-        let body = appendCurrentChapter(to: rendered, typography: ReaderTypography(configuration: self), width: columnWidth(viewport.width))
+        let body = appendCurrentChapter(to: rendered, typography: typography, width: columnWidth(viewport.width))
         view.textStorage.setAttributedString(rendered)
         view.layoutIfNeeded()
         let height = max(viewport.height - textInsets.top - textInsets.bottom, 1)
@@ -311,6 +324,7 @@ struct ReaderTextView: UIViewRepresentable {
             || context.coordinator.parent.confinesTurnToReader != confinesTurnToReader {
             context.coordinator.cancelTurn()
             context.coordinator.chapterTurn = nil
+            context.coordinator.invalidatePaperBackdropCache()
         }
         context.coordinator.parent = self
         if holdsDisplayedPage {
@@ -382,8 +396,9 @@ struct ReaderTextView: UIViewRepresentable {
             context.coordinator.continuationSectionStart = nil
             context.coordinator.continuationBodyStart = nil
             if showsPrevious {
-                let previousHeading = displaysTitle ? (previousTitle ?? "") + "\n" : ""
-                rendered.append(NSAttributedString(string: previousHeading, attributes: typography.headingAttributes))
+                if displaysTitle, let previousTitle, !previousTitle.isEmpty {
+                    rendered.append(NSAttributedString(string: previousTitle + "\n", attributes: typography.headingAttributes))
+                }
                 context.coordinator.previousBodyStart = rendered.length
                 rendered.append(NSAttributedString(
                     string: previousText.isEmpty ? String(repeating: "\n", count: 80) : previousText,
@@ -402,18 +417,29 @@ struct ReaderTextView: UIViewRepresentable {
             if showsContinuation {
                 rendered.append(NSAttributedString(string: "\n\n", attributes: bodyAttributes))
                 context.coordinator.continuationSectionStart = rendered.length
-                let continuationHeading = displaysTitle ? (continuationTitle ?? "") + "\n" : ""
-                rendered.append(NSAttributedString(string: continuationHeading, attributes: typography.headingAttributes))
+                if displaysTitle, let continuationTitle, !continuationTitle.isEmpty {
+                    rendered.append(NSAttributedString(string: continuationTitle + "\n", attributes: typography.headingAttributes))
+                }
                 context.coordinator.continuationBodyStart = rendered.length
                 rendered.append(NSAttributedString(
                     string: continuationText.isEmpty ? String(repeating: "\n", count: 80) : continuationText,
                     attributes: bodyAttributes
                 ))
             }
+            let startsWithHeading: Bool
+            if showsPrevious {
+                startsWithHeading = displaysTitle && !(previousTitle?.isEmpty ?? true)
+            } else {
+                startsWithHeading = displaysTitle && !title.isEmpty
+            }
             context.coordinator.isApplyingContent = true
             // Changing the margins rewraps the old text immediately. Apply them
             // after capturing the visible character, together with the new text.
-            (view as? ReaderLayoutTextView)?.configure(margins: textInsets, spreadGap: spreadGap)
+            (view as? ReaderLayoutTextView)?.configure(
+                margins: textInsets,
+                spreadGap: spreadGap,
+                headingTopSpacing: startsWithHeading ? typography.titleTopSpacing : 0
+            )
             view.textStorage.setAttributedString(rendered)
             context.coordinator.isApplyingContent = false
             context.coordinator.scroll(to: position, in: view)
@@ -512,6 +538,9 @@ struct ReaderTextView: UIViewRepresentable {
         private var isFinishingTurn = false
         private var turnDismissLink: CADisplayLink?
         private var turnDismissFrames = 0
+        private var deferredTurnMetrics: (current: Int, total: Int)?
+        private var deferredTurnPosition: (position: Int, pageChanged: Bool)?
+        private var cachedPaperBackdrop: (imageID: ObjectIdentifier, canvasSize: CGSize, paperRect: CGRect, scale: CGFloat, image: UIImage)?
         var chapterTurn: (index: Int, direction: Int, image: UIImage, touchHeight: CGFloat)?
         private var lastReportedPage: Int?
         private var autoPageProgress: CGFloat = 0
@@ -663,10 +692,15 @@ struct ReaderTextView: UIViewRepresentable {
         func invalidate() {
             cancelTurn()
             chapterTurn = nil
+            invalidatePaperBackdropCache()
             layoutGeneration &+= 1
             resetAutoPage()
             displayLink?.invalidate()
             displayLink = nil
+        }
+
+        func invalidatePaperBackdropCache() {
+            cachedPaperBackdrop = nil
         }
 
         func updateAutoRead(isRunning: Bool, isPaused: Bool, secondsPerScreen: Double) {
@@ -1012,6 +1046,11 @@ struct ReaderTextView: UIViewRepresentable {
             pendingPreviousPosition = nil
             pendingContinuationPosition = nil
             guard pageChanged || contentCharacter != parent.readerPosition else { return }
+            if turnView != nil {
+                let mergedPageChanged = (deferredTurnPosition?.pageChanged ?? false) || pageChanged
+                deferredTurnPosition = (contentCharacter, mergedPageChanged)
+                return
+            }
             let generation = layoutGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.layoutGeneration == generation else { return }
@@ -1033,6 +1072,10 @@ struct ReaderTextView: UIViewRepresentable {
             }
             #endif
             guard metrics.current != parent.currentPage || metrics.total != parent.totalPages else { return }
+            if turnView != nil {
+                deferredTurnMetrics = metrics
+                return
+            }
             let generation = layoutGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.layoutGeneration == generation else { return }
@@ -1178,18 +1221,8 @@ struct ReaderTextView: UIViewRepresentable {
             }
             if parent.media.activate(at: local, manager: view.layoutManager, container: view.textContainer) { return }
             if selectionController.tapped(at: point) { return }
-            // UIScrollView changes its bounds origin as content scrolls, and
-            // gesture locations use that content coordinate space. Convert
-            // back to viewport coordinates before dividing the visible screen
-            // into the 3×3 tap grid.
-            let viewportX = point.x - view.bounds.minX
             let viewportY = point.y - view.bounds.minY
-            let column = min(max(Int(viewportX / max(view.bounds.width / 3, 1)), 0), 2)
-            let row = min(max(Int(viewportY / max(view.bounds.height / 3, 1)), 0), 2)
-            let index = row * 3 + column
-            let action = index == 4
-                ? 0
-                : (parent.clickActions.indices.contains(index) ? parent.clickActions[index] : 0)
+            let action = ReaderTapZone.action(at: point, in: view.bounds, clickActions: parent.clickActions)
 
             if parent.pageAnimation == 3, action == 1 || action == 2 {
                 return
@@ -1302,9 +1335,10 @@ struct ReaderTextView: UIViewRepresentable {
                         let previewPages = ReaderTextPage.layout(manager: layout.manager, container: layout.container,
                                                                  height: self.readingViewportHeight(for: view), paired: self.parent.spreadGap != nil)
                         guard let target = direction > 0 ? previewPages.first : previewPages.last else { return }
-                        let image = self.pageImage(target, in: view, manager: layout.manager, left: layout.left)
+                        let currentImage = self.pageImage(pages[index], in: view)
+                        let image = self.pageImage(target, in: view, manager: layout.manager, left: layout.left, chromeSource: currentImage)
                         self.showTurn(in: view, style: style, direction: direction, touchHeight: touchHeight,
-                                      current: self.pageImage(pages[index], in: view), target: image)
+                                      current: currentImage, target: image)
                         self.previewChapter = neighbor
                         self.turnView?.update(progress: -CGFloat(direction) * pan.translation(in: view).x / max(self.turnView?.bounds.width ?? view.bounds.width, 1),
                                               touchHeight: self.canvasTouchHeight((pan.location(in: view).y - view.bounds.minY) / view.bounds.height, in: view))
@@ -1312,8 +1346,10 @@ struct ReaderTextView: UIViewRepresentable {
                 }
                 return
             }
+            let currentImage = pageImage(pages[index], in: view)
+            let targetImage = pageImage(pages[next], in: view, chromeSource: currentImage)
             showTurn(in: view, style: style, direction: direction, touchHeight: touchHeight,
-                     current: pageImage(pages[index], in: view), target: pageImage(pages[next], in: view))
+                     current: currentImage, target: targetImage)
             turnOffset = pages[next].offset
         }
 
@@ -1424,7 +1460,7 @@ struct ReaderTextView: UIViewRepresentable {
                     return
                 }
                 if committedAtStart {
-                    self.dismissTurnAfterRender()
+                    self.dismissTurnAfterRender(frames: 1)
                     return
                 }
                 self.cancelTurn()
@@ -1466,12 +1502,62 @@ struct ReaderTextView: UIViewRepresentable {
             turnTextFrame = nil
             turnOffset = nil
             panDirection = nil
+            flushDeferredTurnUpdates()
+        }
+
+        private func flushDeferredTurnUpdates() {
+            let metrics = deferredTurnMetrics
+            let position = deferredTurnPosition
+            deferredTurnMetrics = nil
+            deferredTurnPosition = nil
+            guard metrics != nil || position != nil else { return }
+            let generation = layoutGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.layoutGeneration == generation else { return }
+                if let metrics {
+                    if self.parent.currentPage != metrics.current { self.parent.currentPage = metrics.current }
+                    if self.parent.totalPages != metrics.total { self.parent.totalPages = metrics.total }
+                }
+                if let position {
+                    if self.parent.readerPosition != position.position {
+                        self.parent.readerPosition = position.position
+                    }
+                    if position.pageChanged { self.parent.onPageChanged() }
+                }
+            }
+        }
+
+        private func scaledPaperBackdrop(
+            image: UIImage,
+            canvasSize: CGSize,
+            paperRect: CGRect,
+            format: UIGraphicsImageRendererFormat
+        ) -> UIImage {
+            let imageID = ObjectIdentifier(image)
+            if let cached = cachedPaperBackdrop,
+               cached.imageID == imageID,
+               cached.canvasSize == canvasSize,
+               cached.paperRect == paperRect,
+               cached.scale == format.scale {
+                return cached.image
+            }
+            let rect = CGRect(origin: .zero, size: canvasSize)
+            let rendered = UIGraphicsImageRenderer(bounds: rect, format: format).image { context in
+                (parent.paperColor ?? parent.backgroundColor).setFill()
+                context.fill(rect)
+                let scale = max(paperRect.width / max(image.size.width, 1), paperRect.height / max(image.size.height, 1))
+                let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                image.draw(in: CGRect(x: paperRect.midX - size.width / 2, y: paperRect.midY - size.height / 2,
+                                      width: size.width, height: size.height))
+            }
+            cachedPaperBackdrop = (imageID, canvasSize, paperRect, format.scale, rendered)
+            return rendered
         }
 
         /// Render the exact TextKit page without scrolling the live document.
         /// A partial or cancelled drag must never publish a new reading position.
         func pageImage(_ page: ReaderTextPage, in view: UITextView, manager: NSLayoutManager? = nil,
-                       left: CGFloat? = nil, fullCanvas: Bool = true) -> UIImage {
+                       left: CGFloat? = nil, fullCanvas: Bool = true, chromeSource: UIImage? = nil) -> UIImage {
             let manager = manager ?? view.layoutManager
             let usesFullCanvas = fullCanvas && !turnsInsideReader
             let canvas = usesFullCanvas ? Self.pageTurnCanvas(for: view) : nil
@@ -1496,27 +1582,44 @@ struct ReaderTextView: UIViewRepresentable {
                 let pixelBudgetScale = sqrt(maximumPixels / max(canvasSize.width * canvasSize.height, 1))
                 format.scale = max(1, min(format.scale, floor(pixelBudgetScale)))
             }
+            let paperRect = !usesFullCanvas ? view.window.map {
+                view.convert($0.bounds, from: $0).offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
+            } ?? rect : rect
+            let paperBackdrop = parent.paperImage.map {
+                scaledPaperBackdrop(image: $0, canvasSize: canvasSize, paperRect: paperRect, format: format)
+            }
             return UIGraphicsImageRenderer(bounds: rect, format: format).image { context in
-                (parent.paperColor ?? parent.backgroundColor).setFill()
-                context.fill(rect)
-                if let image = parent.paperImage {
-                    let paperRect = !usesFullCanvas ? view.window.map {
-                        view.convert($0.bounds, from: $0).offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
-                    } ?? rect : rect
-                    let scale = max(paperRect.width / image.size.width, paperRect.height / image.size.height)
-                    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-                    image.draw(in: CGRect(x: paperRect.midX - size.width / 2, y: paperRect.midY - size.height / 2,
-                                          width: size.width, height: size.height))
-                }
-                if let canvas {
-                    // Keep the existing tips, safe-area background and iPad gutters
-                    // on the moving sheet; only the TextKit page is replaced below.
+                let clippedTextRect = viewRect.intersection(rect)
+                if let chromeSource, canvas != nil, chromeSource.size == canvasSize {
+                    // Reuse the already-captured header/footer/gutter chrome so
+                    // starting a swipe only invokes drawHierarchy once per turn.
+                    chromeSource.draw(in: rect)
                     context.cgContext.saveGState()
-                    context.cgContext.addRect(rect)
-                    context.cgContext.addRect(viewRect.intersection(rect))
-                    context.cgContext.clip(using: .evenOdd)
-                    canvas.drawHierarchy(in: rect, afterScreenUpdates: false)
+                    context.cgContext.clip(to: clippedTextRect)
+                    if let paperBackdrop {
+                        paperBackdrop.draw(at: .zero)
+                    } else {
+                        (parent.paperColor ?? parent.backgroundColor).setFill()
+                        context.fill(clippedTextRect)
+                    }
                     context.cgContext.restoreGState()
+                } else {
+                    if let paperBackdrop {
+                        paperBackdrop.draw(at: .zero)
+                    } else {
+                        (parent.paperColor ?? parent.backgroundColor).setFill()
+                        context.fill(rect)
+                    }
+                    if let canvas, !clippedTextRect.equalTo(rect) {
+                        // Keep the existing tips, safe-area background and iPad gutters
+                        // on the moving sheet; only the TextKit page is replaced below.
+                        context.cgContext.saveGState()
+                        context.cgContext.addRect(rect)
+                        context.cgContext.addRect(clippedTextRect)
+                        context.cgContext.clip(using: .evenOdd)
+                        canvas.drawHierarchy(in: rect, afterScreenUpdates: false)
+                        context.cgContext.restoreGState()
+                    }
                 }
                 let cg = context.cgContext
                 // Preserve the upstream TextKit stroke weight after drawing chrome.

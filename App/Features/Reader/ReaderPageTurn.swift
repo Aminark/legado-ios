@@ -70,11 +70,11 @@ final class ReaderPageTurnView: UIView {
         if let touchHeight { self.touchHeight = touchHeight }
         let fraction = direction > 0 ? self.progress : 1 - self.progress
         if let curl, fraction > 0, fraction < 1 {
-            curl.isHidden = false
             // Pulling a lower corner upward (or an upper corner downward)
             // increases the inclination. A horizontal drag near the middle stays straight.
             let inclination = (2 * grabHeight - 1) + (grabHeight - self.touchHeight) * 2.5
             curl.display(fraction: fraction, inclination: inclination)
+            curl.isHidden = false
             return
         }
         curl?.isHidden = true
@@ -100,6 +100,9 @@ final class ReaderPageTurnView: UIView {
         let relativeVelocity = abs(velocity) / max(bounds.width, 1)
         duration = max(0.11, baseDuration * Double(remaining) / max(1, Double(relativeVelocity) * 0.26))
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
+        if #available(iOS 15.0, *) {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        }
         self.link = link
         link.add(to: .main, forMode: .common)
     }
@@ -141,8 +144,30 @@ private final class ReaderPaperCurl: UIView, MTKViewDelegate {
 
     init?(front: UIImage, base: UIImage, paper: UIColor) {
         guard let frontCG = front.cgImage, let baseCG = base.cgImage else { return nil }
-        let image = CIImage(cgImage: frontCG)
-        extent = image.extent
+        let rawFront = CIImage(cgImage: frontCG)
+        let rawBase = CIImage(cgImage: baseCG)
+        let rawExtent = rawFront.extent
+        let maxCurlPixels: CGFloat = 2_500_000
+        let pixelCount = max(rawExtent.width * rawExtent.height, 1)
+        let downscale = pixelCount > maxCurlPixels ? sqrt(maxCurlPixels / pixelCount) : 1
+        let image: CIImage
+        let targetImage: CIImage
+        if downscale < 0.99 {
+            let transform = CGAffineTransform(scaleX: downscale, y: downscale)
+            let scaledExtent = CGRect(
+                x: 0,
+                y: 0,
+                width: max(1, floor(rawExtent.width * downscale)),
+                height: max(1, floor(rawExtent.height * downscale))
+            )
+            extent = scaledExtent
+            image = rawFront.transformed(by: transform).cropped(to: scaledExtent)
+            targetImage = rawBase.transformed(by: transform).cropped(to: scaledExtent)
+        } else {
+            extent = rawExtent
+            image = rawFront
+            targetImage = rawBase
+        }
         if let device = Self.device, Self.queue != nil {
             let surface = MTKView(frame: CGRect(origin: .zero, size: front.size), device: device)
             surface.isOpaque = true
@@ -152,7 +177,7 @@ private final class ReaderPaperCurl: UIView, MTKViewDelegate {
             surface.autoResizeDrawable = false
             surface.drawableSize = extent.size
             surface.isUserInteractionEnabled = false
-            (surface.layer as? CAMetalLayer)?.presentsWithTransaction = true
+            (surface.layer as? CAMetalLayer)?.presentsWithTransaction = false
             self.surface = surface
         } else {
             surface = nil
@@ -160,7 +185,7 @@ private final class ReaderPaperCurl: UIView, MTKViewDelegate {
         super.init(frame: CGRect(origin: .zero, size: front.size))
         isOpaque = true
         filter.inputImage = image
-        filter.targetImage = CIImage(cgImage: baseCG)
+        filter.targetImage = targetImage
         let tint = CIImage(color: CIColor(color: paper.withAlphaComponent(0.82)))
         let reverse = tint.cropped(to: extent).composited(over: image)
         let reflectedLight = CIImage(color: CIColor(red: 1, green: 0.98, blue: 0.94, alpha: 0.085))

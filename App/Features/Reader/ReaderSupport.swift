@@ -54,6 +54,7 @@ struct ReaderChapterCommentsView: View {
         }
         .readingPresentationDetents([.medium, .large])
         .readingPresentationDragIndicator()
+        .readerSheetAllowsInlineScrolling()
         .sheet(isPresented: $showsSourcePage) {
             if case .page(let url) = state {
                 ReadingWebBrowser(url: url, close: { showsSourcePage = false })
@@ -643,10 +644,16 @@ struct ReaderStyleCard<Content: View>: View {
             VStack(spacing: 0) {
                 content
             }
-            .background(
-                ReaderChromePalette.cardBackground(isEInk: isEInk),
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-            )
+            .background {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(ReaderChromePalette.cardBackground(isEInk: isEInk))
+                    .shadow(
+                        color: isEInk ? .clear : Color.black.opacity(0.03),
+                        radius: 8,
+                        x: 0,
+                        y: 2
+                    )
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .strokeBorder(
@@ -654,12 +661,6 @@ struct ReaderStyleCard<Content: View>: View {
                         lineWidth: isEInk ? 0.75 : 0.5
                     )
             }
-            .shadow(
-                color: isEInk ? .clear : Color.black.opacity(0.03),
-                radius: 10,
-                x: 0,
-                y: 3
-            )
         }
     }
 }
@@ -720,10 +721,16 @@ struct ReaderStyleCollapsibleCard<Content: View>: View {
                 }
             }
         }
-        .background(
-            ReaderChromePalette.cardBackground(isEInk: isEInk),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
+        .background {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(ReaderChromePalette.cardBackground(isEInk: isEInk))
+                .shadow(
+                    color: isEInk ? .clear : Color.black.opacity(0.03),
+                    radius: 8,
+                    x: 0,
+                    y: 2
+                )
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(
@@ -731,12 +738,6 @@ struct ReaderStyleCollapsibleCard<Content: View>: View {
                     lineWidth: isEInk ? 0.75 : 0.5
                 )
         }
-        .shadow(
-            color: isEInk ? .clear : Color.black.opacity(0.03),
-            radius: 10,
-            x: 0,
-            y: 3
-        )
     }
 }
 
@@ -856,6 +857,12 @@ struct ReaderStylePresetSwatch: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 13, style: .continuous)
                         .fill(bg)
+                        .shadow(
+                            color: isEInk ? .clear : Color.black.opacity(isSelected ? 0.12 : 0.05),
+                            radius: isSelected ? 5 : 2.5,
+                            x: 0,
+                            y: 1.5
+                        )
                         .frame(width: 56, height: 68)
                         .overlay {
                             VStack(spacing: 5) {
@@ -876,12 +883,6 @@ struct ReaderStylePresetSwatch: View {
                             RoundedRectangle(cornerRadius: 13, style: .continuous)
                                 .strokeBorder(fg.opacity(isSelected ? 0.25 : 0.14), lineWidth: 0.75)
                         }
-                        .shadow(
-                            color: isEInk ? .clear : Color.black.opacity(isSelected ? 0.12 : 0.05),
-                            radius: isSelected ? 6 : 3,
-                            x: 0,
-                            y: 2
-                        )
                         .overlay(alignment: .topTrailing) {
                             if isSelected {
                                 Image(systemName: "checkmark")
@@ -983,15 +984,9 @@ private struct ReaderSheetScrollEnabler: UIViewControllerRepresentable {
         }
 
         func configureSheet() {
-            var current: UIViewController? = self
-            while let candidate = current {
-                if let sheet = candidate.presentationController as? UISheetPresentationController {
-                    if sheet.prefersScrollingExpandsWhenScrolledToEdge {
-                        sheet.prefersScrollingExpandsWhenScrolledToEdge = false
-                    }
-                    break
-                }
-                current = candidate.parent
+            guard let (_, sheet) = enclosingSheetPresentation() else { return }
+            if sheet.prefersScrollingExpandsWhenScrolledToEdge {
+                sheet.prefersScrollingExpandsWhenScrolledToEdge = false
             }
         }
     }
@@ -1323,5 +1318,129 @@ extension GeometryProxy {
         }
         #endif
         return nil
+    }
+}
+
+enum ReaderTapZone {
+    static let defaultActions = [2, 2, 1, 2, 0, 1, 2, 1, 1]
+    static let labels = ["左上", "上中", "右上", "左中", "中央", "右中", "左下", "下中", "右下"]
+
+    static let allChoices: [(Int, String)] = [
+        (-1, "无动作"), (0, "菜单"), (1, "下一页"), (2, "上一页"),
+        (3, "下一章"), (4, "上一章"), (5, "朗读上一段"), (6, "朗读下一段"),
+        (7, "添加书签"), (8, "编辑正文"), (9, "替换(启用/禁用)"), (10, "目录"),
+        (11, "搜索正文"), (13, "暂停/继续朗读")
+    ]
+
+    static let epubChoices: [(Int, String)] = [
+        (-1, "无动作"), (0, "菜单"), (1, "下一页"), (2, "上一页"),
+        (3, "下一章"), (4, "上一章"), (7, "添加书签"), (10, "目录")
+    ]
+
+    static func normalized(_ raw: Int) -> Int {
+        // Keep persisted action IDs stable; the removed sync action becomes a no-op.
+        raw == 12 ? -1 : raw
+    }
+
+    static func action(at point: CGPoint, in bounds: CGRect, clickActions: [Int]) -> Int {
+        guard bounds.width > 0, bounds.height > 0 else { return 0 }
+        let viewportX = point.x - bounds.minX
+        let viewportY = point.y - bounds.minY
+        let column = min(max(Int(viewportX / max(bounds.width / 3, 1)), 0), 2)
+        let row = min(max(Int(viewportY / max(bounds.height / 3, 1)), 0), 2)
+        let index = row * 3 + column
+        if index == 4 { return 0 }
+        return clickActions.indices.contains(index) ? normalized(clickActions[index]) : 0
+    }
+}
+
+struct ReaderClickActionsGrid: View {
+    var choices: [(Int, String)] = ReaderTapZone.allChoices
+
+    @AppStorage("clickActionTopLeft") private var clickActionTL = 2
+    @AppStorage("clickActionTopCenter") private var clickActionTC = 2
+    @AppStorage("clickActionTopRight") private var clickActionTR = 1
+    @AppStorage("clickActionMiddleLeft") private var clickActionML = 2
+    @AppStorage("clickActionMiddleRight") private var clickActionMR = 1
+    @AppStorage("clickActionBottomLeft") private var clickActionBL = 2
+    @AppStorage("clickActionBottomCenter") private var clickActionBC = 1
+    @AppStorage("clickActionBottomRight") private var clickActionBR = 1
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ForEach(0..<3, id: \.self) { row in
+                HStack(spacing: 8) {
+                    ForEach(0..<3, id: \.self) { column in
+                        let index = row * 3 + column
+                        VStack(spacing: 8) {
+                            Text(ReaderTapZone.labels[index])
+                                .font(.caption).foregroundStyle(.secondary)
+                            if index == 4 {
+                                Text("固定：菜单")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(ReadingTheme.accent)
+                                    .frame(maxWidth: .infinity, minHeight: 32)
+                            } else {
+                                let selection = binding(at: index)
+                                Picker("动作", selection: selection) {
+                                    ForEach(choicesIncluding(selection.wrappedValue), id: \.0) { action in
+                                        Text(action.1).tag(action.0)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(6)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+        }
+        .padding(10)
+    }
+
+    private func choicesIncluding(_ selected: Int) -> [(Int, String)] {
+        if choices.contains(where: { $0.0 == selected }) { return choices }
+        if let fallback = ReaderTapZone.allChoices.first(where: { $0.0 == selected }) {
+            return choices + [fallback]
+        }
+        return choices
+    }
+
+    private func binding(at index: Int) -> Binding<Int> {
+        let storage: Binding<Int> = switch index {
+        case 0: $clickActionTL
+        case 1: $clickActionTC
+        case 2: $clickActionTR
+        case 3: $clickActionML
+        case 5: $clickActionMR
+        case 6: $clickActionBL
+        case 7: $clickActionBC
+        default: $clickActionBR
+        }
+        return Binding(
+            get: { ReaderTapZone.normalized(storage.wrappedValue) },
+            set: { storage.wrappedValue = $0 }
+        )
+    }
+}
+
+struct ReaderClickActionsSheet: View {
+    var choices: [(Int, String)] = ReaderTapZone.allChoices
+    let onDone: () -> Void
+
+    var body: some View {
+        ReadingNavigationStack {
+            ReaderClickActionsGrid(choices: choices)
+                .navigationTitle("点击区域设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成", action: onDone)
+                    }
+                }
+        }
     }
 }

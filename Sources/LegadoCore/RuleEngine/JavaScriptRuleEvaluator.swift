@@ -319,8 +319,13 @@ private final class BlockingRequestSignal<Value: Sendable>: @unchecked Sendable 
 /// Installed only while a user is interacting with a source.
 public protocol SourceScriptInteraction: Sendable {
     func browse(_ address: String, title: String, waitsForDismissal: Bool) -> [String: String]
+    func requestVerificationCode(_ imageURL: String) -> String
     func showMessage(_ message: String)
     func refreshDiscovery()
+}
+
+public extension SourceScriptInteraction {
+    func requestVerificationCode(_ imageURL: String) -> String { "" }
 }
 
 private final class ScriptMemoryValues: @unchecked Sendable {
@@ -1090,6 +1095,25 @@ public struct JavaScriptRuleEvaluator: Sendable {
         java?.setObject(ajaxAll, forKeyedSubscript: "ajaxAll" as NSString)
         java?.setObject(connect, forKeyedSubscript: "connect" as NSString)
         java?.setObject(directRequest, forKeyedSubscript: "__directRequest" as NSString)
+        let webViewBlock: @convention(block) (Any?, Any?, Any?, Any?) -> String = { htmlValue, urlValue, jsValue, regexValue in
+            do {
+                let current = try currentContext()
+                let htmlText = (htmlValue == nil || htmlValue is NSNull) ? nil : Self.stringify(htmlValue)
+                let urlText = (urlValue == nil || urlValue is NSNull) ? "" : Self.stringify(urlValue)
+                let jsText = (jsValue == nil || jsValue is NSNull) ? nil : Self.stringify(jsValue)
+                let regexText = (regexValue == nil || regexValue is NSNull) ? nil : Self.stringify(regexValue)
+                return try self.loadJavaScriptWebViewScript(
+                    html: htmlText,
+                    rawURL: urlText,
+                    js: jsText,
+                    sourceRegex: regexText,
+                    executionContext: current
+                )
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        java?.setObject(webViewBlock, forKeyedSubscript: "__webView" as NSString)
         if let explore = executionContext.explore, explore.mode == .action {
             let message: @convention(block) (String) -> Void = { explore.showMessage($0) }
             let refresh: @convention(block) () -> Void = { explore.refresh() }
@@ -1100,9 +1124,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
             let browse: @convention(block) (String, String, Bool) -> [String: String] = { address, title, waits in
                 interaction.browse(address, title: title, waitsForDismissal: waits)
             }
+            let verifyCode: @convention(block) (String) -> String = { imageURL in
+                interaction.requestVerificationCode(imageURL)
+            }
             let message: @convention(block) (String) -> Void = { interaction.showMessage($0) }
             let refresh: @convention(block) () -> Void = { interaction.refreshDiscovery() }
             java?.setObject(browse, forKeyedSubscript: "__browse" as NSString)
+            java?.setObject(verifyCode, forKeyedSubscript: "__verifyCode" as NSString)
             java?.setObject(message, forKeyedSubscript: "toast" as NSString)
             java?.setObject(message, forKeyedSubscript: "longToast" as NSString)
             java?.setObject(refresh, forKeyedSubscript: "refreshExplore" as NSString)
@@ -1133,6 +1161,20 @@ public struct JavaScriptRuleEvaluator: Sendable {
                                      urlText: page.url || '', headers: JSON.parse(page.headers || '{}')});
                 };
               }
+              if (java.__verifyCode) {
+                java.getVerificationCode = function (imageUrl) {
+                  return String(java.__verifyCode(String(imageUrl == null ? '' : imageUrl)) || '');
+                };
+              }
+              java.webView = function (html, url, js) {
+                return java.__webView(html == null ? null : String(html), url == null ? '' : String(url), js == null ? null : String(js), null);
+              };
+              java.webViewGetSource = function (html, url, js, sourceRegex) {
+                return java.__webView(html == null ? null : String(html), url == null ? '' : String(url), js == null ? null : String(js), sourceRegex == null ? null : String(sourceRegex));
+              };
+              java.webViewGetOverrideUrl = function (html, url, js, overrideUrlRegex) {
+                return java.__webView(html == null ? null : String(html), url == null ? '' : String(url), js == null ? null : String(js), overrideUrlRegex == null ? null : String(overrideUrlRegex));
+              };
               java.deviceID = java.androidId;
               java.get = function (url, headers, timeout) {
                 var target = String(url);
@@ -1304,14 +1346,17 @@ public struct JavaScriptRuleEvaluator: Sendable {
         if let maxBytes = executionContext.maximumResponseBytes {
             prepared.maximumResponseBytes = prepared.maximumResponseBytes.map { min($0, maxBytes) } ?? maxBytes
         }
-        if prepared.useWebView {
-            throw RuleEngineError.unsupportedRule(rule: rawURL, feature: "JS 内 WKWebView 请求")
-        }
         let milliseconds = Self.number(timeoutValue)
         let defaultTimeout = executionContext.requestTimeout
             ?? min(max(Double(source?.respondTime ?? 30_000) / 1_000, 5), 180)
         let rawTimeout = milliseconds.map { min(max($0 / 1_000, 1), 180) } ?? defaultTimeout
         let timeout = executionContext.requestTimeout.map { min(rawTimeout, max($0, 1)) } ?? rawTimeout
+        if prepared.useWebView {
+            var response = try executeWebViewSynchronously(prepared, timeout: timeout, executionContext: executionContext)
+            response.requestVariables = prepared.variables
+            response.rssArticle = prepared.rssArticle
+            return response
+        }
         var request = prepared.urlRequest(timeout: timeout, handleCookies: source?.enabledCookieJar == true)
         if source?.enabledCookieJar == true {
             let stored = LegadoCookieStore.shared.cookieHeader(for: prepared.url.absoluteString)
@@ -1374,6 +1419,121 @@ public struct JavaScriptRuleEvaluator: Sendable {
             }
         }
         throw lastError
+    }
+
+    private func loadJavaScriptWebViewScript(
+        html: String?,
+        rawURL: String,
+        js: String?,
+        sourceRegex: String?,
+        executionContext: RuleExecutionContext
+    ) throws -> String {
+        try executionContext.checkCancellation()
+        let source = executionContext.source
+        let baseText = executionContext.baseURL.isEmpty ? (source?.bookSourceUrl ?? "") : executionContext.baseURL
+        let baseURL = URL(string: baseText)
+        let targetText = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedURL: URL
+        if targetText.isEmpty {
+            resolvedURL = baseURL ?? URL(string: "about:blank")!
+        } else if let prepared = try? urlBuilder.prepare(
+            targetText,
+            context: URLTemplateContext(
+                key: executionContext.key, page: executionContext.page, variables: executionContext.variables,
+                source: source, book: executionContext.book, chapter: executionContext.chapter, rssArticle: executionContext.rssArticle
+            ),
+            baseURL: baseURL,
+            defaultHeaders: [:]
+        ) {
+            var req = prepared
+            req.useWebView = true
+            if let html, !html.isEmpty { req.webViewHTML = html }
+            if let js, !js.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { req.webJavaScript = js }
+            if let sourceRegex, !sourceRegex.isEmpty { req.sourceRegex = sourceRegex }
+            let timeout = executionContext.requestTimeout
+                ?? min(max(Double(source?.respondTime ?? 30_000) / 1_000, 5), 180)
+            let response = try executeWebViewSynchronously(req, timeout: timeout, executionContext: executionContext)
+            return response.decodedText
+        } else if let direct = URL(string: targetText, relativeTo: baseURL)?.absoluteURL {
+            resolvedURL = direct
+        } else {
+            throw RuleEngineError.invalidInput(rule: rawURL, expected: "java.webView URL")
+        }
+        var headers = try source.map {
+            try BookSourceHeaderResolver().resolve(
+                $0,
+                cancellation: executionContext.cancellation,
+                requestTimeout: executionContext.requestTimeout,
+                maximumResponseBytes: executionContext.maximumResponseBytes,
+                explore: executionContext.explore
+            )
+        } ?? [:]
+        if source?.enabledCookieJar == true {
+            let stored = LegadoCookieStore.shared.cookieHeader(for: resolvedURL.absoluteString)
+            let existing = headers.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value ?? ""
+            let merged = Self.mergeCookieHeaders(stored, existing)
+            if !merged.isEmpty { headers["Cookie"] = merged }
+        }
+        let prepared = PreparedRequest(
+            ruleURL: targetText,
+            url: resolvedURL,
+            method: .get,
+            headers: headers,
+            body: nil,
+            charset: nil,
+            retry: 0,
+            useWebView: true,
+            webJavaScript: js?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? js : nil,
+            bodyJavaScript: nil,
+            webViewDelayMilliseconds: 0,
+            sourceRegex: sourceRegex?.isEmpty == false ? sourceRegex : nil,
+            webViewHTML: html
+        )
+        let timeout = executionContext.requestTimeout
+            ?? min(max(Double(source?.respondTime ?? 30_000) / 1_000, 5), 180)
+        let response = try executeWebViewSynchronously(prepared, timeout: timeout, executionContext: executionContext)
+        return response.decodedText
+    }
+
+    private func executeWebViewSynchronously(
+        _ prepared: PreparedRequest,
+        timeout: TimeInterval,
+        executionContext: RuleExecutionContext
+    ) throws -> HTTPResponse {
+        try executionContext.checkCancellation()
+        guard !Thread.isMainThread,
+              let executor = SourceWebViewExecutorRegistry.shared.executor() else {
+            throw RuleEngineError.unsupportedRule(rule: prepared.ruleURL, feature: "JS 内 WKWebView 请求")
+        }
+        let source = executionContext.source ?? BookSource(bookSourceUrl: prepared.url.absoluteString, bookSourceName: "")
+        let signal = BlockingRequestSignal<HTTPResponse>()
+        let task = Task.detached(priority: Task.currentPriority) {
+            let result: Result<HTTPResponse, Error>
+            do {
+                let response = try await SourceNetworkPolicy.shared.execute(
+                    prepared,
+                    source: source,
+                    transport: URLSessionHTTPTransport.shared,
+                    timeout: timeout,
+                    webViewExecutor: executor
+                )
+                result = .success(response)
+            } catch {
+                result = .failure(error)
+            }
+            signal.complete(result)
+        }
+        let cancelToken = executionContext.cancellation?.addHandler {
+            task.cancel()
+            signal.complete(.failure(CancellationError()))
+        }
+        defer { if let cancelToken { executionContext.cancellation?.removeHandler(cancelToken) } }
+        let boundedTimeout = min(max(timeout, 3), 180)
+        guard signal.wait(timeout: boundedTimeout + 2) else {
+            task.cancel()
+            throw URLError(.timedOut)
+        }
+        return try signal.result().get()
     }
 
     private func exploreValues(_ input: Any?, script: String) throws -> [String: String] {
@@ -1448,6 +1608,12 @@ public struct JavaScriptRuleEvaluator: Sendable {
             BookSourceRuntimeStore.shared.put(sourceID: sourceID, key: "loginHeader", value: value)
             return value
         }
+        let removeLoginHeader: @convention(block) () -> Void = {
+            BookSourceRuntimeStore.shared.put(sourceID: sourceID, key: "loginHeader", value: "")
+        }
+        let getLoginHeaderMap: @convention(block) () -> [String: String] = {
+            BookSourceRuntimeStore.shared.loginHeaders(sourceID: sourceID)
+        }
         let getLoginInfo: @convention(block) () -> [String: Any] = {
             let value = BookSourceRuntimeStore.shared.get(sourceID: sourceID, key: "loginInfo")
             guard let data = value.data(using: .utf8),
@@ -1458,6 +1624,9 @@ public struct JavaScriptRuleEvaluator: Sendable {
             let value = Self.stringify($0)
             BookSourceRuntimeStore.shared.put(sourceID: sourceID, key: "loginInfo", value: value)
             return value
+        }
+        let removeLoginInfo: @convention(block) () -> Void = {
+            BookSourceRuntimeStore.shared.put(sourceID: sourceID, key: "loginInfo", value: "")
         }
         let getHeaderMap: @convention(block) (Bool) -> [String: String] = { includeLogin in
             var headers: [String: String] = [:]
@@ -1476,8 +1645,11 @@ public struct JavaScriptRuleEvaluator: Sendable {
         object?.setObject(put, forKeyedSubscript: "put" as NSString)
         object?.setObject(getLoginHeader, forKeyedSubscript: "getLoginHeader" as NSString)
         object?.setObject(putLoginHeader, forKeyedSubscript: "putLoginHeader" as NSString)
+        object?.setObject(removeLoginHeader, forKeyedSubscript: "removeLoginHeader" as NSString)
+        object?.setObject(getLoginHeaderMap, forKeyedSubscript: "__getLoginHeaderMap" as NSString)
         object?.setObject(getLoginInfo, forKeyedSubscript: "__getLoginInfoMap" as NSString)
         object?.setObject(putLoginInfo, forKeyedSubscript: "putLoginInfo" as NSString)
+        object?.setObject(removeLoginInfo, forKeyedSubscript: "removeLoginInfo" as NSString)
         object?.setObject(getHeaderMap, forKeyedSubscript: "getHeaderMap" as NSString)
         object?.setObject(source?.bookSourceName ?? "", forKeyedSubscript: "bookSourceName" as NSString)
         object?.setObject(source?.bookSourceUrl ?? "", forKeyedSubscript: "bookSourceUrl" as NSString)
@@ -1502,6 +1674,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
               source.setVariable = function (value) { return source.put('sourceVariable', value); };
               source.getKey = function () { return source.bookSourceUrl; };
               source.getTag = function () { return source.bookSourceName; };
+              source.getLoginHeaderMap = function () {
+                var map = source.__getLoginHeaderMap() || {};
+                map.get = function (key) { return map[String(key)]; };
+                map.put = function (key, value) { map[String(key)] = value; return value; };
+                map.putAll = function (other) { for (var key in other) if (typeof other[key] !== 'function') map[key] = other[key]; };
+                return map;
+              };
               source.getLoginInfoMap = function () {
                 var map = source.__getLoginInfoMap() || {};
                 map.get = function (key) { return map[String(key)]; };

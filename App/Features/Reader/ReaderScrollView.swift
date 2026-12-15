@@ -431,12 +431,7 @@ struct ReaderScrollView: UIViewRepresentable {
                 if parent.configuration.media.activate(at: local, manager: block.chapter.manager, container: block.chapter.container) { return }
             }
             if selectionController.tapped(at: point) { return }
-            let x = point.x - view.bounds.minX, y = point.y - view.bounds.minY
-            let column = min(max(Int(x / max(view.bounds.width / 3, 1)), 0), 2)
-            let row = min(max(Int(y / max(view.bounds.height / 3, 1)), 0), 2)
-            let index = row * 3 + column
-            let actions = parent.configuration.clickActions
-            let action = index == 4 ? 0 : (actions.indices.contains(index) ? actions[index] : 0)
+            let action = ReaderTapZone.action(at: point, in: view.bounds, clickActions: parent.configuration.clickActions)
             if action != 1, action != 2, action != -1 { parent.configuration.onTapAction(action) }
         }
 
@@ -560,6 +555,7 @@ final class ReaderScrollChapterLayout {
     let bodyStart: Int
     let left: CGFloat
     static let commentsHeight: CGFloat = 44
+    private let headingSpacingDelegate = ReaderHeadingTopSpacingDelegate()
     private var fragments: [(range: NSRange, top: CGFloat, height: CGFloat)] = []
     var blocks: [ReaderScrollBlock] {
         fragments.map { .init(chapter: self, glyphRange: $0.range, top: $0.top, height: $0.height) }
@@ -573,7 +569,8 @@ final class ReaderScrollChapterLayout {
         container = NSTextContainer(size: CGSize(width: textWidth, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         let attributed = NSMutableAttributedString(string: "")
-        if configuration.titleMode != 2, !chapter.title.isEmpty {
+        let hasHeading = configuration.titleMode != 2 && !chapter.title.isEmpty
+        if hasHeading {
             attributed.append(NSAttributedString(string: chapter.title + "\n", attributes: typography.headingAttributes))
         }
         bodyStart = attributed.length
@@ -584,6 +581,8 @@ final class ReaderScrollChapterLayout {
         if chapter.error == nil, !chapter.content.isEmpty {
             configuration.applyHighlights(to: attributed, chapter: chapter.id, text: body, bodyStart: bodyStart, inline: inline)
         }
+        headingSpacingDelegate.topSpacing = hasHeading ? typography.titleTopSpacing : 0
+        manager.delegate = headingSpacingDelegate
         storage = NSTextStorage(attributedString: attributed)
         storage.addLayoutManager(manager)
         manager.addTextContainer(container)
@@ -722,6 +721,7 @@ struct ReaderTypography {
     private static var lastStyle: (key: String, value: Self)?
     let bodyAttributes: [NSAttributedString.Key: Any]
     let headingAttributes: [NSAttributedString.Key: Any]
+    let titleTopSpacing: CGFloat
 
     init(configuration c: ReaderTextView) {
         let key = c.scrollTypographyKey
@@ -729,6 +729,7 @@ struct ReaderTypography {
             self = cached.value
             return
         }
+        titleTopSpacing = CGFloat(max(0, c.titleTopSpacing))
         let weight: UIFont.Weight = switch c.fontWeight { case 1: .bold; case 2: .light; default: .regular }
         let font = ReaderFontStore.font(at: c.fontPath, size: CGFloat(c.fontSize), weight: c.fontWeight)
             ?? (c.fontWeight == 0 ? (UIFont(name: "STSongti-SC-Regular", size: CGFloat(c.fontSize))
@@ -759,6 +760,30 @@ struct ReaderTypography {
         heading.paragraphSpacing = CGFloat(c.titleBottomSpacing)
         headingAttributes = [.font: headingFont, .foregroundColor: c.foregroundColor, .paragraphStyle: heading]
         Self.lastStyle = (key, self)
+    }
+}
+
+/// TextKit 1 ignores `NSParagraphStyle.paragraphSpacingBefore` on paragraph 0
+/// of an `NSTextStorage`. Expand the opening heading line fragment's height and
+/// baseline offset — matching how `NSATSTypesetter` applies
+/// `paragraphSpacingBefore` to subsequent paragraphs — so UTF-16 offsets and
+/// contiguous line-fragment geometry stay exact.
+final class ReaderHeadingTopSpacingDelegate: NSObject, NSLayoutManagerDelegate {
+    var topSpacing: CGFloat = 0
+
+    func layoutManager(
+        _ layoutManager: NSLayoutManager,
+        shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<CGRect>,
+        lineFragmentUsedRect: UnsafeMutablePointer<CGRect>,
+        baselineOffset: UnsafeMutablePointer<CGFloat>,
+        in textContainer: NSTextContainer,
+        forGlyphRange glyphRange: NSRange
+    ) -> Bool {
+        guard topSpacing > 0, glyphRange.location == 0 else { return false }
+        lineFragmentRect.pointee.size.height += topSpacing
+        lineFragmentUsedRect.pointee.size.height += topSpacing
+        baselineOffset.pointee += topSpacing
+        return true
     }
 }
 

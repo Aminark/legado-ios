@@ -1353,6 +1353,111 @@ final class ReaderScrollGestureTests: XCTestCase {
         return value
     }
 
+    func testSheetDetentsScrollingAndFastSwipeDown() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoReader", "-uiDemoReaderMenu", "-pageAnim", "0", "-themeMode", "1"]
+        app.launch()
+        XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 15))
+
+        // 1. Issue #42: Settings sheet should scroll inline at medium detent without expanding to large first.
+        app.buttons["设置"].tap()
+        let settingsBar = app.navigationBars["阅读设置"]
+        XCTAssertTrue(settingsBar.waitForExistence(timeout: 5))
+        let settingsInitialY = settingsBar.frame.minY
+        let settingsStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+        let settingsEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.60))
+        settingsStart.press(forDuration: 0.02, thenDragTo: settingsEnd)
+        Thread.sleep(forTimeInterval: 0.4)
+        let settingsAfterScrollY = settingsBar.frame.minY
+        XCTAssertGreaterThan(settingsInitialY, app.frame.height * 0.35, "Settings should open at medium detent")
+        XCTAssertEqual(settingsAfterScrollY, settingsInitialY, accuracy: 20, "Scrolling inside Settings at medium detent should not expand to large first")
+
+        // Expand settings sheet to large, scroll down, and verify fast downward flick from top steps down cleanly (#43).
+        let expandStart = settingsBar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let expandEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
+        expandStart.press(forDuration: 0.02, thenDragTo: expandEnd)
+        Thread.sleep(forTimeInterval: 0.4)
+        let settingsLargeY = settingsBar.frame.minY
+        XCTAssertLessThan(settingsLargeY, settingsInitialY - 120)
+
+        for _ in 0..<4 {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+                .press(forDuration: 0.01, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)), withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.09))
+            .press(forDuration: 0.005, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22)), withVelocity: .fast, thenHoldForDuration: 0)
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertTrue(settingsBar.exists, "Short flick from large should step down to medium")
+        XCTAssertGreaterThan(settingsBar.frame.minY, settingsLargeY + 120, "Fast downward swipe on Settings top bar should step down from large")
+
+        settingsBar.buttons["完成"].tap()
+        Thread.sleep(forTimeInterval: 0.4)
+
+        // 2. Issue #43: Appearance sheet expanded to large should also step down cleanly on fast downward flick.
+        if !app.buttons["外观"].exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            XCTAssertTrue(app.buttons["外观"].waitForExistence(timeout: 5))
+        }
+        app.buttons["外观"].tap()
+        let styleBar = app.navigationBars["阅读样式"]
+        XCTAssertTrue(styleBar.waitForExistence(timeout: 5))
+        let styleInitialY = styleBar.frame.minY
+        styleBar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 0.02, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)))
+        Thread.sleep(forTimeInterval: 0.4)
+        let styleLargeY = styleBar.frame.minY
+        XCTAssertLessThan(styleLargeY, styleInitialY - 120)
+        for _ in 0..<4 {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+                .press(forDuration: 0.01, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)), withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.09))
+            .press(forDuration: 0.005, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22)), withVelocity: .fast, thenHoldForDuration: 0)
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertTrue(styleBar.exists, "Short flick from large should step down to medium")
+        XCTAssertGreaterThan(styleBar.frame.minY, styleLargeY + 120, "Fast downward swipe on Appearance top bar should step down from large")
+    }
+
+    func testHorizontalSwipePageTurnCoverSlideCurl() {
+        continueAfterFailure = false
+        for mode in ["0", "1", "2"] {
+            let app = XCUIApplication()
+            app.launchArguments = [
+                "-uiDemo", "-uiDemoReader", "-uiScrollRegression", "-uiLayoutRegression", "-pageAnim", mode, "-themeMode", "1",
+                "-textSize", "24", "-headerMode", "2", "-footerMode", "0",
+                "-tipFooterLeft", "0", "-tipFooterMiddle", "0", "-tipFooterRight", "4"
+            ]
+            app.launch()
+            let reader = app.textViews["reader.text"]
+            XCTAssertTrue(reader.waitForExistence(timeout: 20), "mode=\(mode)")
+            let firstPage = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "1/[0-9]+")).firstMatch
+            XCTAssertTrue(firstPage.waitForExistence(timeout: 10), "mode=\(mode)")
+
+            // Swipe left to advance to page 2.
+            reader.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+                .press(forDuration: 0.01, thenDragTo: reader.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)), withVelocity: .fast, thenHoldForDuration: 0)
+            let secondPage = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "2/[0-9]+")).firstMatch
+            XCTAssertTrue(secondPage.waitForExistence(timeout: 5), "Horizontal swipe forward failed in mode=\(mode)")
+
+            // Swipe left again to advance to page 3.
+            reader.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+                .press(forDuration: 0.01, thenDragTo: reader.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)), withVelocity: .fast, thenHoldForDuration: 0)
+            let thirdPage = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "3/[0-9]+")).firstMatch
+            XCTAssertTrue(thirdPage.waitForExistence(timeout: 5), "Second horizontal swipe forward failed in mode=\(mode)")
+
+            // Swipe right to turn back to page 2.
+            reader.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+                .press(forDuration: 0.01, thenDragTo: reader.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)), withVelocity: .fast, thenHoldForDuration: 0)
+            XCTAssertTrue(secondPage.waitForExistence(timeout: 5), "Horizontal swipe backward failed in mode=\(mode)")
+
+            app.terminate()
+        }
+    }
+
     private func attachScreenshot(_ app: XCUIApplication) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.lifetime = .keepAlways

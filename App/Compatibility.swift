@@ -523,8 +523,21 @@ extension View {
         if #available(iOS 16.0, *), !ReadingCompatibility.usesLegacyUI {
             scrollDismissesKeyboard(.immediately)
         } else {
-            simultaneousGesture(DragGesture().onChanged { _ in
-                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            // Configure UIScrollView natively instead of attaching a per-frame
+            // SwiftUI DragGesture that dispatches resignFirstResponder on every
+            // touch-move event and drops frames while scrolling on iOS 15.
+            background(ReadingUIKitConfiguration { controller in
+                @MainActor
+                func configureScrollViews(in view: UIView) {
+                    if let scrollView = view as? UIScrollView,
+                       scrollView.keyboardDismissMode != .onDrag {
+                        scrollView.keyboardDismissMode = .onDrag
+                    }
+                    for child in view.subviews { configureScrollViews(in: child) }
+                }
+                if let root = controller.parent?.view ?? controller.view.superview {
+                    configureScrollViews(in: root)
+                }
             })
         }
     }
@@ -595,18 +608,9 @@ extension View {
     @ViewBuilder
     func readingPresentationDetents(_ detents: [ReadingSheetDetent]) -> some View {
         if #available(iOS 16.0, *), !ReadingCompatibility.usesLegacyUI {
-            presentationDetents(Set(detents.map { $0 == .medium ? PresentationDetent.medium : .large }))
+            modifier(ReadingSheetDetentsModifier(detents: detents))
         } else {
-            background(ReadingUIKitConfiguration { controller in
-                var current: UIViewController? = controller
-                while let candidate = current {
-                    if let sheet = candidate.presentationController as? UISheetPresentationController {
-                        sheet.detents = detents.map { $0 == .medium ? .medium() : .large() }
-                        break
-                    }
-                    current = candidate.parent
-                }
-            })
+            background(ReadingLegacyDetentsConfiguration(detents: detents))
         }
     }
 
@@ -616,15 +620,323 @@ extension View {
             presentationDragIndicator(.visible)
         } else {
             background(ReadingUIKitConfiguration { controller in
-                var current: UIViewController? = controller
-                while let candidate = current {
-                    if let sheet = candidate.presentationController as? UISheetPresentationController {
-                        if !sheet.prefersGrabberVisible { sheet.prefersGrabberVisible = true }
-                        break
-                    }
-                    current = candidate.parent
+                if let (_, sheet) = controller.enclosingSheetPresentation() {
+                    if !sheet.prefersGrabberVisible { sheet.prefersGrabberVisible = true }
                 }
             })
+        }
+    }
+}
+
+extension UIViewController {
+    /// Returns the actually presented ancestor view controller and its live
+    /// `UISheetPresentationController`. Accessing `presentationController` on a
+    /// non-presented child VC lazily fabricates an unattached sheet controller,
+    /// so we must check `presentingViewController != nil` while walking up.
+    @MainActor
+    func enclosingSheetPresentation() -> (controller: UIViewController, sheet: UISheetPresentationController)? {
+        var current: UIViewController? = self
+        while let candidate = current {
+            if candidate.presentingViewController != nil,
+               let sheet = candidate.sheetPresentationController {
+                return (candidate, sheet)
+            }
+            current = candidate.parent
+        }
+        return nil
+    }
+}
+
+@available(iOS 16.0, *)
+private struct ReadingSheetDetentsModifier: ViewModifier {
+    let detents: [ReadingSheetDetent]
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedDetent: PresentationDetent
+
+    init(detents: [ReadingSheetDetent]) {
+        self.detents = detents
+        let initial: PresentationDetent = detents.contains(.medium) ? .medium : .large
+        _selectedDetent = State(initialValue: initial)
+    }
+
+    private var detentSet: Set<PresentationDetent> {
+        Set(detents.map { $0 == .medium ? PresentationDetent.medium : .large })
+    }
+
+    private var supportsBoth: Bool {
+        detents.contains(.medium) && detents.contains(.large)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .presentationDetents(detentSet, selection: $selectedDetent)
+            .background(
+                ReadingSheetTopSwipeObserver(
+                    supportsMedium: detents.contains(.medium),
+                    isLargeActive: { selectedDetent == .large },
+                    onStepToMedium: {
+                        guard supportsBoth else { return }
+                        selectedDetent = .medium
+                    },
+                    onDismissSheet: { dismiss() }
+                )
+            )
+    }
+}
+
+private struct ReadingSheetTopSwipeObserver: UIViewControllerRepresentable {
+    let supportsMedium: Bool
+    let isLargeActive: () -> Bool
+    let onStepToMedium: () -> Void
+    let onDismissSheet: () -> Void
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(
+            supportsMedium: supportsMedium,
+            isLargeActive: isLargeActive,
+            onStepToMedium: onStepToMedium,
+            onDismissSheet: onDismissSheet
+        )
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.supportsMedium = supportsMedium
+        controller.isLargeActive = isLargeActive
+        controller.onStepToMedium = onStepToMedium
+        controller.onDismissSheet = onDismissSheet
+        controller.attachIfNeeded()
+    }
+
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) {
+        controller.teardown()
+    }
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        var supportsMedium: Bool
+        var isLargeActive: () -> Bool
+        var onStepToMedium: () -> Void
+        var onDismissSheet: () -> Void
+        private weak var observedView: UIView?
+        private var headerPan: UIPanGestureRecognizer?
+        private var startedLarge = false
+        private var peakDownwardTranslation: CGFloat = 0
+        private var latestDownwardVelocity: CGFloat = 0
+
+        init(
+            supportsMedium: Bool,
+            isLargeActive: @escaping () -> Bool,
+            onStepToMedium: @escaping () -> Void,
+            onDismissSheet: @escaping () -> Void
+        ) {
+            self.supportsMedium = supportsMedium
+            self.isLargeActive = isLargeActive
+            self.onStepToMedium = onStepToMedium
+            self.onDismissSheet = onDismissSheet
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func loadView() {
+            view = UIView()
+            view.isUserInteractionEnabled = false
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            attachIfNeeded()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            attachIfNeeded()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            attachIfNeeded()
+        }
+
+        func teardown() {
+            if let headerPan, let observedView {
+                observedView.removeGestureRecognizer(headerPan)
+            }
+            headerPan = nil
+            observedView = nil
+        }
+
+        private func sheetOwner() -> (controller: UIViewController, sheet: UISheetPresentationController)? {
+            enclosingSheetPresentation()
+        }
+
+        func attachIfNeeded() {
+            guard let (owner, sheet) = sheetOwner() else { return }
+            // Attach to the sheet's containerView (the stationary ancestor of
+            // UIDropShadowView) so drags starting on the grabber or navigation
+            // bar are always observed without being cancelled or shifted as
+            // the sheet moves.
+            let targetView = sheet.containerView ?? sheet.presentedView ?? owner.view!
+            guard observedView !== targetView else { return }
+            teardown()
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handleHeaderPan(_:)))
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = false
+            pan.delaysTouchesBegan = false
+            pan.delaysTouchesEnded = false
+            pan.delegate = self
+            targetView.addGestureRecognizer(pan)
+            observedView = targetView
+            headerPan = pan
+        }
+
+        private func headerDragBandRect(in container: UIView, owner: UIViewController, sheet: UISheetPresentationController) -> CGRect {
+            let sheetView = sheet.presentedView ?? owner.view!
+            let sheetFrame = sheetView.convert(sheetView.bounds, to: container)
+            func findNavBar(in view: UIView) -> UINavigationBar? {
+                if let bar = view as? UINavigationBar, !bar.isHidden, bar.alpha > 0.01 { return bar }
+                for child in view.subviews {
+                    if let found = findNavBar(in: child) { return found }
+                }
+                return nil
+            }
+            let minY = sheetFrame.minY - 12
+            let maxY: CGFloat
+            if let navBar = findNavBar(in: owner.view) ?? findNavBar(in: sheetView) {
+                let barRect = navBar.convert(navBar.bounds, to: container)
+                maxY = max(barRect.maxY + 12, sheetFrame.minY + 84)
+            } else {
+                maxY = sheetFrame.minY + 84
+            }
+            return CGRect(x: sheetFrame.minX, y: minY, width: sheetFrame.width, height: max(maxY - minY, 84))
+        }
+
+        private func isSheetVisuallyLarge(_ sheet: UISheetPresentationController) -> Bool {
+            if let presented = sheet.presentedView,
+               let container = sheet.containerView,
+               container.bounds.height > 0 {
+                return presented.frame.minY < container.bounds.height * 0.28
+            }
+            return isLargeActive()
+        }
+
+        private func stepSheetToMedium(_ sheet: UISheetPresentationController) {
+            onStepToMedium()
+            if #available(iOS 16.0, *) {
+                let targetID = sheet.detents.first(where: { $0.identifier == .medium })?.identifier
+                    ?? sheet.detents.first?.identifier
+                if let targetID, sheet.selectedDetentIdentifier != targetID {
+                    sheet.animateChanges {
+                        sheet.selectedDetentIdentifier = targetID
+                    }
+                }
+            } else if sheet.selectedDetentIdentifier != .medium {
+                sheet.animateChanges {
+                    sheet.selectedDetentIdentifier = .medium
+                }
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === headerPan,
+                  let pan = headerPan,
+                  let container = observedView,
+                  let (owner, sheet) = sheetOwner() else { return false }
+            let location = pan.location(in: container)
+            let band = headerDragBandRect(in: container, owner: owner, sheet: sheet)
+            guard band.contains(location) else { return false }
+            let velocity = pan.velocity(in: container)
+            guard velocity.y > 0, velocity.y > abs(velocity.x) * 1.15 else { return false }
+            if let presented = sheet.presentedView, container.bounds.height > 0 {
+                guard presented.frame.maxY >= container.bounds.height - 80 else { return false }
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            gestureRecognizer === headerPan
+        }
+
+        @objc private func handleHeaderPan(_ pan: UIPanGestureRecognizer) {
+            guard let (owner, sheet) = sheetOwner() else { return }
+            let reference = sheet.containerView ?? owner.view.window ?? owner.view
+            let translation = pan.translation(in: reference)
+            let velocity = pan.velocity(in: reference)
+            switch pan.state {
+            case .began:
+                startedLarge = isSheetVisuallyLarge(sheet)
+                peakDownwardTranslation = max(0, translation.y)
+                latestDownwardVelocity = velocity.y
+            case .changed:
+                peakDownwardTranslation = max(peakDownwardTranslation, translation.y)
+                latestDownwardVelocity = velocity.y
+            case .ended, .cancelled:
+                let wasLarge = startedLarge
+                let endTranslation = max(translation.y, pan.state == .cancelled ? peakDownwardTranslation : translation.y)
+                let endVelocity = pan.state == .cancelled ? latestDownwardVelocity : velocity.y
+                peakDownwardTranslation = 0
+                latestDownwardVelocity = 0
+                guard endTranslation > 24,
+                      endTranslation > abs(translation.x) * 1.3,
+                      endVelocity >= 0 else { return }
+                let isFullDismiss = wasLarge && endTranslation > 260 && endVelocity > 1200
+                let isStepDown = endVelocity > 280 || endTranslation > 95
+                let isMediumDismiss = !wasLarge && (endVelocity > 360 || endTranslation > 85)
+                guard isFullDismiss || isStepDown || isMediumDismiss else { return }
+                let supportsMedium = self.supportsMedium
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak owner, weak sheet] in
+                    guard let self, let owner, let sheet,
+                          !owner.isBeingDismissed,
+                          owner.presentingViewController != nil else { return }
+                    if wasLarge {
+                        if isFullDismiss {
+                            self.onDismissSheet()
+                        } else if isStepDown, supportsMedium, self.isSheetVisuallyLarge(sheet) {
+                            self.stepSheetToMedium(sheet)
+                        }
+                    } else if isMediumDismiss, !self.isSheetVisuallyLarge(sheet) {
+                        self.onDismissSheet()
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+}
+
+private struct ReadingLegacyDetentsConfiguration: UIViewControllerRepresentable {
+    let detents: [ReadingSheetDetent]
+
+    func makeUIViewController(context: Context) -> Controller { Controller(detents: detents) }
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.detents = detents
+        controller.applyIfNeeded()
+    }
+
+    final class Controller: UIViewController {
+        var detents: [ReadingSheetDetent]
+        private weak var configuredSheet: UISheetPresentationController?
+        private var appliedDetents: [ReadingSheetDetent]?
+
+        init(detents: [ReadingSheetDetent]) {
+            self.detents = detents
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func loadView() { view = UIView(); view.isUserInteractionEnabled = false }
+        override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); applyIfNeeded() }
+        override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); applyIfNeeded() }
+
+        func applyIfNeeded() {
+            guard let (_, sheet) = enclosingSheetPresentation() else { return }
+            if configuredSheet === sheet, appliedDetents == detents { return }
+            sheet.detents = detents.map { $0 == .medium ? .medium() : .large() }
+            configuredSheet = sheet
+            appliedDetents = detents
         }
     }
 }

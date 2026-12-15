@@ -3,8 +3,12 @@ import Testing
 @testable import LegadoCore
 
 private struct FormBrowser: SourceScriptInteraction {
+    var verificationReply = "9527"
     func browse(_ address: String, title: String, waitsForDismissal: Bool) -> [String: String] {
         ["status": "201", "url": address, "body": title, "headers": #"{"X-Form":"complete"}"#]
+    }
+    func requestVerificationCode(_ imageURL: String) -> String {
+        imageURL.isEmpty ? "" : verificationReply
     }
     func showMessage(_ message: String) {}
     func refreshDiscovery() {}
@@ -162,5 +166,47 @@ extension InteractiveSourceTests {
         let isolated = try evaluator.evaluate(script: "cache.getFromMemory('value') == null", result: .null,
                                               executionContext: .init(source: other))
         #expect(isolated.value == .bool(true))
+    }
+
+    @Test func verificationCodeAndLoginHeaderHelpersBridgeToJavaScript() async throws {
+        let source = BookSource(bookSourceUrl: "https://\(UUID()).invalid", bookSourceName: "验证码书源")
+        defer {
+            BookSourceRuntimeStore.shared.put(sourceID: source.id, key: "loginHeader", value: "")
+            BookSourceRuntimeStore.shared.put(sourceID: source.id, key: "loginInfo", value: "")
+        }
+        var engine = JavaScriptRuleEvaluator()
+        engine.interaction = FormBrowser(verificationReply: "8421")
+        let result = try await engine.evaluateAsync(script: """
+            source.putLoginHeader(JSON.stringify({"X-Token": "abc"}));
+            source.putLoginInfo(JSON.stringify({"user": "demo"}));
+            var tokenBefore = source.getLoginHeaderMap()["X-Token"];
+            var code = java.getVerificationCode("https://example.invalid/captcha.png");
+            source.removeLoginHeader();
+            source.removeLoginInfo();
+            [tokenBefore, code, source.getLoginHeader(), source.getLoginInfo()].join("|");
+            """, result: .null, executionContext: .init(source: source))
+        #expect(result.value.stringValue == "abc|8421||")
+    }
+
+    @Test func interactiveWebViewUserAgentAvoidsDefaultDesktopChromeSpoof() {
+        let mobileFallback = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+        #expect(
+            LegadoURLBuilder.interactiveWebViewUserAgent(
+                requestUserAgent: LegadoURLBuilder.defaultUserAgent,
+                mobileFallback: mobileFallback
+            ) == mobileFallback
+        )
+        #expect(
+            LegadoURLBuilder.interactiveWebViewUserAgent(
+                requestUserAgent: nil,
+                mobileFallback: mobileFallback
+            ) == mobileFallback
+        )
+        #expect(
+            LegadoURLBuilder.interactiveWebViewUserAgent(
+                requestUserAgent: "CustomSourceAgent/2.0",
+                mobileFallback: mobileFallback
+            ) == "CustomSourceAgent/2.0"
+        )
     }
 }

@@ -33,6 +33,13 @@ struct SourceCredentialsForm: View {
     @State private var isRunning = false
     @State private var pendingFieldAction: Task<Void, Never>?
 
+    private static let mapResultPreamble = """
+    if (result && typeof result === 'object' && !Array.isArray(result) && typeof result.get !== 'function') {
+      Object.defineProperty(result, 'get', { value: function (key) { return this[String(key)]; } });
+      Object.defineProperty(result, 'put', { value: function (key, value) { this[String(key)] = value; return value; } });
+    }
+    """
+
     var body: some View {
         Form {
             if isLoading {
@@ -42,23 +49,36 @@ struct SourceCredentialsForm: View {
                 switch row.type {
                 case "password":
                     SecureField(label(for: row), text: binding(for: row))
-                        .onChange(of: values[row.name]) { _ in scheduleFieldAction(row.action) }
+                        .onChange(of: values[row.name]) { _ in
+                            guard !isLoading else { return }
+                            scheduleFieldAction(row.action)
+                        }
                 case "select":
                     Picker(label(for: row), selection: binding(for: row)) {
                         ForEach(options(for: row), id: \.self) { Text($0).tag($0) }
                     }
-                    .onChange(of: values[row.name]) { _ in runAction(row.action) }
+                    .onChange(of: values[row.name]) { _ in
+                        guard !isLoading else { return }
+                        runAction(row.action)
+                    }
                 case "toggle":
                     Picker(label(for: row), selection: binding(for: row)) {
                         ForEach(options(for: row), id: \.self) { Text($0).tag($0) }
                     }
                     .pickerStyle(.segmented)
-                    .onChange(of: values[row.name]) { _ in runAction(row.action) }
+                    .onChange(of: values[row.name]) { _ in
+                        guard !isLoading else { return }
+                        runAction(row.action)
+                    }
                 case "button":
                     Button(label(for: row)) { runAction(row.action) }
+                        .disabled(isRunning)
                 default:
                     TextField(label(for: row), text: binding(for: row))
-                        .onChange(of: values[row.name]) { _ in scheduleFieldAction(row.action) }
+                        .onChange(of: values[row.name]) { _ in
+                            guard !isLoading else { return }
+                            scheduleFieldAction(row.action)
+                        }
                 }
             }
             if let errorMessage { Text(errorMessage).foregroundStyle(.red).font(.footnote) }
@@ -105,7 +125,7 @@ struct SourceCredentialsForm: View {
         }
         if let script {
             let result = try await interaction.evaluator.evaluateAsync(
-                script: script,
+                script: "\(Self.mapResultPreamble)\n\(script)",
                 result: .object(values.mapValues(JSONValue.string)),
                 executionContext: .init(source: source)
             )
@@ -148,7 +168,7 @@ struct SourceCredentialsForm: View {
             do {
                 try store(values)
                 _ = try await interaction.evaluator.evaluateAsync(
-                    script: "\(source.loginScript ?? "")\n\(action)",
+                    script: "\(Self.mapResultPreamble)\n\(source.loginScript ?? "")\n\(action)",
                     result: .object(values.mapValues(JSONValue.string)),
                     executionContext: .init(source: source)
                 )
@@ -188,7 +208,7 @@ struct SourceCredentialsForm: View {
                 do {
                     if let login = source.loginScript?.trimmingCharacters(in: .whitespacesAndNewlines), !login.isEmpty {
                         _ = try await interaction.evaluator.evaluateAsync(
-                            script: "\(login)\nif (typeof login === 'function') login.apply(this);",
+                            script: "\(Self.mapResultPreamble)\n\(login)\nif (typeof login === 'function') login.apply(this);",
                             result: .object(values.mapValues(JSONValue.string)),
                             executionContext: .init(source: source)
                         )

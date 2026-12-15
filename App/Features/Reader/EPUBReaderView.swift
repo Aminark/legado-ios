@@ -57,13 +57,16 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
     @Published private(set) var errorMessage: String?
     @Published private(set) var isLoading = false
     @Published var showsControls = true
+    var clickActions: [Int] = ReaderTapZone.defaultActions
+    var animatedPageTurn = true
+    var onTapAction: ((Int) -> Void)?
     var onLocationChanged: ((Locator, BookChapter) -> Void)?
     let book: Book
     let chapters: [BookChapter]
     let initialIndex: Int
     private let restoresSavedLocation: Bool
     private let httpClient = DefaultHTTPClient()
-    private var navigationAdapter: DirectionalNavigationAdapter?
+    private var tapObserverToken: InputObservableToken?
 
     init(book: Book, chapters: [BookChapter], initialIndex: Int, restoresSavedLocation: Bool = true) {
         self.book = book
@@ -138,13 +141,13 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
             )
             controller.delegate = self
             controller.view.accessibilityIdentifier = "reader.epub"
-            // Keep Readium's edge taps. Route keys through the shared reader
-            // bridge so its focus checks and the paging preference also apply.
-            let adapter = DirectionalNavigationAdapter(
-                keyboardPolicy: .init(handleArrowKeys: false, handleSpaceKey: false)
-            )
-            adapter.bind(to: controller)
-            navigationAdapter = adapter
+            // Route taps through the shared 3x3 tap-zone policy instead of
+            // Readium's legacy didTapAt delegate callback, which runs ahead of
+            // directional edge handling and toggled chrome on every edge tap.
+            tapObserverToken = controller.addObserver(.activate { [weak self, weak controller] event in
+                guard let self, let controller else { return false }
+                return await self.handleTap(at: event.location, in: controller)
+            })
             var entries: [TOCEntry] = []
             func append(_ links: [ReadiumShared.Link], depth: Int) {
                 for link in links {
@@ -273,8 +276,70 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
         errorMessage = error.localizedDescription
     }
 
-    func navigator(_ navigator: VisualNavigator, didTapAt point: CGPoint) {
-        showsControls.toggle()
+    @discardableResult
+    func handleTap(at point: CGPoint, in navigator: EPUBNavigatorViewController) async -> Bool {
+        if showsControls {
+            showsControls = false
+            return true
+        }
+        let action = ReaderTapZone.action(at: point, in: navigator.view.bounds, clickActions: clickActions)
+        switch action {
+        case 0:
+            showsControls = true
+            return true
+        case 1:
+            guard !navigator.presentation.scroll else { return false }
+            _ = await goForward()
+            return true
+        case 2:
+            guard !navigator.presentation.scroll else { return false }
+            _ = await goBackward()
+            return true
+        case 3:
+            return await goToAdjacentChapter(1)
+        case 4:
+            return await goToAdjacentChapter(-1)
+        case 7, 10:
+            onTapAction?(action)
+            return true
+        default:
+            return false
+        }
+    }
+
+    @discardableResult
+    func goForward() async -> Bool {
+        guard let navigator else { return false }
+        return await navigator.goForward(options: .init(animated: animatedPageTurn))
+    }
+
+    @discardableResult
+    func goBackward() async -> Bool {
+        guard let navigator else { return false }
+        return await navigator.goBackward(options: .init(animated: animatedPageTurn))
+    }
+
+    @discardableResult
+    func goToAdjacentChapter(_ delta: Int) async -> Bool {
+        guard let navigator else { return false }
+        if let current = currentChapter,
+           let position = chapters.firstIndex(where: { $0.index == current.index }) {
+            let targetIndex = position + delta
+            if chapters.indices.contains(targetIndex), let targetLink = link(for: chapters[targetIndex]) {
+                await go(to: targetLink)
+                return true
+            }
+        }
+        let spine = navigator.publication.readingOrder
+        if let currentHref = location?.href.string,
+           let spineIndex = spine.firstIndex(where: { Self.path($0.href) == Self.path(currentHref) }) {
+            let targetIndex = spineIndex + delta
+            if spine.indices.contains(targetIndex) {
+                await go(to: spine[targetIndex])
+                return true
+            }
+        }
+        return false
     }
 
     func clearError() { errorMessage = nil }
@@ -302,6 +367,7 @@ struct EPUBReaderView: View {
     @StateObject private var model: EPUBReaderModel
     @StateObject private var hardwareInput = ReaderPageInput()
     @AppStorage("readerHardwarePaging") private var hardwarePaging = true
+    @AppStorage("readerVolumePaging") private var volumePaging = false
     @State private var readerVisible = false
     private var readingPalette = ReadingPalettePreference()
     @State private var showsTOC = false
@@ -319,6 +385,23 @@ struct EPUBReaderView: View {
     @AppStorage("epubScroll") private var scroll = false
     @AppStorage("epubPublisherStyles") private var publisherStyles = true
     @AppStorage("epubTheme") private var theme = "reader"
+    @AppStorage("epubAnimatedPageTurn") private var animatedPageTurn = true
+    @AppStorage("epubPageMargins") private var pageMargins = 1.0
+    @AppStorage("epubLineHeight") private var lineHeight = 1.5
+    @AppStorage(EPUBReadingMode.preferenceKey) private var defaultEPUBMode = EPUBReadingMode.original.rawValue
+    @AppStorage("clickActionTopLeft") private var clickActionTL = 2
+    @AppStorage("clickActionTopCenter") private var clickActionTC = 2
+    @AppStorage("clickActionTopRight") private var clickActionTR = 1
+    @AppStorage("clickActionMiddleLeft") private var clickActionML = 2
+    @AppStorage("clickActionMiddleRight") private var clickActionMR = 1
+    @AppStorage("clickActionBottomLeft") private var clickActionBL = 2
+    @AppStorage("clickActionBottomCenter") private var clickActionBC = 1
+    @AppStorage("clickActionBottomRight") private var clickActionBR = 1
+
+    private var clickActions: [Int] {
+        [clickActionTL, clickActionTC, clickActionTR, clickActionML, 0, clickActionMR, clickActionBL, clickActionBC, clickActionBR]
+            .map(ReaderTapZone.normalized)
+    }
 
     init(book: Book, chapters: [BookChapter], initialIndex: Int, restoresSavedLocation: Bool,
          onReadText: @escaping (Int, Double?, Bool) -> Void) {
@@ -375,6 +458,8 @@ struct EPUBReaderView: View {
             return EPUBPreferences(
                 backgroundColor: ReadiumNavigator.Color(uiColor: preset.base.background),
                 fontSize: fontScale,
+                lineHeight: lineHeight,
+                pageMargins: pageMargins,
                 publisherStyles: publisherStyles,
                 scroll: scroll,
                 textColor: ReadiumNavigator.Color(uiColor: preset.foreground),
@@ -383,29 +468,42 @@ struct EPUBReaderView: View {
         }
         return EPUBPreferences(
             fontSize: fontScale,
+            lineHeight: publisherStyles ? nil : lineHeight,
+            pageMargins: pageMargins,
             publisherStyles: publisherStyles,
             scroll: scroll,
             theme: activeTheme
         )
     }
 
-    private var hardwarePagingActive: Bool {
-        hardwarePaging && readerVisible && scenePhase == .active &&
+    private var acceptsPageInput: Bool {
+        readerVisible && scenePhase == .active &&
             !showsTOC && !showsSettings && !showsBookmarks && model.errorMessage == nil &&
             !switchingToText && textPositionTask == nil && previewProgress == nil
     }
 
+    private var hardwarePagingActive: Bool {
+        hardwarePaging && acceptsPageInput
+    }
+
     private func hardwareControls(for navigator: EPUBNavigatorViewController) -> some View {
-        ReaderHardwareInputView(
-            input: hardwareInput, isActive: hardwarePagingActive,
-            reversedHorizontal: navigator.presentation.readingProgression == .rtl
-        )
-        .frame(width: 1, height: 1)
+        ZStack {
+            ReaderHardwareInputView(
+                input: hardwareInput, isActive: hardwarePagingActive,
+                reversedHorizontal: navigator.presentation.readingProgression == .rtl
+            )
+            .frame(width: 1, height: 1)
+            if volumePaging && acceptsPageInput {
+                ReaderVolumeInput(input: hardwareInput)
+                    .frame(width: 1, height: 1)
+            }
+        }
         .onAppear {
-            hardwareInput.turn = { [weak navigator] direction in
-                Task { @MainActor [weak navigator] in
-                    if direction > 0 { _ = await navigator?.goForward() }
-                    else { _ = await navigator?.goBackward() }
+            hardwareInput.turn = { [weak model] direction in
+                Task { @MainActor [weak model] in
+                    guard let model else { return }
+                    if direction > 0 { await model.goForward() }
+                    else { await model.goBackward() }
                 }
             }
             readerVisible = true
@@ -439,6 +537,14 @@ struct EPUBReaderView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if model.showsControls {
+                Color.black
+                    .opacity(isDarkChrome ? 0.08 : 0.03)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { model.showsControls = false }
+                    .accessibilityHidden(true)
+            }
         }
         .overlay(alignment: .top) {
             if model.showsControls {
@@ -465,6 +571,9 @@ struct EPUBReaderView: View {
         .navigationBarHidden(true)
         .readingTabBarHidden()
         .task {
+            model.clickActions = clickActions
+            model.animatedPageTurn = animatedPageTurn
+            model.onTapAction = handleTapAction
             model.onLocationChanged = { locator, chapter in
                 if let progress = locator.locations.totalProgression { sliderProgress = progress }
                 saveTask?.cancel()
@@ -477,6 +586,8 @@ struct EPUBReaderView: View {
             if model.navigator == nil { await model.open(preferences: preferences) }
         }
         .onChange(of: preferences) { model.apply($0) }
+        .onChange(of: clickActions) { model.clickActions = $0 }
+        .onChange(of: animatedPageTurn) { model.animatedPageTurn = $0 }
         .onChange(of: enableReadRecord) { _ in updateReadingActivity(active: scenePhase == .active) }
         .onChange(of: scenePhase) { phase in
             if phase != .active { saveProgress() }
@@ -515,6 +626,26 @@ struct EPUBReaderView: View {
             Task { [activity, book = model.book, chapter = model.currentChapter, now = Date()] in
                 await activity.endReading(book, chapterIndex: chapter?.index, chapterTitle: chapter?.title, now: now)
             }
+        }
+    }
+
+    private func addCurrentBookmark() {
+        guard let locator = model.location, let chapter = model.currentChapter else { return }
+        Task {
+            await activity.addBookmark(book: model.book, chapter: chapter, position: 0,
+                                       content: locator.text.highlight ?? chapter.title, epubLocation: try? locator.jsonString())
+        }
+    }
+
+    private func handleTapAction(_ action: Int) {
+        switch action {
+        case 7:
+            addCurrentBookmark()
+        case 10:
+            model.showsControls = false
+            showsTOC = true
+        default:
+            break
         }
     }
 
@@ -557,11 +688,7 @@ struct EPUBReaderView: View {
 
             Menu {
                 Button("添加书签", systemImage: "bookmark") {
-                    guard let locator = model.location, let chapter = model.currentChapter else { return }
-                    Task {
-                        await activity.addBookmark(book: model.book, chapter: chapter, position: 0,
-                                                   content: locator.text.highlight ?? chapter.title, epubLocation: try? locator.jsonString())
-                    }
+                    addCurrentBookmark()
                 }
                 Button("我的书签", systemImage: "bookmark.fill") { showsBookmarks = true }
                 Button(EPUBReadingMode.text.title, systemImage: "doc.plaintext") {
@@ -620,7 +747,7 @@ struct EPUBReaderView: View {
                         diameter: 34,
                         iconSize: 13
                     ) {
-                        Task { _ = await model.navigator?.goBackward() }
+                        Task { await model.goBackward() }
                     }
                     ReaderSeekSlider(value: sliderProgress, range: 0...1, preview: $previewProgress, label: "阅读进度") { target in
                         sliderProgress = target
@@ -635,7 +762,7 @@ struct EPUBReaderView: View {
                         diameter: 34,
                         iconSize: 13
                     ) {
-                        Task { _ = await model.navigator?.goForward() }
+                        Task { await model.goForward() }
                     }
                 }
             }
@@ -732,9 +859,23 @@ struct EPUBReaderView: View {
         ReadingNavigationStack {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 14) {
-                    ReaderStyleCard(title: "字号", detail: "\(Int((fontScale * 100).rounded()))%") {
+                    ReaderStyleCard(title: "字号与间距", detail: "\(Int((fontScale * 100).rounded()))%") {
                         ReaderStyleValueSlider(title: "缩放比例", value: $fontScale, range: 0.7...2.0, step: 0.1) {
                             "\(Int(($0 * 100).rounded()))%"
+                        }
+
+                        ReaderStyleDivider()
+
+                        ReaderStyleValueSlider(title: "页边距", value: $pageMargins, range: 0.5...2.0, step: 0.1) {
+                            String(format: "%.1fx", $0)
+                        }
+
+                        if !publisherStyles {
+                            ReaderStyleDivider()
+
+                            ReaderStyleValueSlider(title: "行距", value: $lineHeight, range: 1.0...2.2, step: 0.1) {
+                                String(format: "%.1f", $0)
+                            }
                         }
                     }
 
@@ -757,7 +898,7 @@ struct EPUBReaderView: View {
                         .padding(.vertical, 12)
                     }
 
-                    ReaderStyleCard(title: "阅读方式") {
+                    ReaderStyleCard(title: "翻页与点击") {
                         HStack(spacing: 12) {
                             ReaderStyleIconBadge(systemName: "arrow.up.and.down")
                             Text("滚动阅读").font(.system(size: 14, weight: .medium))
@@ -767,8 +908,66 @@ struct EPUBReaderView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
 
+                        if !scroll {
+                            ReaderStyleDivider()
+
+                            HStack(spacing: 12) {
+                                ReaderStyleIconBadge(systemName: "book.pages")
+                                Text("翻页动画").font(.system(size: 14, weight: .medium))
+                                Spacer(minLength: 8)
+                                Toggle("翻页动画", isOn: $animatedPageTurn).labelsHidden()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                        }
+
                         ReaderStyleDivider()
 
+                        NavigationLink {
+                            ReaderClickActionsGrid(choices: ReaderTapZone.epubChoices)
+                                .navigationTitle("点击区域设置")
+                                .navigationBarTitleDisplayMode(.inline)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ReaderStyleIconBadge(systemName: "square.grid.3x3")
+                                Text("点击区域设置")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        ReaderStyleDivider()
+
+                        HStack(spacing: 12) {
+                            ReaderStyleIconBadge(systemName: "keyboard")
+                            Text("外设翻页").font(.system(size: 14, weight: .medium))
+                            Spacer(minLength: 8)
+                            Toggle("外设翻页", isOn: $hardwarePaging).labelsHidden()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+
+                        ReaderStyleDivider()
+
+                        HStack(spacing: 12) {
+                            ReaderStyleIconBadge(systemName: "speaker.wave.2")
+                            Text("音量键翻页").font(.system(size: 14, weight: .medium))
+                            Spacer(minLength: 8)
+                            Toggle("音量键翻页", isOn: $volumePaging).labelsHidden()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                    }
+
+                    ReaderStyleCard(title: "阅读方式") {
                         HStack(spacing: 12) {
                             ReaderStyleIconBadge(systemName: "doc.richtext")
                             Text("使用原书排版").font(.system(size: 14, weight: .medium))
@@ -777,6 +976,51 @@ struct EPUBReaderView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
+
+                        ReaderStyleDivider()
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("EPUB 默认打开方式")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            HStack {
+                                Spacer(minLength: 0)
+                                ReaderStyleSegmentedPill(
+                                    options: EPUBReadingMode.allCases.map { .init(value: $0.rawValue, title: $0.title) },
+                                    selectedValue: defaultEPUBMode
+                                ) { defaultEPUBMode = $0 }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+
+                        ReaderStyleDivider()
+
+                        Button {
+                            showsSettings = false
+                            switchToTextMode(autoStartSpeech: false)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ReaderStyleIconBadge(systemName: "doc.plaintext")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("切换到文字阅读模式")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                    Text("可使用覆盖、滑动、仿真等全部翻页与排版选项")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)

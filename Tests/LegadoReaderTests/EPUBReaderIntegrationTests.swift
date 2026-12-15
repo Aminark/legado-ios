@@ -198,6 +198,63 @@ final class EPUBReaderIntegrationTests: XCTestCase {
 
     }
 
+    func testEPUBTapZonesTurnPagesWithoutOpeningMenuAndRespectCustomActions() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".epub")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try makeEPUB(at: url)
+        let report = try LocalBookService().openFile(at: url)
+        let model = EPUBReaderModel(book: report.book, chapters: report.chapters, initialIndex: 0)
+        model.animatedPageTurn = false
+        await model.open(preferences: .init())
+        let navigator = try XCTUnwrap(model.navigator)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = navigator
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        try await waitForJavaScript("innerWidth > 0 && !!document.querySelector('svg image')", in: navigator)
+        try await waitForLocation("cover.xhtml", in: model)
+        XCTAssertTrue(model.showsControls)
+
+        // Dismiss initial controls first (first tap hides chrome without turning a page).
+        let bounds = navigator.view.bounds
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let dismissedInitial = await model.handleTap(at: center, in: navigator)
+        XCTAssertTrue(dismissedInitial)
+        XCTAssertFalse(model.showsControls)
+
+        // Tapping the far right edge while reading must advance to the next page WITHOUT opening the menu (#46).
+        let rightEdge = CGPoint(x: bounds.maxX - 4, y: bounds.midY)
+        let handledRight = await model.handleTap(at: rightEdge, in: navigator)
+        XCTAssertTrue(handledRight)
+        XCTAssertFalse(model.showsControls, "Right-edge tap in EPUB must not toggle menu controls")
+        try await waitForLocation("Text/chapter.xhtml", in: model)
+
+        // Tapping the center opens controls; a subsequent edge tap dismisses controls without turning a page.
+        let handledCenter = await model.handleTap(at: center, in: navigator)
+        XCTAssertTrue(handledCenter)
+        XCTAssertTrue(model.showsControls)
+        let handledDismiss = await model.handleTap(at: rightEdge, in: navigator)
+        XCTAssertTrue(handledDismiss)
+        XCTAssertFalse(model.showsControls)
+        XCTAssertEqual(EPUBReaderModel.path(try XCTUnwrap(model.location).href.string), "Text/chapter.xhtml")
+
+        // Custom click actions (e.g. mapping right edge to TOC action 10) apply in EPUB too.
+        var triggeredActions: [Int] = []
+        model.onTapAction = { triggeredActions.append($0) }
+        model.clickActions = [2, 2, 10, 2, 0, 10, 2, 1, 1]
+        let handledCustom = await model.handleTap(at: rightEdge, in: navigator)
+        XCTAssertTrue(handledCustom)
+        XCTAssertEqual(triggeredActions, [10])
+        XCTAssertFalse(model.showsControls)
+
+        // Legacy delegate callback must stay a no-op so Readium's observer #0 never toggles controls.
+        model.navigator(navigator, didTapAt: rightEdge)
+        XCTAssertFalse(model.showsControls)
+    }
+
     private func waitForLocation(_ path: String, in model: EPUBReaderModel) async throws {
         // Readium reports locations after the spread has finished laying out.
         for _ in 0..<100 {

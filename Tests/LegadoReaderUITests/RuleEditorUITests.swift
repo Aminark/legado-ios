@@ -808,6 +808,112 @@ final class RuleEditorUITests: XCTestCase {
         attach(app, name: "Legacy rule menu export")
     }
 
+    func testSourceDeepCheckSelectAllAndDelete() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "sources"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["书源"].waitForExistence(timeout: 20))
+        app.navigationBars["书源"].buttons["更多"].tap()
+        let batchTest = app.buttons["测试书源"]
+        XCTAssertTrue(batchTest.waitForExistence(timeout: 5))
+        batchTest.tap()
+        XCTAssertTrue(app.navigationBars["书源测试"].waitForExistence(timeout: 10))
+        let deepCheck = app.buttons["选择书源并深测"]
+        XCTAssertTrue(deepCheck.waitForExistence(timeout: 5))
+        deepCheck.tap()
+        XCTAssertTrue(app.navigationBars["书源深测"].waitForExistence(timeout: 10))
+
+        let selectAll = app.buttons["deepCheck.selectAll"]
+        let deleteSelected = app.buttons["deepCheck.deleteSelected"]
+        XCTAssertTrue(selectAll.waitForExistence(timeout: 5))
+        XCTAssertTrue(deleteSelected.waitForExistence(timeout: 5))
+        XCTAssertEqual(selectAll.label, "全选")
+        XCTAssertFalse(deleteSelected.isEnabled)
+
+        // Select all -> label flips to 取消全选 and Delete button enables with count > 0.
+        selectAll.tap()
+        XCTAssertEqual(selectAll.label, "取消全选")
+        XCTAssertTrue(deleteSelected.isEnabled)
+        XCTAssertFalse(deleteSelected.label.contains("（0）"))
+
+        // Deselect all -> label flips back to 全选 and Delete disables.
+        selectAll.tap()
+        XCTAssertEqual(selectAll.label, "全选")
+        XCTAssertFalse(deleteSelected.isEnabled)
+
+        // Select all and delete -> confirmation alert removes all visible sources.
+        selectAll.tap()
+        deleteSelected.tap()
+        let alert = app.alerts["删除所选书源？"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["删除"].tap()
+
+        let emptySection = app.staticTexts["书源（0）"]
+        XCTAssertTrue(emptySection.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(deleteSelected.isEnabled)
+    }
+
+    func testEPUBEdgeTapTurnsPageWithoutOpeningMenuAndShowsPagingSettings() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoFiles", "-defaultEPUBReadingMode", "original", "-epubAnimatedPageTurn", "0"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["文件管理"].waitForExistence(timeout: 20))
+        app.buttons["更多"].firstMatch.tap()
+        app.buttons["导入 TXT / EPUB"].firstMatch.tap()
+        openImportFixtureFolder(in: app)
+        let epub = app.collectionViews["File View"].cells.matching(NSPredicate(format: "label BEGINSWITH %@", "EPUB-Book")).firstMatch
+        XCTAssertTrue(epub.waitForExistence(timeout: 10))
+        epub.tap()
+        app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "Import", "导入"])).firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["文件管理"].waitForExistence(timeout: 15))
+        app.tabBars.buttons["书架"].tap()
+        let epubBook = app.staticTexts["EPUB 导入测试"].firstMatch
+        XCTAssertTrue(epubBook.waitForExistence(timeout: 15))
+        epubBook.tap()
+
+        let web = app.webViews.firstMatch
+        XCTAssertTrue(web.waitForExistence(timeout: 20))
+        let firstChapter = web.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "这是 EPUB 导入后的第一章正文")).firstMatch
+        XCTAssertTrue(firstChapter.waitForExistence(timeout: 10))
+
+        // Dismiss initial controls by tapping the center of the reading area.
+        let backButton = app.buttons["返回书架"]
+        XCTAssertTrue(backButton.waitForExistence(timeout: 5))
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let controlsHidden = expectation(for: NSPredicate { _, _ in !backButton.exists }, evaluatedWith: nil)
+        wait(for: [controlsHidden], timeout: 5)
+
+        // Tap the far right edge through real WKWebView touch -> Readium gestures.js -> ActivatePointerObserver.
+        // Page must advance and controls MUST NOT pop open (#46).
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.50)).tap()
+        Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertFalse(backButton.exists, "Tapping the far right edge of EPUB must not open menu controls (#46)")
+        XCTAssertFalse(app.buttons["排版"].exists, "Tapping the far right edge of EPUB must not open bottom toolbar (#46)")
+
+        // Center tap opens controls cleanly.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let settingsButton = app.buttons["排版"]
+        XCTAssertTrue(settingsButton.waitForExistence(timeout: 5))
+
+        // Open EPUB 排版 sheet and verify paging parity controls (#46).
+        settingsButton.tap()
+        XCTAssertTrue(app.navigationBars["EPUB 排版"].waitForExistence(timeout: 5))
+        let clickZones = app.buttons["点击区域设置"]
+        for _ in 0..<4 where !clickZones.isHittable {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+                .press(forDuration: 0.02, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55)))
+        }
+        XCTAssertTrue(clickZones.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.switches["翻页动画"].exists || app.staticTexts["翻页动画"].exists)
+        XCTAssertTrue(app.switches["外设翻页"].exists || app.staticTexts["外设翻页"].exists)
+        XCTAssertTrue(app.switches["音量键翻页"].exists || app.staticTexts["音量键翻页"].exists)
+        clickZones.tap()
+        XCTAssertTrue(app.navigationBars["点击区域设置"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["固定：菜单"].waitForExistence(timeout: 5))
+    }
+
     private func attach(_ app: XCUIApplication, name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name

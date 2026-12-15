@@ -2162,10 +2162,10 @@ struct ReaderView: View {
                 }
             }
         }
+        .readerStageBoundary()
         .readingPresentationDetents([.medium])
         .readingPresentationDragIndicator()
         .readerSheetAllowsInlineScrolling()
-        .readerStageBoundary()
     }
 
     private var autoReadSpeedCard: some View {
@@ -2393,10 +2393,16 @@ struct ReaderView: View {
             }
         }
         .padding(10)
-        .background(
-            ReaderChromePalette.cardBackground(isEInk: isEInkChrome),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
+        .background {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(ReaderChromePalette.cardBackground(isEInk: isEInkChrome))
+                .shadow(
+                    color: isEInkChrome ? .clear : Color.black.opacity(0.03),
+                    radius: 8,
+                    x: 0,
+                    y: 2
+                )
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(
@@ -2404,12 +2410,6 @@ struct ReaderView: View {
                     lineWidth: isEInkChrome ? 0.75 : 0.5
                 )
         }
-        .shadow(
-            color: isEInkChrome ? .clear : Color.black.opacity(0.03),
-            radius: 10,
-            x: 0,
-            y: 3
-        )
     }
 
     private func autoReadShortcutButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
@@ -2513,10 +2513,10 @@ struct ReaderView: View {
             backgroundPickerTarget = nil
             backgroundError = error.localizedDescription
         }
+        .readerStageBoundary()
         .readingPresentationDetents([.medium, .large])
         .readingPresentationDragIndicator()
         .readerSheetAllowsInlineScrolling()
-        .readerStageBoundary()
     }
 
     private var styleQuickLayoutCard: some View {
@@ -3321,76 +3321,12 @@ struct ReaderView: View {
 
 
     private var clickActions: [Int] {
-        // Keep persisted action IDs stable; the removed sync action becomes a no-op.
         [clickActionTL, clickActionTC, clickActionTR, clickActionML, 0, clickActionMR, clickActionBL, clickActionBC, clickActionBR]
-            .map { $0 == 12 ? -1 : $0 }
+            .map(ReaderTapZone.normalized)
     }
-
-    private static let tapActionChoices: [(Int, String)] = [
-        (-1, "无动作"), (0, "菜单"), (1, "下一页"), (2, "上一页"),
-        (3, "下一章"), (4, "上一章"), (5, "朗读上一段"), (6, "朗读下一段"),
-        (7, "添加书签"), (8, "编辑正文"), (9, "替换(启用/禁用)"), (10, "目录"),
-        (11, "搜索正文"), (13, "暂停/继续朗读")
-    ]
 
     private var clickActionSettings: some View {
-        ReadingNavigationStack {
-            VStack(spacing: 8) {
-                ForEach(0..<3, id: \.self) { row in
-                    HStack(spacing: 8) {
-                        ForEach(0..<3, id: \.self) { column in
-                            let index = row * 3 + column
-                            VStack(spacing: 8) {
-                                Text(["左上", "上中", "右上", "左中", "中央", "右中", "左下", "下中", "右下"][index])
-                                    .font(.caption).foregroundStyle(.secondary)
-                                if index == 4 {
-                                    Text("固定：菜单")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(ReadingTheme.accent)
-                                        .frame(maxWidth: .infinity, minHeight: 32)
-                                } else {
-                                    Picker("动作", selection: clickActionBinding(at: index)) {
-                                        ForEach(Self.tapActionChoices, id: \.0) { action in
-                                            Text(action.1).tag(action.0)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                    .frame(maxWidth: .infinity)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(6)
-                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
-            }
-            .padding(10)
-            .navigationTitle("点击区域设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { activeSheet = nil }
-                }
-            }
-        }
-    }
-
-    private func clickActionBinding(at index: Int) -> Binding<Int> {
-        let binding: Binding<Int> = switch index {
-        case 0: $clickActionTL
-        case 1: $clickActionTC
-        case 2: $clickActionTR
-        case 3: $clickActionML
-        case 5: $clickActionMR
-        case 6: $clickActionBL
-        case 7: $clickActionBC
-        default: $clickActionBR
-        }
-        return Binding(
-            get: { binding.wrappedValue == 12 ? -1 : binding.wrappedValue },
-            set: { binding.wrappedValue = $0 }
-        )
+        ReaderClickActionsSheet { activeSheet = nil }
     }
 
     private func handleTapAction(_ action: Int) {
@@ -3607,6 +3543,8 @@ struct ReaderView: View {
             }
         }
         .readingPresentationDetents([.medium, .large])
+        .readingPresentationDragIndicator()
+        .readerSheetAllowsInlineScrolling()
     }
 
 

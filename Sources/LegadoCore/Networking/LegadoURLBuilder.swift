@@ -184,7 +184,7 @@ public struct LegadoURLBuilder: Sendable {
         return (URL(string: address, relativeTo: baseURL)?.absoluteURL.absoluteString ?? address) + options
     }
 
-    func loginRequest(for source: BookSource) async throws -> URLRequest? {
+    public func loginRequest(for source: BookSource) async throws -> URLRequest? {
         guard let loginURL = source.loginUrl else { return nil }
         return try await RuleExecutionWorker.run {
             let headers = (try? BookSourceHeaderResolver().resolve(source))
@@ -192,6 +192,27 @@ public struct LegadoURLBuilder: Sendable {
             let prepared = try prepare(loginURL, baseURL: URL(string: source.bookSourceUrl), defaultHeaders: headers)
             return prepared.urlRequest(handleCookies: source.enabledCookieJar ?? true)
         }
+    }
+
+    /// Returns the `User-Agent` to apply to interactive `WKWebView` login/browser
+    /// sessions. Preserves explicit source/user `User-Agent` overrides while
+    /// avoiding spoofing a desktop Windows Chrome UA onto an iOS WebKit engine
+    /// (which causes mobile captcha/risk-control widgets to stall).
+    public static func interactiveWebViewUserAgent(
+        requestUserAgent: String?,
+        mobileFallback: String
+    ) -> String {
+        let configuredAppUA = ApplicationSettingsStore.shared.settings.userAgent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ua = requestUserAgent?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !ua.isEmpty,
+           ua != defaultUserAgent || !configuredAppUA.isEmpty {
+            return ua
+        }
+        if !configuredAppUA.isEmpty {
+            return configuredAppUA
+        }
+        return mobileFallback
     }
 
     /// Cover addresses can carry per-image headers. Source credentials belong
