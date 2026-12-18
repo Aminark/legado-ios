@@ -1458,6 +1458,78 @@ final class ReaderScrollGestureTests: XCTestCase {
         }
     }
 
+    func testRapidTappingAdvancesMultiplePagesInCurlMode() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-uiDemo", "-uiDemoReader", "-uiScrollRegression", "-uiLayoutRegression", "-pageAnim", "2", "-themeMode", "1",
+            "-textSize", "24", "-headerMode", "2", "-footerMode", "0",
+            "-tipFooterLeft", "0", "-tipFooterMiddle", "0", "-tipFooterRight", "4"
+        ]
+        app.launch()
+        let reader = app.textViews["reader.text"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 20))
+        let firstPage = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "1/[0-9]+")).firstMatch
+        XCTAssertTrue(firstPage.waitForExistence(timeout: 10))
+
+        // Issue #48: rapid taps on the right tap zone must accelerate and advance multiple pages instead of dropping taps.
+        let rightEdge = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.55))
+        for _ in 0..<4 {
+            rightEdge.tap()
+        }
+        let advanced = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[4-9]/[0-9]+")).firstMatch
+        XCTAssertTrue(advanced.waitForExistence(timeout: 5), "Rapid tapping in curl mode should advance at least 3 pages")
+    }
+
+    func testSpeechSleepTimerUpdatesLiveWhenConfiguredDuringActiveSpeech() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-uiDemo", "-uiDemoReader", "-uiDemoReaderMenu", "-uiScrollRegression",
+            "-pageAnim", "0", "-readAloudByPage", "NO",
+            "-ttsFollowSys", "NO", "-ttsSpeechRate", "3", "-appTtsEngine", ""
+        ]
+        app.launch()
+        let reader = app.textViews["reader.text"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 15))
+        let start = app.buttons["朗读"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        start.tap()
+        let stop = app.buttons["停止"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+
+        // Issue #49: toolbar exposes a sleep timer pill outside Settings and updates live when set in Settings.
+        let timerPill = app.buttons["reader.speech.sleepTimer"]
+        XCTAssertTrue(timerPill.waitForExistence(timeout: 5))
+        app.buttons["设置"].tap()
+        XCTAssertTrue(app.navigationBars["阅读设置"].waitForExistence(timeout: 5))
+        let increment = app.steppers.matching(NSPredicate(format: "label BEGINSWITH %@", "按时间定时：")).buttons["Increment"].firstMatch
+        let listContainer = app.collectionViews.firstMatch.exists ? app.collectionViews.firstMatch : app
+        for _ in 0..<12 where !increment.exists || !increment.isHittable { listContainer.swipeUp() }
+        XCTAssertTrue(increment.exists && increment.isHittable)
+        increment.tap()
+
+        let countdownCaption = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "本次朗读还剩")).firstMatch
+        XCTAssertTrue(countdownCaption.waitForExistence(timeout: 5), "Setting a sleep timer while speech is running must start counting down immediately")
+        app.navigationBars["阅读设置"].buttons["完成"].tap()
+
+        let menuCenter = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        if !stop.exists { menuCenter.tap() }
+        XCTAssertTrue(timerPill.waitForExistence(timeout: 5))
+        XCTAssertTrue(timerPill.label.contains("定时 "), "Active timer pill should show remaining countdown, got: \(timerPill.label)")
+
+        // Quick sleep-timer menu in reader controls can clear the timer cleanly.
+        timerPill.tap()
+        let clearOption = app.buttons["关闭定时"].firstMatch
+        XCTAssertTrue(clearOption.waitForExistence(timeout: 5))
+        clearOption.tap()
+        let clearedPill = expectation(for: NSPredicate { _, _ in timerPill.label == "定时停止" }, evaluatedWith: nil)
+        wait(for: [clearedPill], timeout: 5)
+
+        stop.tap()
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+    }
+
     private func attachScreenshot(_ app: XCUIApplication) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.lifetime = .keepAlways

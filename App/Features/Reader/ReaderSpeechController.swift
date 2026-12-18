@@ -137,6 +137,12 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     @Published private(set) var castPosition: Int?
     @Published private(set) var speaker: String?
     @Published private(set) var playbackNotice: String?
+    @Published private(set) var sleepTimerRemainingSeconds = 0
+    private var sleepTimerDeadline: Date?
+    private var pausedSleepTimerRemaining: TimeInterval?
+    nonisolated(unsafe) private var sleepExpiryTimer: DispatchSourceTimer?
+    private var sleepTickTask: Task<Void, Never>?
+    private let now: () -> Date
     private var castParts: [CastPart] = []
     private var castIndex = 0
     private var castPrefetch: (index: Int, task: Task<PreparedVoice, Error>)?
@@ -188,17 +194,21 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     var onNextChapter: (() -> Void)?
     var onPreviousChapter: (() -> Void)?
     var onRemoteStop: (() -> Void)?
+    var onSleepTimerExpired: (() -> Void)?
 
     private let preview: Bool
     private var httpLookahead: (index: Int, task: Task<HttpTTSAudio, Error>)?
 
-    init(httpService: HttpTTSService = .init(), preview: Bool = false) {
+    init(httpService: HttpTTSService = .init(), preview: Bool = false, now: @escaping () -> Date = Date.init) {
         self.preview = preview
         self.httpService = httpService
+        self.now = now
         super.init()
     }
 
     deinit {
+        sleepExpiryTimer?.cancel()
+        sleepTickTask?.cancel()
         stallWatch?.cancel()
         httpLookahead?.task.cancel()
         castRequest?.cancel()
@@ -242,6 +252,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     func stop() {
         interruptionCoordinator.didStop()
+        clearSleepTimer()
         guard audioSessionActive || !httpPrefetchTasks.isEmpty else { return }
         clearPlayback()
         endContinuationBackgroundTask()
@@ -254,6 +265,168 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         audioSessionActive = false
         ReaderAudioFocus.release(self)
+    }
+
+    func setSleepTimer(minutes: Int) {
+        setSleepTimer(seconds: TimeInterval(max(0, minutes) * 60))
+    }
+
+    func setSleepTimer(seconds: TimeInterval) {
+        guard seconds.isFinite, seconds > 0 else {
+            clearSleepTimer()
+            return
+        }
+        cancelSleepTimerSchedules()
+        if isPaused {
+            sleepTimerDeadline = nil
+            pausedSleepTimerRemaining = seconds
+            sleepTimerRemainingSeconds = Int(ceil(seconds))
+        } else {
+            pausedSleepTimerRemaining = nil
+            sleepTimerDeadline = now().addingTimeInterval(seconds)
+            sleepTimerRemainingSeconds = Int(ceil(seconds))
+            startSleepTimerSchedules(for: seconds)
+        }
+    }
+
+    func refreshSleepTimer() {
+        _ = enforceSleepTimerIfExpired()
+    }
+
+    static func formattedSleepTimerClock(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let secs = clamped % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%02d:%02d", minutes, secs)
+    }
+
+    static func formattedSleepTimerCaption(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let secs = clamped % 60
+        if hours > 0 {
+            return "\(hours) 小时 \(minutes) 分 \(String(format: "%02d", secs)) 秒"
+        }
+        if minutes > 0 {
+            return "\(minutes) 分 \(String(format: "%02d", secs)) 秒"
+        }
+        return "\(secs) 秒"
+    }
+
+    private func clearSleepTimer() {
+        cancelSleepTimerSchedules()
+        sleepTimerDeadline = nil
+        pausedSleepTimerRemaining = nil
+        if sleepTimerRemainingSeconds != 0 {
+            sleepTimerRemainingSeconds = 0
+        }
+    }
+
+    private func cancelSleepTimerSchedules() {
+        sleepExpiryTimer?.cancel()
+        sleepExpiryTimer = nil
+        sleepTickTask?.cancel()
+        sleepTickTask = nil
+    }
+
+    private func startSleepTimerSchedules(for remaining: TimeInterval) {
+        cancelSleepTimerSchedules()
+        let clamped = min(max(0.01, remaining), 24 * 60 * 60)
+        // Use a strict wall-clock timer so background / lock-screen playback
+        // expires on time instead of drifting with throttled Task.sleep loops.
+        let expiry = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        expiry.schedule(wallDeadline: .now() + clamped, leeway: .milliseconds(250))
+        expiry.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.refreshSleepTimer()
+            }
+        }
+        expiry.resume()
+        sleepExpiryTimer = expiry
+
+        sleepTickTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, let deadline = self.sleepTimerDeadline else { return }
+                let left = deadline.timeIntervalSince(self.now())
+                if left <= 0 {
+                    self.handleSleepTimerExpiration()
+                    return
+                }
+                let rounded = Int(ceil(left))
+                if self.sleepTimerRemainingSeconds != rounded {
+                    self.sleepTimerRemainingSeconds = rounded
+                }
+                let nextSecond = left - floor(max(0, left - 0.001))
+                let delay = min(left, max(0.05, min(nextSecond, 1.0)))
+                let nanoseconds = UInt64(max(delay, 0.02) * 1_000_000_000)
+                do {
+                    try await Task.sleep(nanoseconds: nanoseconds)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func pauseSleepTimerAndCheckExpired() -> Bool {
+        guard let deadline = sleepTimerDeadline else { return false }
+        let remaining = deadline.timeIntervalSince(now())
+        cancelSleepTimerSchedules()
+        sleepTimerDeadline = nil
+        if remaining <= 0 {
+            pausedSleepTimerRemaining = nil
+            sleepTimerRemainingSeconds = 0
+            handleSleepTimerExpiration()
+            return true
+        }
+        pausedSleepTimerRemaining = remaining
+        sleepTimerRemainingSeconds = Int(ceil(remaining))
+        return false
+    }
+
+    private func resumeSleepTimer() {
+        guard let remaining = pausedSleepTimerRemaining else { return }
+        pausedSleepTimerRemaining = nil
+        guard remaining > 0 else {
+            handleSleepTimerExpiration()
+            return
+        }
+        sleepTimerDeadline = now().addingTimeInterval(remaining)
+        sleepTimerRemainingSeconds = Int(ceil(remaining))
+        startSleepTimerSchedules(for: remaining)
+    }
+
+    @discardableResult
+    private func enforceSleepTimerIfExpired() -> Bool {
+        if let deadline = sleepTimerDeadline {
+            let remaining = deadline.timeIntervalSince(now())
+            if remaining <= 0 {
+                handleSleepTimerExpiration()
+                return true
+            }
+            let rounded = Int(ceil(remaining))
+            if sleepTimerRemainingSeconds != rounded {
+                sleepTimerRemainingSeconds = rounded
+            }
+            return false
+        }
+        if let remaining = pausedSleepTimerRemaining, remaining <= 0 {
+            handleSleepTimerExpiration()
+            return true
+        }
+        return false
+    }
+
+    private func handleSleepTimerExpiration() {
+        let expired = onSleepTimerExpired
+        stop()
+        expired?()
     }
 
     func beginContinuation() {
@@ -270,6 +443,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     func continueWhenReady(_ start: @escaping () -> Void) {
         guard awaitsContinuation else { return }
+        guard !enforceSleepTimerIfExpired() else { return }
         if isPaused { pendingContinuation = start }
         else { start() }
     }
@@ -295,7 +469,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private func clearPlayback() {
         awaitsContinuation = false
         pendingContinuation = nil
-        if currentUtterance != nil {
+        if currentUtterance != nil || synthesizer?.isSpeaking == true || synthesizer?.isPaused == true {
             currentUtterance = nil
             synthesizer?.stopSpeaking(at: .immediate)
         }
@@ -452,6 +626,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         } else if !awaitsContinuation {
             return
         }
+        if pauseSleepTimerAndCheckExpired() { return }
         endContinuationBackgroundTask()
         isPaused = true
         isSpeaking = false
@@ -459,11 +634,13 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func resumePlayback() {
+        if enforceSleepTimerIfExpired() { return }
         activateAudioSession()
         if awaitsContinuation {
             beginContinuationBackgroundTask()
             isPaused = false
             isSpeaking = true
+            resumeSleepTimer()
             updateNowPlaying()
             let start = pendingContinuation
             pendingContinuation = nil
@@ -499,6 +676,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             return
         }
         isPaused = false
+        resumeSleepTimer()
         updateNowPlaying()
     }
 
@@ -615,6 +793,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func speakLocally(_ text: String, voice: String, pitch: Int) {
+        guard !enforceSleepTimerIfExpired() else { return }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(identifier: voice)
             ?? AVSpeechSynthesisVoice(language: "zh-CN")
@@ -770,6 +949,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                     audio = try await synthesisEngine.audio(text: text, rate: rate, followsSystemRate: followSystem)
                 }
                 try Task.checkCancellation()
+                guard !self.enforceSleepTimerIfExpired() else { return }
                 try self.playBufferedAudio(audio)
                 self.isPaused = false
                 self.updateNowPlaying()
@@ -817,12 +997,14 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 if useStream {
                     let stream = try await httpService.audioStream(engine: engine, text: text, speechRate: rate)
                     try Task.checkCancellation()
+                    guard !self.enforceSleepTimerIfExpired() else { return }
                     if stream.isIncremental, stream.expectedContentLength ?? 0 > 0 {
                         playIncrementalHTTPStream(stream)
                     } else {
                         var data = Data()
                         for try await chunk in stream.chunks { data.append(chunk) }
                         try Task.checkCancellation()
+                        guard !self.enforceSleepTimerIfExpired() else { return }
                         try playBufferedAudio(data)
                     }
                 } else {
@@ -835,6 +1017,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                         audio = try await httpService.audio(engine: engine, text: text, speechRate: rate)
                     }
                     try Task.checkCancellation()
+                    guard !self.enforceSleepTimerIfExpired() else { return }
                     try playBufferedAudio(audio.data, resumeAt: recovery.elapsed)
                 }
                 playbackNotice = nil
@@ -954,6 +1137,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     private func incrementalPlayerDidFinish() {
         stopCurrentHTTPPlayback()
+        guard !enforceSleepTimerIfExpired() else { return }
         httpSegmentIndex += 1
         if httpSegmentIndex < httpSegments.count { playCurrentHTTPSegment() }
         else { finishNaturally() }
@@ -975,6 +1159,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         guard audioPlayer === player else { return }
         audioPlayer = nil
+        guard !enforceSleepTimerIfExpired() else { return }
         if !castParts.isEmpty {
             if flag { finishCastPart() }
             else { fallbackForCastPart() }
@@ -1004,6 +1189,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func finishNaturally() {
+        guard !enforceSleepTimerIfExpired() else { return }
         guard continuesAcrossChapters, let onPlaybackUnitFinished else { stop(); return }
         restartWhenReady(onPlaybackUnitFinished)
     }
@@ -1011,11 +1197,13 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         guard currentUtterance === utterance else { return }
         endContinuationBackgroundTask()
+        _ = enforceSleepTimerIfExpired()
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         guard currentUtterance === utterance else { return }
         currentUtterance = nil
+        guard !enforceSleepTimerIfExpired() else { return }
         if !castParts.isEmpty { finishCastPart(); return }
         systemSegmentIndex += 1
         if systemSegmentIndex < systemSegments.count {
@@ -1146,7 +1334,7 @@ extension ReaderSpeechController {
                     try await audio.value
                 } onCancel: { audio.cancel() }
                 try Task.checkCancellation()
-                guard let self else { return }
+                guard let self, !self.enforceSleepTimerIfExpired() else { return }
                 let player = prepared.player
                 player.delegate = self
                 audioPlayer = player

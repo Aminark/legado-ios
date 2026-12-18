@@ -6,10 +6,43 @@ enum ReaderPageTurnStyle: Int {
     case cover, slide, curl
 }
 
+/// Tracks consecutive tap-initiated page turns so casual reading keeps the full
+/// relaxed animation while rapid tapping smoothly accelerates to match cadence.
+struct ReaderRapidTurnPacer {
+    static let burstWindow: TimeInterval = 0.55
+    private static let multipliers: [Double] = [1.0, 1.7, 2.4, 3.2, 3.8, 4.4]
+
+    private var lastRequestTime: CFTimeInterval?
+    private(set) var streak = 0
+
+    mutating func recordTurn(at now: CFTimeInterval) -> Double {
+        if let last = lastRequestTime, now >= last, now - last <= Self.burstWindow {
+            streak = min(streak + 1, Self.multipliers.count - 1)
+        } else {
+            streak = 0
+        }
+        lastRequestTime = now
+        return Self.multipliers[streak]
+    }
+
+    func currentMultiplier(at now: CFTimeInterval) -> Double {
+        guard let last = lastRequestTime, now >= last, now - last <= Self.burstWindow else {
+            return 1.0
+        }
+        return Self.multipliers[min(streak, Self.multipliers.count - 1)]
+    }
+
+    mutating func reset() {
+        lastRequestTime = nil
+        streak = 0
+    }
+}
+
 /// The moving leaf is always the earlier page. Turning back plays the same
 /// geometry in reverse, so the shadow and the print stay on the same sheet.
 final class ReaderPageTurnView: UIView {
     let direction: Int
+    let targetImage: UIImage
     private let style: ReaderPageTurnStyle
     private let leaf: UIImageView
     private let underneath: UIImageView
@@ -22,13 +55,16 @@ final class ReaderPageTurnView: UIView {
     private var startTime: CFTimeInterval = 0
     private var startProgress: CGFloat = 0
     private var endProgress: CGFloat = 0
-    private var duration: TimeInterval = 0
+    private(set) var duration: TimeInterval = 0
     private var completion: (() -> Void)?
+
+    var isAnimatingCommit: Bool { link != nil && endProgress == 1 }
 
     init(frame: CGRect, style: ReaderPageTurnStyle, direction: Int, current: UIImage, target: UIImage,
          paper: UIColor, touchHeight: CGFloat) {
         self.style = style
         self.direction = direction
+        targetImage = target
         grabHeight = touchHeight
         self.touchHeight = touchHeight
         let front = direction > 0 ? current : target
@@ -84,7 +120,22 @@ final class ReaderPageTurnView: UIView {
         }
     }
 
-    func settle(to end: CGFloat, velocity: CGFloat, completion: @escaping () -> Void) {
+    static func settleDuration(
+        style: ReaderPageTurnStyle,
+        remaining: CGFloat,
+        boundsWidth: CGFloat,
+        velocity: CGFloat,
+        speedMultiplier: Double = 1
+    ) -> TimeInterval {
+        let baseDuration = style == .curl ? 0.46 : 0.30
+        let speed = max(1, speedMultiplier)
+        let relativeVelocity = abs(velocity) / max(boundsWidth, 1)
+        let minimumDuration = speed > 1 ? (style == .curl ? 0.08 : 0.055) : 0.11
+        let scaledBase = baseDuration / speed
+        return max(minimumDuration, scaledBase * Double(remaining) / max(1, Double(relativeVelocity) * 0.26))
+    }
+
+    func settle(to end: CGFloat, velocity: CGFloat, speedMultiplier: Double = 1, completion: @escaping () -> Void) {
         cancelAnimation()
         let remaining = abs(end - progress)
         guard remaining > 0.001 else {
@@ -96,15 +147,41 @@ final class ReaderPageTurnView: UIView {
         startProgress = progress
         endProgress = end
         startTime = CACurrentMediaTime()
-        let baseDuration = style == .curl ? 0.46 : 0.30
-        let relativeVelocity = abs(velocity) / max(bounds.width, 1)
-        duration = max(0.11, baseDuration * Double(remaining) / max(1, Double(relativeVelocity) * 0.26))
+        duration = Self.settleDuration(
+            style: style,
+            remaining: remaining,
+            boundsWidth: bounds.width,
+            velocity: velocity,
+            speedMultiplier: speedMultiplier
+        )
         let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
         if #available(iOS 15.0, *) {
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         }
         self.link = link
         link.add(to: .main, forMode: .common)
+    }
+
+    /// Shortens the remaining time of an in-flight forward/backward commit
+    /// animation from its exact current progress without a visual jump.
+    func accelerate(speedMultiplier: Double) {
+        guard link != nil, endProgress == 1 else { return }
+        let current = progress
+        let remaining = max(0, endProgress - current)
+        guard remaining > 0.001 else { return }
+        let now = CACurrentMediaTime()
+        let remainingCurrentTime = max(0, duration - max(0, now - startTime))
+        let accelerated = Self.settleDuration(
+            style: style,
+            remaining: remaining,
+            boundsWidth: bounds.width,
+            velocity: 0,
+            speedMultiplier: max(speedMultiplier, 1.8)
+        )
+        guard accelerated < remainingCurrentTime else { return }
+        startProgress = current
+        startTime = now
+        duration = accelerated
     }
 
     @objc private func advance(_ link: CADisplayLink) {

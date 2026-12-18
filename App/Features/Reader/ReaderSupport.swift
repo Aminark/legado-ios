@@ -973,6 +973,11 @@ private struct ReaderSheetScrollEnabler: UIViewControllerRepresentable {
             view.isUserInteractionEnabled = false
         }
 
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            if parent != nil { configureSheet() }
+        }
+
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
             configureSheet()
@@ -984,7 +989,7 @@ private struct ReaderSheetScrollEnabler: UIViewControllerRepresentable {
         }
 
         func configureSheet() {
-            guard let (_, sheet) = enclosingSheetPresentation() else { return }
+            guard !isInDismissingHierarchy, let (_, sheet) = enclosingSheetPresentation() else { return }
             if sheet.prefersScrollingExpandsWhenScrolledToEdge {
                 sheet.prefersScrollingExpandsWhenScrolledToEdge = false
             }

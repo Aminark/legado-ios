@@ -629,14 +629,30 @@ extension View {
 }
 
 extension UIViewController {
+    /// True while this controller or any ancestor in its containment chain is
+    /// currently being dismissed.
+    @MainActor
+    var isInDismissingHierarchy: Bool {
+        var current: UIViewController? = self
+        while let candidate = current {
+            if candidate.isBeingDismissed { return true }
+            current = candidate.parent
+        }
+        return false
+    }
+
     /// Returns the actually presented ancestor view controller and its live
     /// `UISheetPresentationController`. Accessing `presentationController` on a
     /// non-presented child VC lazily fabricates an unattached sheet controller,
     /// so we must check `presentingViewController != nil` while walking up.
+    /// Returns `nil` once dismissal begins so configurators never mutate a
+    /// sheet mid-dismissal and cancel its exit animation.
     @MainActor
     func enclosingSheetPresentation() -> (controller: UIViewController, sheet: UISheetPresentationController)? {
+        guard !isInDismissingHierarchy else { return nil }
         var current: UIViewController? = self
         while let candidate = current {
+            if candidate.isBeingDismissed { return nil }
             if candidate.presentingViewController != nil,
                let sheet = candidate.sheetPresentationController {
                 return (candidate, sheet)
@@ -770,7 +786,7 @@ private struct ReadingSheetTopSwipeObserver: UIViewControllerRepresentable {
         }
 
         func attachIfNeeded() {
-            guard let (owner, sheet) = sheetOwner() else { return }
+            guard !isInDismissingHierarchy, let (owner, sheet) = sheetOwner() else { return }
             // Attach to the sheet's containerView (the stationary ancestor of
             // UIDropShadowView) so drags starting on the grabber or navigation
             // bar are always observed without being cancelled or shifted as
@@ -928,13 +944,20 @@ private struct ReadingLegacyDetentsConfiguration: UIViewControllerRepresentable 
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         override func loadView() { view = UIView(); view.isUserInteractionEnabled = false }
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            if parent != nil { applyIfNeeded() }
+        }
         override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); applyIfNeeded() }
         override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); applyIfNeeded() }
 
         func applyIfNeeded() {
-            guard let (_, sheet) = enclosingSheetPresentation() else { return }
+            guard !isInDismissingHierarchy, let (_, sheet) = enclosingSheetPresentation() else { return }
             if configuredSheet === sheet, appliedDetents == detents { return }
-            sheet.detents = detents.map { $0 == .medium ? .medium() : .large() }
+            let desired: [UISheetPresentationController.Detent] = detents.map { $0 == .medium ? .medium() : .large() }
+            if sheet.detents != desired {
+                sheet.detents = desired
+            }
             configuredSheet = sheet
             appliedDetents = detents
         }
@@ -957,12 +980,19 @@ private struct ReadingUIKitConfiguration: UIViewControllerRepresentable {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         override func loadView() { view = UIView(); view.isUserInteractionEnabled = false }
-        override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); configure(self) }
-        override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); configure(self) }
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            if !isInDismissingHierarchy { configure(self) }
+        }
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            if !isInDismissingHierarchy { configure(self) }
+        }
 
         override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
             super.traitCollectionDidChange(previousTraitCollection)
-            if isViewLoaded, traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+            if isViewLoaded, !isInDismissingHierarchy,
+               traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
                 configure(self)
             }
         }

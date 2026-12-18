@@ -117,12 +117,10 @@ struct ReaderView: View {
     @State private var startsSpeechFromEPUB = false
     @State private var speechChapterLoad: (generation: Int, task: Task<Void, Never>)?
     @State private var pendingEPUBProgression: Double?
-    @State private var speechTimerTask: Task<Void, Never>?
     @State private var progressSaveTask: Task<Void, Never>?
     @State private var progressSaveGeneration = 0
     @State private var speechStartGeneration = 0
     @State private var speechStartPoint: (segment: Int, position: Int)?
-    @State private var speechTimerRemaining = 0
     @State private var speechChaptersRemaining = 0
     @State private var isSavingBookmark = false
     @State private var bookmarksToRemove: [Bookmark]?
@@ -503,6 +501,7 @@ struct ReaderView: View {
         speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
         speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
         speech.onRemoteStop = stopSpeechIfNeeded
+        speech.onSleepTimerExpired = stopSpeechIfNeeded
         UIDevice.current.isBatteryMonitoringEnabled = true
         brightnessBeforeReading = Double(UIScreen.main.brightness)
         if storedReaderBrightness >= 0.05 {
@@ -559,6 +558,7 @@ struct ReaderView: View {
         speech.onNextChapter = nil
         speech.onPreviousChapter = nil
         speech.onRemoteStop = nil
+        speech.onSleepTimerExpired = nil
     }
 
     private func finishReadingActivity() {
@@ -690,7 +690,7 @@ struct ReaderView: View {
             guard !Task.isCancelled, generation == model.chapterLoadGeneration, startsSpeechFromEPUB else { return }
             startsSpeechFromEPUB = false
             configureSpeech()
-            scheduleSpeechTimer()
+            startSpeechTimers()
             startConfiguredSpeech()
         }
         // Keep progress writes ordered without holding up playback.
@@ -755,6 +755,7 @@ struct ReaderView: View {
                         UIScreen.main.brightness = CGFloat(readerBrightness)
                     }
                     if enableReadRecord, readerSessionActive { activity.beginReading(book) }
+                    speech.refreshSleepTimer()
                 } else {
                     isAutoReading = false
                     comicAutoPaging = false
@@ -818,6 +819,14 @@ struct ReaderView: View {
             }
             .onChange(of: readAloudByPage) { _ in
                 restartSpeechAfterReaderLayoutChange()
+            }
+            .onChange(of: ttsTimer) { minutes in
+                guard speech.hasActivePlayback || pendingPageSpeechPosition != nil else { return }
+                speech.setSleepTimer(minutes: minutes)
+            }
+            .onChange(of: ttsChapterTimer) { chapters in
+                guard speech.hasActivePlayback || pendingPageSpeechPosition != nil else { return }
+                speechChaptersRemaining = chapters
             }
     }
 
@@ -1281,8 +1290,7 @@ struct ReaderView: View {
                 readerJumpPosition = position
             }
             configureSpeech()
-            speechChaptersRemaining = ttsChapterTimer
-            scheduleSpeechTimer()
+            startSpeechTimers()
             startConfiguredSpeech(from: position)
         }
     }
@@ -1818,37 +1826,127 @@ struct ReaderView: View {
         return .named(name)
     }
 
-    private var speechControls: some View {
-        HStack(spacing: 2) {
-            Button(action: openCastSettings) {
-                HStack(spacing: 10) {
-                    if speech.speaker != nil && !isEInkChrome {
-                        CastAvatar(role: speakingRole, size: 36)
-                    } else {
-                        Image(systemName: "waveform").font(.headline).frame(width: 34, height: 36)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            Text(speech.speaker ?? "单人朗读").font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Image(systemName: "chevron.right").font(.caption2.bold())
-                        }
-                        Text(speech.playbackNotice ?? (speech.speaker == nil ? "设置多人朗读" : "调整角色与音色"))
-                            .font(.caption).opacity(0.72).lineLimit(2)
-                    }
-                }.frame(minHeight: 44).contentShape(Rectangle())
+    private var hasActiveSpeechSleepTimer: Bool {
+        speech.sleepTimerRemainingSeconds > 0 || speechChaptersRemaining > 0
+    }
+
+    private var speechSleepTimerLabel: String {
+        var parts: [String] = []
+        if speech.sleepTimerRemainingSeconds > 0 {
+            let clock = ReaderSpeechController.formattedSleepTimerClock(seconds: speech.sleepTimerRemainingSeconds)
+            parts.append(speech.isPaused ? "\(clock)（已暂停）" : clock)
+        }
+        if speechChaptersRemaining > 0 {
+            parts.append("剩 \(speechChaptersRemaining) 章")
+        }
+        if parts.isEmpty { return "定时停止" }
+        return "定时 " + parts.joined(separator: " · ")
+    }
+
+    private var speechSleepTimerMenu: some View {
+        let active = hasActiveSpeechSleepTimer
+        return Menu {
+            if active {
+                Button("关闭定时", role: .destructive) {
+                    ttsTimer = 0
+                    ttsChapterTimer = 0
+                    speechChaptersRemaining = 0
+                    speech.setSleepTimer(minutes: 0)
+                }
+                Divider()
             }
-            .accessibilityLabel("多人朗读设置")
-            .accessibilityValue(speech.speaker ?? "单人朗读")
-            .disabled(castLoad != nil || speech.awaitsContinuation)
-            Spacer(minLength: 2)
-            speechStep(-1)
-            Button(action: speech.togglePlaybackPause) {
-                Image(systemName: speech.isPaused ? "play.fill" : "pause.fill")
-                    .font(.body.weight(.bold)).frame(width: 38, height: 38)
-                    .background(readerChromeTint.opacity(0.10), in: Circle())
-                    .frame(width: 44, height: 44)
-            }.accessibilityLabel(speech.isPaused ? "继续朗读" : "暂停朗读")
-            speechStep(1)
+            Section("按时间定时") {
+                ForEach([15, 20, 30, 45, 60], id: \.self) { minutes in
+                    Button {
+                        ttsTimer = minutes
+                        speech.setSleepTimer(minutes: minutes)
+                    } label: {
+                        if speech.sleepTimerRemainingSeconds > 0 && ttsTimer == minutes {
+                            Label("\(minutes) 分钟", systemImage: "checkmark")
+                        } else {
+                            Text("\(minutes) 分钟")
+                        }
+                    }
+                }
+            }
+            Section("按章节定时") {
+                ForEach([(1, "读完本章停止"), (2, "读完 2 章停止"), (3, "读完 3 章停止")], id: \.0) { count, title in
+                    Button {
+                        ttsChapterTimer = count
+                        speechChaptersRemaining = count
+                    } label: {
+                        if speechChaptersRemaining > 0 && ttsChapterTimer == count {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: active ? "moon.fill" : "timer")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(speechSleepTimerLabel)
+                    .font(.system(size: 12, weight: active ? .semibold : .medium).monospacedDigit())
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? (isEInkChrome ? Color.primary : ReadingTheme.coral) : Color.secondary)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 28)
+            .background(
+                active
+                    ? (isEInkChrome ? Color.primary.opacity(0.08) : ReadingTheme.coral.opacity(isNightChrome ? 0.22 : 0.14))
+                    : Color.primary.opacity(isNightChrome ? 0.10 : 0.06),
+                in: Capsule()
+            )
+            .overlay {
+                if active && isEInkChrome {
+                    Capsule().strokeBorder(Color.primary.opacity(0.28), lineWidth: 0.75)
+                }
+            }
+        }
+        .accessibilityIdentifier("reader.speech.sleepTimer")
+        .accessibilityLabel(speechSleepTimerLabel)
+    }
+
+    private var speechControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 2) {
+                Button(action: openCastSettings) {
+                    HStack(spacing: 10) {
+                        if speech.speaker != nil && !isEInkChrome {
+                            CastAvatar(role: speakingRole, size: 36)
+                        } else {
+                            Image(systemName: "waveform").font(.headline).frame(width: 34, height: 36)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                Text(speech.speaker ?? "单人朗读").font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Image(systemName: "chevron.right").font(.caption2.bold())
+                            }
+                            Text(speech.playbackNotice ?? (speech.speaker == nil ? "设置多人朗读" : "调整角色与音色"))
+                                .font(.caption).opacity(0.72).lineLimit(2)
+                        }
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("多人朗读设置")
+                .accessibilityValue(speech.speaker ?? "单人朗读")
+                .disabled(castLoad != nil || speech.awaitsContinuation)
+                Spacer(minLength: 2)
+                speechStep(-1)
+                Button(action: speech.togglePlaybackPause) {
+                    Image(systemName: speech.isPaused ? "play.fill" : "pause.fill")
+                        .font(.body.weight(.bold)).frame(width: 38, height: 38)
+                        .background(readerChromeTint.opacity(0.10), in: Circle())
+                        .frame(width: 44, height: 44)
+                }.accessibilityLabel(speech.isPaused ? "继续朗读" : "暂停朗读")
+                speechStep(1)
+            }
+            HStack(spacing: 8) {
+                speechSleepTimerMenu
+                Spacer(minLength: 0)
+            }
         }
         .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 8)
     }
@@ -3497,8 +3595,13 @@ struct ReaderView: View {
                         Text("读完 5 章停止").tag(5)
                         Text("读完 10 章停止").tag(10)
                     }
-                    if speechTimerRemaining > 0 {
-                        Text("本次朗读还剩 \(speechTimerRemaining) 分钟")
+                    if speech.sleepTimerRemainingSeconds > 0 {
+                        let caption = ReaderSpeechController.formattedSleepTimerCaption(seconds: speech.sleepTimerRemainingSeconds)
+                        Text("本次朗读还剩 \(caption)\(speech.isPaused ? "（已暂停）" : "")")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else if ttsTimer > 0 && !speech.hasActivePlayback {
+                        Text("开始朗读后将在 \(ttsTimer) 分钟后自动停止")
                             .font(.footnote.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -3968,8 +4071,6 @@ struct ReaderView: View {
         pendingPageSpeechPosition = nil
         speech.onPlaybackUnitFinished = nil
         speech.stop()
-        speechTimerTask?.cancel()
-        speechTimerRemaining = 0
         speechChaptersRemaining = 0
     }
 
@@ -3999,8 +4100,7 @@ struct ReaderView: View {
             stopSpeechIfNeeded()
             return
         }
-        speechChaptersRemaining = ttsChapterTimer
-        scheduleSpeechTimer()
+        startSpeechTimers()
         startConfiguredSpeech()
     }
 
@@ -4211,25 +4311,9 @@ struct ReaderView: View {
         })
     }
 
-    private func scheduleSpeechTimer() {
-        speechTimerTask?.cancel()
-        speechTimerRemaining = ttsTimer
-        guard speechTimerRemaining > 0 else { return }
-        speechTimerTask = Task { @MainActor in
-            do {
-                while speechTimerRemaining > 0 {
-                    try await Task.sleep(nanoseconds: 60 * 1_000_000_000)
-                    if !speech.isSpeaking && !speech.isPaused && pendingPageSpeechPosition == nil {
-                        speechTimerRemaining = 0
-                        break
-                    }
-                    if !speech.isPaused { speechTimerRemaining -= 1 }
-                    if speechTimerRemaining == 0 {
-                        stopSpeechIfNeeded()
-                    }
-                }
-            } catch { }
-        }
+    private func startSpeechTimers() {
+        speechChaptersRemaining = ttsChapterTimer
+        speech.setSleepTimer(minutes: ttsTimer)
     }
 
     private func configureSpeech() {

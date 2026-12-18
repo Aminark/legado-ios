@@ -438,6 +438,79 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertFalse(controller.hasActivePlayback)
     }
 
+    func testSleepTimerCanBeSetDuringActiveSpeechPausesCleanlyAndStopsAtWallClockDeadline() {
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+        let controller = ReaderSpeechController(
+            httpService: .init(transport: HangingVoiceTransport()),
+            now: { now }
+        )
+        defer { controller.stop() }
+        var expiredCount = 0
+        controller.onSleepTimerExpired = { expiredCount += 1 }
+
+        let engine = HttpTTS(name: "语音", url: "https://tts.example/sleep")
+        controller.speakHTTP(engine: engine, text: "第一段\n第二段")
+        XCTAssertTrue(controller.isSpeaking)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 0)
+
+        // Issue #49: setting a 20-minute sleep timer while speech is already active must arm immediately.
+        controller.setSleepTimer(minutes: 20)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 1200)
+
+        now.addTimeInterval(600)
+        controller.refreshSleepTimer()
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 600)
+        XCTAssertTrue(controller.isSpeaking)
+        XCTAssertEqual(expiredCount, 0)
+
+        // Pausing freezes the countdown regardless of wall-clock time passed while paused.
+        controller.togglePlaybackPause()
+        XCTAssertTrue(controller.isPaused)
+        now.addTimeInterval(3600)
+        controller.refreshSleepTimer()
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 600)
+        XCTAssertEqual(expiredCount, 0)
+
+        // Resuming restores the remaining 600s deadline; jumping past it stops playback immediately.
+        controller.togglePlaybackPause()
+        XCTAssertTrue(controller.isSpeaking)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 600)
+        now.addTimeInterval(605)
+        controller.refreshSleepTimer()
+        XCTAssertFalse(controller.hasActivePlayback)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 0)
+        XCTAssertEqual(expiredCount, 1)
+    }
+
+    func testSleepTimerStrictWallClockDeadlineFiresAutomaticallyAndCancelsCleanly() async {
+        let controller = ReaderSpeechController(httpService: .init(transport: HangingVoiceTransport()))
+        defer { controller.stop() }
+        let expired = expectation(description: "Sleep timer stopped playback at deadline")
+        controller.onSleepTimerExpired = { expired.fulfill() }
+
+        let engine = HttpTTS(name: "语音", url: "https://tts.example/sleep-live")
+        controller.speakHTTP(engine: engine, text: "第一段\n第二段")
+        controller.setSleepTimer(minutes: 20)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 1200)
+        controller.setSleepTimer(minutes: 0)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 0)
+        XCTAssertTrue(controller.isSpeaking)
+
+        controller.setSleepTimer(seconds: 0.2)
+        XCTAssertGreaterThan(controller.sleepTimerRemainingSeconds, 0)
+        await fulfillment(of: [expired], timeout: 3)
+        XCTAssertFalse(controller.hasActivePlayback)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 0)
+
+        XCTAssertEqual(ReaderSpeechController.formattedSleepTimerClock(seconds: 45), "00:45")
+        XCTAssertEqual(ReaderSpeechController.formattedSleepTimerClock(seconds: 1200), "20:00")
+        XCTAssertEqual(ReaderSpeechController.formattedSleepTimerClock(seconds: 3661), "1:01:01")
+        XCTAssertEqual(ReaderSpeechController.formattedSleepTimerCaption(seconds: 45), "45 秒")
+        XCTAssertEqual(ReaderSpeechController.formattedSleepTimerCaption(seconds: 1200), "20 分 00 秒")
+        XCTAssertEqual(ReaderSpeechController.formattedSleepTimerCaption(seconds: 1199), "19 分 59 秒")
+        XCTAssertEqual(ReaderSpeechController.formattedSleepTimerCaption(seconds: 3661), "1 小时 1 分 01 秒")
+    }
+
     func testOfflineSynthesizerFallsBackAcrossMirrorsHandles200And206ResumeAndReportsProgress() async throws {
         let tokenData = Data("token-content".utf8)
         let modelData = Data((0..<4096).map { UInt8($0 & 0xff) })
@@ -665,6 +738,18 @@ private final class MockMeloURLProtocol: URLProtocol, @unchecked Sendable {
         cancelLock.lock()
         isCancelled = true
         cancelLock.unlock()
+    }
+}
+
+private struct HangingVoiceTransport: StreamingHTTPTransport {
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        try await Task.sleep(nanoseconds: 30_000_000_000)
+        throw CancellationError()
+    }
+
+    func stream(for request: URLRequest) async throws -> HTTPStreamResponse {
+        try await Task.sleep(nanoseconds: 30_000_000_000)
+        throw CancellationError()
     }
 }
 

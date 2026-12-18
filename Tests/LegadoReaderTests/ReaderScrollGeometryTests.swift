@@ -304,6 +304,182 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertNil(removed)
     }
 
+    func testRapidTurnPacerAcceleratesDuringBurstAndResetsAfterPause() {
+        var pacer = ReaderRapidTurnPacer()
+        let first = pacer.recordTurn(at: 10.0)
+        XCTAssertEqual(first, 1.0, accuracy: 0.001)
+        XCTAssertEqual(pacer.streak, 0)
+
+        var previous = first
+        for step in 1...5 {
+            let next = pacer.recordTurn(at: 10.0 + Double(step) * 0.14)
+            XCTAssertGreaterThan(next, previous, "Consecutive rapid taps should monotonically accelerate")
+            previous = next
+        }
+        XCTAssertEqual(previous, 4.4, accuracy: 0.001)
+        XCTAssertEqual(pacer.currentMultiplier(at: 10.85), 4.4, accuracy: 0.001)
+        XCTAssertEqual(pacer.currentMultiplier(at: 11.4), 1.0, accuracy: 0.001)
+
+        // Pausing beyond the burst window restores relaxed single-turn speed.
+        XCTAssertEqual(pacer.recordTurn(at: 11.4), 1.0, accuracy: 0.001)
+        XCTAssertEqual(pacer.streak, 0)
+    }
+
+    func testPageTurnViewAccelerateShortensRemainingDurationWithoutGoingBackwards() {
+        let swatch = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 200)).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 120, height: 200))
+        }
+        for style in [ReaderPageTurnStyle.cover, .slide, .curl] {
+            let turn = ReaderPageTurnView(
+                frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+                style: style, direction: 1, current: swatch, target: swatch,
+                paper: .white, touchHeight: 0.5
+            )
+            defer { turn.cancelAnimation() }
+            turn.settle(to: 1, velocity: 0, speedMultiplier: 1) {}
+            let normalDuration = turn.duration
+            XCTAssertTrue(turn.isAnimatingCommit)
+            XCTAssertEqual(normalDuration, style == .curl ? 0.46 : 0.30, accuracy: 0.01)
+
+            turn.update(progress: 0.35)
+            turn.accelerate(speedMultiplier: 3.0)
+            XCTAssertEqual(turn.progress, 0.35, accuracy: 0.001, "Accelerating mid-turn must not jump backwards")
+            XCTAssertLessThan(turn.duration, normalDuration * 0.55)
+
+            // Requesting a slower multiplier must never slow down an already-accelerated turn.
+            let acceleratedDuration = turn.duration
+            turn.accelerate(speedMultiplier: 1.8)
+            XCTAssertLessThanOrEqual(turn.duration, acceleratedDuration + 0.001)
+        }
+    }
+
+    func testRapidTurnPageRequestsAccelerateAndChainAcrossMultiplePages() async throws {
+        let text = String(repeating: "快速连续点击翻页时，动画应当平滑加速并连续翻过多个页面而不丢点击。\n", count: 180)
+        for style in 0...2 {
+            var currentPage = 1
+            let reader = pagedReader(
+                text: text, title: "快速翻页", animation: style, fontSize: 22,
+                currentPage: Binding(get: { currentPage }, set: { currentPage = $0 })
+            )
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            let host = UIHostingController(rootView: reader)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            host.view.layoutIfNeeded()
+            await Task.yield()
+
+            let view = try XCTUnwrap(findTextView(host.view))
+            let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+            defer { coordinator.invalidate() }
+            coordinator.scroll(to: 0, in: view)
+            let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+            XCTAssertGreaterThanOrEqual(pages.count, 6)
+
+            // Issue #48: firing 4 rapid taps back-to-back accelerates the active turn and queues the rest.
+            let started = CACurrentMediaTime()
+            coordinator.turnPage(1)
+            let initialTurn = try XCTUnwrap(findPageTurnView(in: window), "style=\(style)")
+            let normalDuration = initialTurn.duration
+            coordinator.turnPage(1)
+            coordinator.turnPage(1)
+            coordinator.turnPage(1)
+            XCTAssertEqual(coordinator.pendingTurnCount, 3, "Three follow-up taps should queue instead of dropping")
+            XCTAssertLessThan(initialTurn.duration, normalDuration, "Active turn must accelerate immediately on rapid tap")
+
+            var finished = false
+            for _ in 0..<120 {
+                if findPageTurnView(in: window) == nil && coordinator.pendingTurnCount == 0 {
+                    finished = true
+                    break
+                }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            let elapsed = CACurrentMediaTime() - started
+            XCTAssertTrue(finished, "Rapid turn chain should finish cleanly in style=\(style)")
+            XCTAssertEqual(view.contentOffset.y, pages[4].offset, accuracy: 0.5, "All 4 rapid turns must advance to page 5 in style=\(style)")
+            // Give the main-queue deferred metrics flush a tick to land.
+            try await Task.sleep(nanoseconds: 30_000_000)
+            XCTAssertEqual(currentPage, 5, "Deferred page metric should reconcile after rapid chain in style=\(style)")
+            let fourNormalTurns = normalDuration * 4
+            XCTAssertLessThan(elapsed, fourNormalTurns, "Chained rapid turns should finish faster than 4 unaccelerated turns in style=\(style)")
+
+            // Opposite tap cancels an unstarted queued turn rather than overshooting.
+            coordinator.turnPage(1)
+            coordinator.turnPage(1)
+            XCTAssertEqual(coordinator.pendingTurnCount, 1)
+            coordinator.turnPage(-1)
+            XCTAssertEqual(coordinator.pendingTurnCount, 0)
+            coordinator.cancelTurn()
+        }
+    }
+
+    func testLegacySheetConfiguratorsIgnoreDismissingHierarchy() async throws {
+        ReadingCompatibility.legacyUIOverrideForTesting = true
+        defer { ReadingCompatibility.legacyUIOverrideForTesting = nil }
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 768, height: 1024))
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        let sheetView = ReadingNavigationStack {
+            ScrollView {
+                Text("外观设置")
+                    .frame(maxWidth: .infinity, minHeight: 600)
+            }
+            .navigationTitle("阅读样式")
+        }
+        .readingPresentationDetents([.medium, .large])
+        .readingPresentationDragIndicator()
+        .readerSheetAllowsInlineScrolling()
+
+        let presented = UIHostingController(rootView: sheetView)
+        root.present(presented, animated: false)
+        presented.view.layoutIfNeeded()
+        for _ in 0..<20 {
+            presented.view.layoutIfNeeded()
+            if let sheet = presented.sheetPresentationController,
+               sheet.detents.count == 2,
+               sheet.prefersGrabberVisible,
+               !sheet.prefersScrollingExpandsWhenScrolledToEdge {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let sheet = try XCTUnwrap(presented.sheetPresentationController)
+        XCTAssertEqual(sheet.detents.count, 2)
+        XCTAssertTrue(sheet.prefersGrabberVisible)
+        XCTAssertFalse(sheet.prefersScrollingExpandsWhenScrolledToEdge)
+
+        func collectControllers(_ vc: UIViewController) -> [UIViewController] {
+            [vc] + vc.children.flatMap(collectControllers)
+        }
+        let descendants = collectControllers(presented)
+        let leaf = try XCTUnwrap(descendants.last)
+        XCTAssertFalse(leaf.isInDismissingHierarchy)
+        XCTAssertNotNil(leaf.enclosingSheetPresentation())
+
+        // Issue #47: once animated dismissal starts, enclosingSheetPresentation must return nil
+        // and layout callbacks must not re-mutate sheet detents mid-transition.
+        let dismissed = expectation(description: "Sheet animated dismissal completed")
+        presented.dismiss(animated: true) {
+            dismissed.fulfill()
+        }
+        XCTAssertTrue(presented.isBeingDismissed)
+        XCTAssertTrue(leaf.isInDismissingHierarchy)
+        XCTAssertNil(leaf.enclosingSheetPresentation())
+        for vc in descendants {
+            vc.viewDidLayoutSubviews()
+        }
+        XCTAssertTrue(presented.isBeingDismissed)
+        await fulfillment(of: [dismissed], timeout: 5)
+        XCTAssertNil(root.presentedViewController)
+    }
+
     func testAnimatedPageTurnMatchesLiveTextWeightAndCommitsBeforeRemovingOverlay() async throws {
         let text = String(repeating: "一个红色的光团在他的手心诞生，就在下一刻光明大放。剧烈的强光辐冲四面八方。\n", count: 80)
         let paperSwatch = UIGraphicsImageRenderer(bounds: CGRect(x: 0, y: 0, width: 16, height: 16)).image { ctx in
