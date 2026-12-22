@@ -626,8 +626,11 @@ final class ReaderPagingGeometryTests: XCTestCase {
     }
 
     func testBackwardTapAnimatesTheLastPageBeforeTheLiveViewSettles() async throws {
+        let text = String(repeating: "正文第一行，回翻应当显示本章最后一页。\n", count: 70) + "尾声。"
         for delayed in [false, true] {
-            var current = pagedReader(text: "下一章。", title: "第二章", animation: 0)
+            // Identical body heights exercise the path without a content-size change.
+            var current = pagedReader(text: delayed ? text : "下一章。", title: "第二章", animation: 0,
+                                      fontSize: 23, lineSpacing: 10, paragraphSpacing: 0)
             current.chapterIndex = 1
             current.adjacentChapterIndex = { $0 < 0 ? 0 : nil }
             current.confinesTurnToReader = true
@@ -651,9 +654,8 @@ final class ReaderPagingGeometryTests: XCTestCase {
                 host.view.layoutIfNeeded()
                 await Task.yield()
             }
-            var previous = pagedReader(text: String(repeating: "正文第一行，回翻应当显示本章最后一页。\n", count: 70) + "尾声。",
-                                       title: "第一章", animation: 0, fontSize: 23, lineSpacing: 10,
-                                       paragraphSpacing: 0, requestedPosition: Int.max)
+            var previous = pagedReader(text: text, title: "第一章", animation: 0, fontSize: 23,
+                                       lineSpacing: 10, paragraphSpacing: 0, requestedPosition: Int.max)
             previous.chapterGeneration = 1
             previous.confinesTurnToReader = true
             host.rootView = previous
@@ -665,6 +667,11 @@ final class ReaderPagingGeometryTests: XCTestCase {
             let last = try XCTUnwrap(pages.last)
             let expected = coordinator.pageImage(last, in: view, fullCanvas: false)
             XCTAssertEqual(try XCTUnwrap(turn.targetImage.pngData()), try XCTUnwrap(expected.pngData()))
+            for _ in 0..<100 where turn.superview != nil {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertNil(turn.superview)
+            XCTAssertEqual(view.contentOffset.y, last.offset, accuracy: 0.5)
         }
     }
 

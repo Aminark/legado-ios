@@ -458,6 +458,9 @@ struct ReaderTextView: UIViewRepresentable {
                 headingTopSpacing: startsWithHeading ? typography.titleTopSpacing : 0
             )
             view.textStorage.setAttributedString(rendered)
+            // Finish UITextView's offset adjustments before restoring the target.
+            // Equal-height chapters may never trigger another size notification.
+            if chapterChanged, effectivePageAnimation != 3 { view.layoutIfNeeded() }
             context.coordinator.isApplyingContent = false
             context.coordinator.scroll(to: position, in: view)
             let generation = context.coordinator.layoutGeneration
