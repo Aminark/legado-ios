@@ -86,7 +86,7 @@ enum WebDAVKeychain {
     }
 }
 
-/// Manages WebDAV settings persistence, manual and automatic backups, history
+/// Manages backup settings persistence, manual and automatic backups, history
 /// browsing, retention pruning, and preview-before-merge cloud restores.
 @MainActor
 final class WebDAVBackupCoordinator: ObservableObject {
@@ -95,14 +95,17 @@ final class WebDAVBackupCoordinator: ObservableObject {
 
     @Published var settings: WebDAVBackupSettings {
         didSet {
-            if settings.serverURL != oldValue.serverURL || settings.remoteDirectory != oldValue.remoteDirectory
-                || settings.username != oldValue.username {
+            let changedFolder = settings.serverURL != oldValue.serverURL || settings.remoteDirectory != oldValue.remoteDirectory
+                || settings.username != oldValue.username || settings.driveFolder != oldValue.driveFolder
+            if changedFolder || settings.provider != oldValue.provider {
                 backups = []
                 previewBackup = nil
                 previewFileName = nil
-                settings.lastBackupAt = nil
-                settings.lastFailureAt = nil
-                settings.lastStatusMessage = nil
+                if changedFolder {
+                    settings.lastBackupAt = nil
+                    settings.lastFailureAt = nil
+                    settings.lastStatusMessage = nil
+                }
                 clearStatus()
             }
         }
@@ -142,6 +145,36 @@ final class WebDAVBackupCoordinator: ObservableObject {
         )
     }
 
+    var storage: BackupStorage? {
+        switch settings.provider {
+        case .webDAV: credentials.isConfigured ? .webDAV(credentials) : nil
+        case .iCloud: settings.driveFolder.map(BackupStorage.iCloud)
+        }
+    }
+
+    @Published private(set) var checkingContainer = false
+
+    func useDefaultFolderIfAvailable() async {
+        guard settings.provider == .iCloud, settings.driveFolder == nil, !checkingContainer else { return }
+        checkingContainer = true
+        defer { checkingContainer = false }
+        guard let folder = await DriveFolder.automaticIfAvailable(),
+              settings.provider == .iCloud, settings.driveFolder == nil else { return }
+        settings.driveFolder = folder
+        persistConfiguration()
+    }
+
+    func chooseFolder(_ result: Result<URL, Error>) {
+        guard !isWorking, settings.provider == .iCloud else { return }
+        do {
+            settings.driveFolder = try DriveFolder(selecting: result.get())
+            guard persistConfiguration() else { return }
+            Task { await refreshHistory() }
+        } catch {
+            if (error as NSError).code != NSUserCancelledError { setError(error.localizedDescription) }
+        }
+    }
+
     @discardableResult
     func persistConfiguration() -> Bool {
         if password != persistedPassword {
@@ -179,8 +212,8 @@ final class WebDAVBackupCoordinator: ObservableObject {
     func refreshHistory() async {
         guard !isWorking else { return }
         guard persistConfiguration() else { return }
-        guard credentials.isConfigured else {
-            setError("请先填写 WebDAV 地址、账号和密码")
+        guard let storage else {
+            setError(settings.provider == .iCloud ? "请先选择 iCloud Drive 文件夹" : "请先填写 WebDAV 地址、账号和密码")
             return
         }
         isWorking = true
@@ -188,7 +221,7 @@ final class WebDAVBackupCoordinator: ObservableObject {
         clearStatus()
         defer { isWorking = false }
         do {
-            backups = try await client.listBackups(credentials: credentials)
+            backups = try await storage.list(using: client)
             setSuccess("列表已更新", detail: backups.isEmpty ? "云端暂无备份文件" : "共找到 \(backups.count) 份历史备份")
         } catch {
             setError(error.localizedDescription)
@@ -198,18 +231,18 @@ final class WebDAVBackupCoordinator: ObservableObject {
     func backupNow(flushLibraries: @escaping @MainActor () async -> Void) async {
         guard !isWorking else { return }
         guard persistConfiguration() else { return }
-        guard credentials.isConfigured else {
-            setError("请先填写 WebDAV 地址、账号和密码")
+        guard let storage else {
+            setError(settings.provider == .iCloud ? "请先选择 iCloud Drive 文件夹" : "请先填写 WebDAV 地址、账号和密码")
             return
         }
         isWorking = true
-        workingLabel = settings.includeLocalBooks ? "正在打包书库并上传至 WebDAV…" : "正在上传书库备份…"
+        workingLabel = "正在备份到 \(settings.provider.rawValue)…"
         clearStatus()
         defer { isWorking = false }
         do {
             await flushLibraries()
-            let summary = try await executeBackupUpload()
-            setSuccess("已上传云端备份", detail: summary)
+            let summary = try await executeBackupUpload(to: storage)
+            setSuccess(settings.provider == .iCloud ? "已写入 iCloud Drive 文件夹" : "已上传云端备份", detail: summary)
         } catch {
             settings.lastFailureAt = Date()
             settings.lastStatusMessage = "失败：\(error.localizedDescription)"
@@ -220,7 +253,7 @@ final class WebDAVBackupCoordinator: ObservableObject {
 
     func runAutomaticBackupIfDue(flushLibraries: @escaping @MainActor () async -> Void) {
         guard !isWorking else { return }
-        guard WebDAVAutoBackupPolicy.shouldRunAutomaticBackup(
+        guard let storage, WebDAVAutoBackupPolicy.shouldRunAutomaticBackup(
             settings: settings,
             hasPassword: !password.isEmpty
         ) else { return }
@@ -231,19 +264,19 @@ final class WebDAVBackupCoordinator: ObservableObject {
             defer { self.isWorking = false }
             do {
                 await flushLibraries()
-                let detail = try await self.executeBackupUpload()
-                DiagnosticLog.shared.record(category: "云同步", message: "WebDAV 自动备份成功：\(detail)")
+                let detail = try await self.executeBackupUpload(to: storage)
+                DiagnosticLog.shared.record(category: "云同步", message: "\(self.settings.provider.rawValue) 自动备份成功：\(detail)")
             } catch {
                 self.settings.lastFailureAt = Date()
                 self.settings.lastStatusMessage = "自动备份失败：\(error.localizedDescription)"
                 self.persistConfiguration()
-                DiagnosticLog.shared.record(.error, category: "云同步", message: "WebDAV 自动备份失败：\(error.localizedDescription)")
+                DiagnosticLog.shared.record(.error, category: "云同步", message: "\(self.settings.provider.rawValue) 自动备份失败：\(error.localizedDescription)")
             }
         }
     }
 
     func downloadAndPreview(_ remote: WebDAVRemoteBackup) async {
-        guard !isWorking else { return }
+        guard let storage, !isWorking else { return }
         guard persistConfiguration() else { return }
         isWorking = true
         workingLabel = "正在下载并校验 \(remote.fileName)…"
@@ -257,7 +290,7 @@ final class WebDAVBackupCoordinator: ObservableObject {
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
         do {
-            _ = try await client.download(remoteFileName: remote.fileName, credentials: credentials, to: tempFile)
+            try await storage.download(remote.fileName, to: tempFile, using: client)
             let service = try await Task.detached(priority: .userInitiated) {
                 try LibraryBackupService.live()
             }.value
@@ -294,13 +327,13 @@ final class WebDAVBackupCoordinator: ObservableObject {
     }
 
     func deleteRemoteBackup(_ remote: WebDAVRemoteBackup) async {
-        guard !isWorking else { return }
+        guard let storage, !isWorking else { return }
         isWorking = true
         workingLabel = "正在删除云端备份…"
         clearStatus()
         defer { isWorking = false }
         do {
-            try await client.delete(remoteFileName: remote.fileName, credentials: credentials)
+            try await storage.delete(remote.fileName, using: client)
             backups.removeAll { $0.id == remote.id }
             if previewFileName == remote.fileName {
                 previewBackup = nil
@@ -312,7 +345,7 @@ final class WebDAVBackupCoordinator: ObservableObject {
         }
     }
 
-    private func executeBackupUpload() async throws -> String {
+    private func executeBackupUpload(to storage: BackupStorage) async throws -> String {
         let includeLocal = settings.includeLocalBooks
         let service = try await Task.detached(priority: .userInitiated) {
             try LibraryBackupService.live()
@@ -321,10 +354,9 @@ final class WebDAVBackupCoordinator: ObservableObject {
         defer { try? FileManager.default.removeItem(at: exported.url) }
 
         let fileName = WebDAVAutoBackupPolicy.makeBackupFileName()
-        let activeCreds = credentials
-        try await client.upload(fileURL: exported.url, remoteFileName: fileName, credentials: activeCreds)
+        try await storage.upload(exported.url, named: fileName, using: client)
 
-        let listed = try await client.listBackups(credentials: activeCreds)
+        let listed = try await storage.list(using: client)
         let obsolete = WebDAVAutoBackupPolicy.backupsToPrune(
             from: listed,
             maxRetained: settings.maxRetainedBackups,
@@ -333,7 +365,7 @@ final class WebDAVBackupCoordinator: ObservableObject {
         var deleted = Set<String>()
         for item in obsolete {
             do {
-                try await client.delete(remoteFileName: item.fileName, credentials: activeCreds)
+                try await storage.delete(item.fileName, using: client)
                 deleted.insert(item.id)
             } catch {
                 DiagnosticLog.shared.record(.error, category: "云同步", message: "清理 \(item.fileName) 失败：\(error.localizedDescription)")
@@ -383,7 +415,7 @@ final class ReaderProgressSync: ObservableObject {
     struct Conflict {
         let remote: WebDAVClient.ProgressFile
         let key: String
-        let credentials: WebDAVCredentials
+        let storage: BackupStorage
     }
 
     @Published private(set) var conflict: Conflict?
@@ -394,15 +426,21 @@ final class ReaderProgressSync: ObservableObject {
     private var revision = UUID()
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
-    private func context(_ book: BookProgress) -> (WebDAVCredentials, String)? {
+    private func context(_ book: BookProgress) -> (BackupStorage, String)? {
         let defaults = UserDefaults.standard
         guard defaults.bool(forKey: "webdavReadingProgress") else { return nil }
-        var credentials = WebDAVBackupCoordinator.shared.credentials
-        guard credentials.isConfigured else { return nil }
-        credentials.remoteDirectory = WebDAVClient.progressDirectory(readingDirectory: defaults.string(forKey: "webdavReadingDirectory"))
-        let parts = [credentials.serverURL, credentials.remoteDirectory, credentials.username, book.name, book.author]
+        guard var storage = WebDAVBackupCoordinator.shared.storage else { return nil }
+        let parts: [String]
+        switch storage {
+        case .webDAV(var credentials):
+            credentials.remoteDirectory = WebDAVClient.progressDirectory(readingDirectory: defaults.string(forKey: "webdavReadingDirectory"))
+            parts = [credentials.serverURL, credentials.remoteDirectory, credentials.username, book.name, book.author]
+            storage = .webDAV(credentials)
+        case .iCloud(let folder):
+            parts = ["iCloud Drive", folder.id.uuidString, book.name, book.author]
+        }
         let key = "readingSync." + ((try? JSONEncoder().encode(parts)) ?? Data()).base64EncodedString()
-        return (credentials, key)
+        return (storage, key)
     }
 
     private func remember(_ local: BookProgress, _ remote: BookProgress, key: String) {
@@ -452,10 +490,10 @@ final class ReaderProgressSync: ObservableObject {
 
     func check(_ local: BookProgress) {
         reset()
-        guard let (credentials, key) = context(local) else { status = "请先在 WebDAV 云备份中配置跨设备续读"; return }
+        guard let (storage, key) = context(local) else { status = "请先在自动备份中配置跨设备续读"; return }
         startSync { [self] token in
             do {
-                let file = try await client.readProgress(for: local, credentials: credentials)
+                let file = try await storage.readProgress(for: local, using: client)
                 guard revision == token, !Task.isCancelled else { return }
                 if let file {
                     let baseline = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(BookProgress.SyncBaseline.self, from: $0) }
@@ -466,44 +504,44 @@ final class ReaderProgressSync: ObservableObject {
                         status = "进度已同步"
                         return
                     case .choose:
-                        conflict = Conflict(remote: file, key: key, credentials: credentials)
+                        conflict = Conflict(remote: file, key: key, storage: storage)
                         status = "发现不同的云端进度"
                         return
                     case .upload: break
                     }
                 }
-                try await client.writeProgress(local, replacing: file, credentials: credentials)
+                try await storage.writeProgress(local, replacing: file, using: client)
                 guard revision == token, !Task.isCancelled else { return }
                 remember(local, local, key: key)
                 status = "已保存本机进度"
             } catch {
-                await handle(error, local: local, credentials: credentials, key: key, token: token)
+                await handle(error, local: local, storage: storage, key: key, token: token)
             }
         }
     }
 
     func keepLocal(_ local: BookProgress) {
-        guard !busy, let choice = conflict, let (credentials, key) = context(local), key == choice.key, credentials == choice.credentials else { return }
+        guard !busy, let choice = conflict, let (storage, key) = context(local), key == choice.key, storage == choice.storage else { return }
         startSync { [self] token in
             do {
-                try await client.writeProgress(local, replacing: choice.remote, credentials: credentials)
+                try await storage.writeProgress(local, replacing: choice.remote, using: client)
                 guard revision == token, !Task.isCancelled else { return }
                 remember(local, local, key: choice.key)
                 status = "已保存本机进度"
             } catch {
-                await handle(error, local: local, credentials: credentials, key: key, token: token)
+                await handle(error, local: local, storage: storage, key: key, token: token)
             }
         }
     }
 
-    private func handle(_ error: Error, local: BookProgress, credentials: WebDAVCredentials, key: String, token: UUID) async {
+    private func handle(_ error: Error, local: BookProgress, storage: BackupStorage, key: String, token: UUID) async {
         guard revision == token, !Task.isCancelled else { return }
         guard case WebDAVError.unexpectedStatus(412, _) = error else { status = error.localizedDescription; return }
         do {
-            let updated = try await client.readProgress(for: local, credentials: credentials)
+            let updated = try await storage.readProgress(for: local, using: client)
             guard revision == token, !Task.isCancelled else { return }
             if let updated {
-                conflict = Conflict(remote: updated, key: key, credentials: credentials)
+                conflict = Conflict(remote: updated, key: key, storage: storage)
                 status = "另一台设备刚更新了进度，请重新选择"
             } else {
                 conflict = nil
@@ -513,7 +551,7 @@ final class ReaderProgressSync: ObservableObject {
     }
 
     func accept(_ local: BookProgress) -> Bool {
-        guard let choice = conflict, let (credentials, key) = context(local), key == choice.key, credentials == choice.credentials else { return false }
+        guard let choice = conflict, let (storage, key) = context(local), key == choice.key, storage == choice.storage else { return false }
         remember(local, choice.remote.progress, key: choice.key)
         status = "已采用云端位置"
         return true

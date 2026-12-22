@@ -9,6 +9,12 @@
 
 在独立仓库根目录打开 `Legado.xcodeproj`，选择 `Legado` Scheme。真机运行需要自行设置签名团队；请勿将证书或描述文件提交到仓库。
 
+## iCloud Drive 自动目录
+
+默认构建兼容无 iCloud 权限的签名，用户可通过系统目录选择器授权。需要让 TestFlight 用户直接使用「iCloud Drive/Legado」时，发布团队应为 App ID 启用 iCloud Documents，在开发者账户关联容器 `iCloud.com.epiboly.legado`，并为归档构建设置 `LEGADO_CLOUD_ENTITLEMENTS=App/LegadoCloud.entitlements`。确认签名描述文件包含对应权限。若使用其他容器，请同步调整 entitlements、Info.plist 中的 NSUbiquitousContainers 和 DriveFolder.containerID。
+
+首次选择 iCloud Drive 时，应用检查容器是否可用。系统将容器内的 `Documents` 显示为 Legado，备份和进度分别位于其下的 `LegadoBackups` 和 `bookProgress`。首次写入后在「文件」中确认。已授权的自选目录继续使用，原文件不会自动迁移。自动目录暂时不可用时会报告错误，避免静默写到其他位置。
+
 ## 代码结构
 
 | 路径 | 用途 |

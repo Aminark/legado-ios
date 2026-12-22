@@ -1,8 +1,32 @@
 import Foundation
 
 /// Persisted configuration (excluding password, which is stored in Keychain)
-/// and pure scheduling/retention rules for automatic WebDAV backups.
+/// and pure scheduling/retention rules for automatic backups.
 public struct WebDAVBackupSettings: Codable, Equatable, Sendable {
+    // Optional fields keep existing webdavBackupSettingsV1 records decodable.
+    private var selectedProvider: BackupProvider?
+    public var driveFolder: DriveFolder?
+    private var inactiveStatus: Status?
+
+    private struct Status: Codable, Equatable, Sendable {
+        var backup: Date?
+        var failure: Date?
+        var message: String?
+    }
+
+    public var provider: BackupProvider {
+        get { selectedProvider ?? .webDAV }
+        set {
+            guard newValue != provider else { return }
+            let old = Status(backup: lastBackupAt, failure: lastFailureAt, message: lastStatusMessage)
+            lastBackupAt = inactiveStatus?.backup
+            lastFailureAt = inactiveStatus?.failure
+            lastStatusMessage = inactiveStatus?.message
+            inactiveStatus = old
+            selectedProvider = newValue
+        }
+    }
+
     public var serverURL: String
     public var remoteDirectory: String
     public var username: String
@@ -47,11 +71,14 @@ public enum WebDAVAutoBackupPolicy {
         hasPassword: Bool,
         now: Date = Date()
     ) -> Bool {
-        guard settings.autoBackupEnabled,
-              hasPassword,
-              !settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !settings.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return false
+        guard settings.autoBackupEnabled else { return false }
+        switch settings.provider {
+        case .webDAV:
+            guard hasPassword,
+                  !settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !settings.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        case .iCloud:
+            guard settings.driveFolder != nil else { return false }
         }
         if let lastFailure = settings.lastFailureAt,
            now.timeIntervalSince(lastFailure) < failureBackoffSeconds {

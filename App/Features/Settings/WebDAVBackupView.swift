@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct WebDAVBackupView: View {
     @ObservedObject private var coordinator = WebDAVBackupCoordinator.shared
@@ -9,7 +10,6 @@ struct WebDAVBackupView: View {
     @EnvironmentObject private var rss: RSSLibraryModel
     @EnvironmentObject private var subscriptions: RuleSubscriptionModel
     @AppStorage("webdavReadingProgress") private var syncProgress = false
-    @AppStorage("webdavReadingDirectory") private var readingDirectory = "legado"
     @State private var deletingBackup: WebDAVRemoteBackup?
 
     private static let dateFormatter: DateFormatter = {
@@ -22,48 +22,20 @@ struct WebDAVBackupView: View {
 
     var body: some View {
         Form {
-            connectionSection
+            automationSection
             Section {
                 Toggle("同步单本阅读进度", isOn: $syncProgress)
-                if syncProgress {
-                    TextField("安卓阅读目录", text: $readingDirectory).textInputAutocapitalization(.never).autocorrectionDisabled()
-                }
             } header: { Text("跨设备续读") } footer: {
-                Text("使用上面的 WebDAV 服务器和账号。目录填安卓阅读设置中的 WebDAV 文件夹，默认 legado。打开在线文字书时检查进度，退出时保存。")
+                Text("使用同一存储位置。打开书架中的在线文字书时检查进度，退出时保存。")
             }
-            automationSection
             actionSection
             if let preview = coordinator.previewBackup {
                 restorePreviewSection(preview)
             }
             historySection
-            if coordinator.isWorking {
-                Section {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text(coordinator.workingLabel)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            if let status = coordinator.statusMessage {
-                Section {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label(
-                            status,
-                            systemImage: coordinator.isStatusError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
-                        )
-                        .foregroundStyle(coordinator.isStatusError ? Color.red : Color.green)
-                        if let detail = coordinator.statusDetail {
-                            Text(detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
+            BackupStatusSection(coordinator: coordinator)
         }
-        .navigationTitle("WebDAV 云备份")
+        .navigationTitle("自动备份")
         .navigationBarTitleDisplayMode(.inline)
         .disabled(coordinator.isWorking)
         .onDisappear { coordinator.persistConfiguration() }
@@ -79,33 +51,7 @@ struct WebDAVBackupView: View {
             }
             Button("取消", role: .cancel) { deletingBackup = nil }
         } message: {
-            Text("将从 WebDAV 服务器永久删除 \(deletingBackup?.fileName ?? "")。")
-        }
-    }
-
-    private var connectionSection: some View {
-        Section {
-            TextField("服务器地址（如 https://dav.jianguoyun.com/dav/）", text: $coordinator.settings.serverURL)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .disableAutocorrection(true)
-            TextField("远端目录（如 LegadoBackups）", text: $coordinator.settings.remoteDirectory)
-                .textInputAutocapitalization(.never)
-                .disableAutocorrection(true)
-            TextField("账号", text: $coordinator.settings.username)
-                .textInputAutocapitalization(.never)
-                .disableAutocorrection(true)
-            SecureField("密码或应用专用密码", text: $coordinator.password)
-                .textInputAutocapitalization(.never)
-                .disableAutocorrection(true)
-            Button("测试连接并刷新列表") {
-                Task { await coordinator.testConnection() }
-            }
-            .disabled(!coordinator.credentials.isConfigured)
-        } header: {
-            Text("WebDAV 服务器")
-        } footer: {
-            Text("支持坚果云、Nextcloud、Alist、群晖等标准 WebDAV 服务。密码保存在本机钥匙串；无钥匙串权限时保存在本机受保护的文件中。")
+            Text("将从 \(coordinator.settings.provider.rawValue) 永久删除 \(deletingBackup?.fileName ?? "")。")
         }
     }
 
@@ -113,7 +59,18 @@ struct WebDAVBackupView: View {
         Section {
             Toggle("开启自动备份", isOn: $coordinator.settings.autoBackupEnabled)
                 .onChange(of: coordinator.settings.autoBackupEnabled) { _ in coordinator.persistConfiguration() }
-            Picker("自动备份间隔", selection: $coordinator.settings.autoBackupIntervalHours) {
+            NavigationLink {
+                BackupLocationView(coordinator: coordinator)
+            } label: {
+                HStack {
+                    Text("存储位置")
+                    Spacer()
+                    Text(coordinator.settings.provider.rawValue + (coordinator.storage == nil ? " · 待配置" : ""))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("backup.location")
+            Picker("备份间隔", selection: $coordinator.settings.autoBackupIntervalHours) {
                 Text("每 6 小时").tag(6)
                 Text("每 12 小时").tag(12)
                 Text("每 24 小时").tag(24)
@@ -121,10 +78,10 @@ struct WebDAVBackupView: View {
             }
             .disabled(!coordinator.settings.autoBackupEnabled)
             .onChange(of: coordinator.settings.autoBackupIntervalHours) { _ in coordinator.persistConfiguration() }
-            Toggle("备份包含本地 TXT 和 EPUB", isOn: $coordinator.settings.includeLocalBooks)
+            Toggle("包含本地 TXT 和 EPUB", isOn: $coordinator.settings.includeLocalBooks)
                 .onChange(of: coordinator.settings.includeLocalBooks) { _ in coordinator.persistConfiguration() }
             Stepper(
-                "最多保留历史版本：\(coordinator.settings.maxRetainedBackups) 份",
+                "保留历史版本 \(coordinator.settings.maxRetainedBackups) 份",
                 value: $coordinator.settings.maxRetainedBackups,
                 in: 1...30
             )
@@ -132,23 +89,21 @@ struct WebDAVBackupView: View {
             if let lastAt = coordinator.settings.lastBackupAt {
                 ReadingLabeledContent("上次成功备份", value: Self.dateFormatter.string(from: lastAt))
             }
-        } header: {
-            Text("自动备份策略")
         } footer: {
-            Text("应用启动时会按间隔自动检查并静默上传 .legadobackup 归档，超出保留上限的最旧历史版本会自动清理。")
+            Text("应用启动时检查是否到期。切换存储位置会沿用以上设置，历史备份留在原位置。")
         }
     }
 
     private var actionSection: some View {
-        Section("立即操作") {
-            Button("立即备份到 WebDAV", systemImage: "icloud.and.arrow.up") {
+        Section {
+            Button("立即备份", systemImage: "icloud.and.arrow.up") {
                 Task { await coordinator.backupNow(flushLibraries: waitForWrites) }
             }
-            .disabled(!coordinator.credentials.isConfigured)
+            .disabled(coordinator.storage == nil)
             Button("刷新云端历史版本", systemImage: "arrow.clockwise") {
                 Task { await coordinator.refreshHistory() }
             }
-            .disabled(!coordinator.credentials.isConfigured)
+            .disabled(coordinator.storage == nil)
         }
     }
 
@@ -262,5 +217,143 @@ struct WebDAVBackupView: View {
         async let loadRSS: Void = rss.load()
         async let loadSubs: Void = subscriptions.load()
         _ = await (loadBooks, loadSources, loadRules, loadActivity, loadRSS, loadSubs)
+    }
+}
+
+private struct BackupLocationView: View {
+    @ObservedObject var coordinator: WebDAVBackupCoordinator
+    @AppStorage("webdavReadingProgress") private var syncProgress = false
+    @AppStorage("webdavReadingDirectory") private var readingDirectory = "legado"
+    @State private var choosingFolder = false
+
+    var body: some View {
+        Form {
+            Section {
+                location(.webDAV, icon: "server.rack")
+                location(.iCloud, icon: "icloud")
+            } footer: {
+                Text("自动备份和单本续读使用选中的位置。")
+            }
+            if coordinator.settings.provider == .webDAV {
+                connectionSection
+            } else {
+                driveSection
+            }
+            BackupStatusSection(coordinator: coordinator)
+        }
+        .navigationTitle("存储位置")
+        .task(id: coordinator.settings.provider) { await coordinator.useDefaultFolderIfAvailable() }
+        .navigationBarTitleDisplayMode(.inline)
+        .disabled(coordinator.isWorking)
+        .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { coordinator.chooseFolder($0) }
+        .onDisappear { coordinator.persistConfiguration() }
+    }
+
+    private func location(_ provider: BackupProvider, icon: String) -> some View {
+        let selected = coordinator.settings.provider == provider
+        return Button {
+            guard !selected else { return }
+            coordinator.settings.provider = provider
+            coordinator.persistConfiguration()
+        } label: {
+            HStack {
+                Label(provider.rawValue, systemImage: icon).foregroundStyle(.primary)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark").font(.body.weight(.semibold)).accessibilityHidden(true)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var driveSection: some View {
+        Section {
+            if coordinator.checkingContainer {
+                ProgressView("正在检查 iCloud Drive…")
+            } else if coordinator.settings.driveFolder?.isAutomatic == true {
+                Label("iCloud Drive / Legado", systemImage: "folder")
+            } else if let folder = coordinator.settings.driveFolder {
+                Label(folder.name, systemImage: "folder")
+                Button("更换文件夹") { choosingFolder = true }
+                Button("取消文件夹授权", role: .destructive) {
+                    coordinator.settings.driveFolder = nil
+                    coordinator.persistConfiguration()
+                }
+            } else {
+                Button("选择 iCloud Drive 文件夹") { choosingFolder = true }
+            }
+        } footer: {
+            if coordinator.settings.driveFolder?.isAutomatic == true {
+                Text("备份和单本进度自动保存到 Legado 文件夹，由系统同步到同一 Apple 账户的设备。")
+            } else if !coordinator.checkingContainer {
+                Text("当前未使用应用专属目录。请在各设备选择 iCloud Drive 中同一个私人文件夹，首次授权后会记住位置。")
+            }
+        }
+    }
+
+    private var connectionSection: some View {
+        Section {
+            TextField("服务器地址（如 https://dav.jianguoyun.com/dav/）", text: $coordinator.settings.serverURL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .disableAutocorrection(true)
+            TextField("远端目录（如 LegadoBackups）", text: $coordinator.settings.remoteDirectory)
+                .textInputAutocapitalization(.never)
+                .disableAutocorrection(true)
+            TextField("账号", text: $coordinator.settings.username)
+                .textInputAutocapitalization(.never)
+                .disableAutocorrection(true)
+            SecureField("密码或应用专用密码", text: $coordinator.password)
+                .textInputAutocapitalization(.never)
+                .disableAutocorrection(true)
+            if syncProgress {
+                TextField("安卓阅读目录", text: $readingDirectory)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            Button("测试连接并刷新列表") {
+                Task { await coordinator.testConnection() }
+            }
+            .disabled(!coordinator.credentials.isConfigured)
+        } header: {
+            Text("WebDAV 服务器")
+        } footer: {
+            Text("支持坚果云、Nextcloud、Alist、群晖等标准 WebDAV 服务。密码保存在本机钥匙串；无钥匙串权限时保存在本机受保护的文件中。")
+            if syncProgress { Text("安卓阅读目录应与安卓端设置一致，默认为 legado。") }
+        }
+    }
+}
+
+private struct BackupStatusSection: View {
+    @ObservedObject var coordinator: WebDAVBackupCoordinator
+
+    var body: some View {
+        if coordinator.isWorking {
+            Section {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(coordinator.workingLabel)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        if let status = coordinator.statusMessage {
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(
+                        status,
+                        systemImage: coordinator.isStatusError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                    )
+                    .foregroundStyle(coordinator.isStatusError ? Color.red : Color.green)
+                    if let detail = coordinator.statusDetail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 }
