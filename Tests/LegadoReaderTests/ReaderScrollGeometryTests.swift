@@ -306,23 +306,35 @@ final class ReaderPagingGeometryTests: XCTestCase {
 
     func testRapidTurnPacerAcceleratesDuringBurstAndResetsAfterPause() {
         var pacer = ReaderRapidTurnPacer()
-        let first = pacer.recordTurn(at: 10.0)
+        let first = pacer.recordTurn(1, at: 10.0)
         XCTAssertEqual(first, 1.0, accuracy: 0.001)
         XCTAssertEqual(pacer.streak, 0)
 
         var previous = first
         for step in 1...5 {
-            let next = pacer.recordTurn(at: 10.0 + Double(step) * 0.14)
+            let next = pacer.recordTurn(1, at: 10.0 + Double(step) * 0.14)
             XCTAssertGreaterThan(next, previous, "Consecutive rapid taps should monotonically accelerate")
             previous = next
         }
-        XCTAssertEqual(previous, 4.4, accuracy: 0.001)
-        XCTAssertEqual(pacer.currentMultiplier(at: 10.85), 4.4, accuracy: 0.001)
-        XCTAssertEqual(pacer.currentMultiplier(at: 11.4), 1.0, accuracy: 0.001)
-
-        // Pausing beyond the burst window restores relaxed single-turn speed.
-        XCTAssertEqual(pacer.recordTurn(at: 11.4), 1.0, accuracy: 0.001)
+        XCTAssertEqual(previous, 2, accuracy: 0.001)
+        XCTAssertEqual(pacer.recordTurn(1, at: 10.8), 2)
+        XCTAssertEqual(pacer.currentMultiplier(at: 10.85), 2)
+        XCTAssertEqual(pacer.recordTurn(-1, at: 10.9), 1)
+        XCTAssertEqual(pacer.recordTurn(-1, at: 11.0), 1.25)
+        XCTAssertEqual(pacer.currentMultiplier(at: 11.35), 1)
+        XCTAssertEqual(pacer.recordTurn(-1, at: 11.35), 1)
         XCTAssertEqual(pacer.streak, 0)
+    }
+
+    func testRapidTurnDurationStaysVisibleEvenWithQueuedTaps() {
+        for style in [ReaderPageTurnStyle.cover, .slide, .curl] {
+            let full = ReaderPageTurnView.settleDuration(style: style, remaining: 1, boundsWidth: 390,
+                                                        velocity: 0, speedMultiplier: 8)
+            XCTAssertEqual(full, style == .curl ? 0.25 : 0.17, accuracy: 0.001)
+            let tail = ReaderPageTurnView.settleDuration(style: style, remaining: 0.1, boundsWidth: 390,
+                                                        velocity: 0, speedMultiplier: 2)
+            XCTAssertEqual(tail, 0.12, accuracy: 0.001)
+        }
     }
 
     func testPageTurnViewAccelerateShortensRemainingDurationWithoutGoingBackwards() {
@@ -340,7 +352,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             turn.settle(to: 1, velocity: 0, speedMultiplier: 1) {}
             let normalDuration = turn.duration
             XCTAssertTrue(turn.isAnimatingCommit)
-            XCTAssertEqual(normalDuration, style == .curl ? 0.46 : 0.30, accuracy: 0.01)
+            XCTAssertEqual(normalDuration, style == .curl ? 0.50 : 0.34, accuracy: 0.01)
 
             turn.update(progress: 0.35)
             turn.accelerate(speedMultiplier: 3.0)

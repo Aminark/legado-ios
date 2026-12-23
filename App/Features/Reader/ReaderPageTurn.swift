@@ -9,19 +9,22 @@ enum ReaderPageTurnStyle: Int {
 /// Tracks consecutive tap-initiated page turns so casual reading keeps the full
 /// relaxed animation while rapid tapping smoothly accelerates to match cadence.
 struct ReaderRapidTurnPacer {
-    static let burstWindow: TimeInterval = 0.55
-    private static let multipliers: [Double] = [1.0, 1.7, 2.4, 3.2, 3.8, 4.4]
+    static let burstWindow: TimeInterval = 0.30
+    static let maximumMultiplier = 2.0
+    private static let multipliers: [Double] = [1.0, 1.25, 1.5, 1.7, 1.85, maximumMultiplier]
 
     private var lastRequestTime: CFTimeInterval?
+    private var lastDirection: Int?
     private(set) var streak = 0
 
-    mutating func recordTurn(at now: CFTimeInterval) -> Double {
-        if let last = lastRequestTime, now >= last, now - last <= Self.burstWindow {
+    mutating func recordTurn(_ direction: Int, at now: CFTimeInterval) -> Double {
+        if direction == lastDirection, let last = lastRequestTime, now >= last, now - last <= Self.burstWindow {
             streak = min(streak + 1, Self.multipliers.count - 1)
         } else {
             streak = 0
         }
         lastRequestTime = now
+        lastDirection = direction
         return Self.multipliers[streak]
     }
 
@@ -34,6 +37,7 @@ struct ReaderRapidTurnPacer {
 
     mutating func reset() {
         lastRequestTime = nil
+        lastDirection = nil
         streak = 0
     }
 }
@@ -127,10 +131,10 @@ final class ReaderPageTurnView: UIView {
         velocity: CGFloat,
         speedMultiplier: Double = 1
     ) -> TimeInterval {
-        let baseDuration = style == .curl ? 0.46 : 0.30
-        let speed = max(1, speedMultiplier)
+        let baseDuration = style == .curl ? 0.50 : 0.34
+        let speed = min(ReaderRapidTurnPacer.maximumMultiplier, max(1, speedMultiplier))
         let relativeVelocity = abs(velocity) / max(boundsWidth, 1)
-        let minimumDuration = speed > 1 ? (style == .curl ? 0.08 : 0.055) : 0.11
+        let minimumDuration = speed > 1 ? 0.12 : 0.11
         let scaledBase = baseDuration / speed
         return max(minimumDuration, scaledBase * Double(remaining) / max(1, Double(relativeVelocity) * 0.26))
     }
@@ -165,7 +169,7 @@ final class ReaderPageTurnView: UIView {
     /// Shortens the remaining time of an in-flight forward/backward commit
     /// animation from its exact current progress without a visual jump.
     func accelerate(speedMultiplier: Double) {
-        guard link != nil, endProgress == 1 else { return }
+        guard speedMultiplier > 1, link != nil, endProgress == 1 else { return }
         let current = progress
         let remaining = max(0, endProgress - current)
         guard remaining > 0.001 else { return }
@@ -176,7 +180,7 @@ final class ReaderPageTurnView: UIView {
             remaining: remaining,
             boundsWidth: bounds.width,
             velocity: 0,
-            speedMultiplier: max(speedMultiplier, 1.8)
+            speedMultiplier: speedMultiplier
         )
         guard accelerated < remainingCurrentTime else { return }
         startProgress = current

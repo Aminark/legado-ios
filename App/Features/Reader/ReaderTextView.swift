@@ -560,7 +560,7 @@ struct ReaderTextView: UIViewRepresentable {
         private var turnDismissLink: CADisplayLink?
         private var turnDismissFrames = 0
         private var rapidPacer = ReaderRapidTurnPacer()
-        private var queuedTurns: [(direction: Int, touchHeight: CGFloat)] = []
+        private var queuedTurns: [(direction: Int, touchHeight: CGFloat, speed: Double)] = []
         private var deferredTurnMetrics: (current: Int, total: Int)?
         private var deferredTurnPosition: (position: Int, pageChanged: Bool)?
 
@@ -1334,18 +1334,17 @@ struct ReaderTextView: UIViewRepresentable {
             if let activeTurn = turnView {
                 guard panDirection == nil, !awaitingPreviewChapter, activeTurn.isAnimatingCommit else { return }
                 if isAutoReading { resetAutoReadForPageChange() }
-                let speed = rapidPacer.recordTurn(at: CACurrentMediaTime())
+                let speed = rapidPacer.recordTurn(direction, at: CACurrentMediaTime())
                 if queuedTurns.last?.direction == -direction {
                     queuedTurns.removeLast()
                 } else if queuedTurns.count < Self.maxQueuedTurns {
-                    queuedTurns.append((direction, touchHeight))
+                    queuedTurns.append((direction, touchHeight, speed))
                 }
-                let acceleratedSpeed = max(speed, 1.8 + Double(queuedTurns.count) * 0.6)
-                activeTurn.accelerate(speedMultiplier: acceleratedSpeed)
+                if activeTurn.direction == direction { activeTurn.accelerate(speedMultiplier: speed) }
                 return
             }
             if isAutoReading { resetAutoReadForPageChange() }
-            let speed = rapidPacer.recordTurn(at: CACurrentMediaTime())
+            let speed = rapidPacer.recordTurn(direction, at: CACurrentMediaTime())
             let (minimum, maximum) = scrollLimits(for: view)
             if (direction < 0 && view.contentOffset.y <= minimum + 0.5) ||
                 (direction > 0 && view.contentOffset.y >= maximum - 0.5) {
@@ -1586,9 +1585,8 @@ struct ReaderTextView: UIViewRepresentable {
             prepareTurn(in: view, direction: nextTurn.direction, style: style,
                         touchHeight: nextTurn.touchHeight, carriedImage: carried)
             if turnView != nil {
-                let speed = max(rapidPacer.currentMultiplier(at: CACurrentMediaTime()),
-                                1.8 + Double(queuedTurns.count) * 0.6)
-                settleTurn(commit: true, velocity: 0, speedMultiplier: speed)
+                // Honor the tap cadence even if rendering outlasts the burst window.
+                settleTurn(commit: true, velocity: 0, speedMultiplier: nextTurn.speed)
             } else {
                 cancelTurn()
             }
