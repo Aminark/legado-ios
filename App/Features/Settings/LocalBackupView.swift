@@ -39,7 +39,8 @@ struct LocalBackupView: View {
                 do { try await inspect(incomingURL) }
                 catch { setError(error.localizedDescription) }
             }
-            .fileImporter(isPresented: $selecting, allowedContentTypes: [UTType(exportedAs: "com.epiboly.legado.library-backup")]) { result in
+            // Some Files providers report exported backups only as public.data.
+            .fileImporter(isPresented: $selecting, allowedContentTypes: [.data]) { result in
                 Task {
                     do { try await inspect(result.get()) }
                     catch { if (error as NSError).code != NSUserCancelledError { setError(error.localizedDescription) } }
@@ -187,11 +188,12 @@ struct LocalBackupView: View {
         message = nil
         messageDetail = nil
         preview = nil
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped { url.stopAccessingSecurityScopedResource() }
-            working = false
+        defer { working = false }
+        guard url.isFileURL, url.pathExtension.lowercased() == "legadobackup" else {
+            throw LibraryBackupError.invalid("请选择 .legadobackup 书库备份文件")
         }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let service = try await backupService()
         preview = try await service.prepare(url)
     }

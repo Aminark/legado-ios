@@ -271,6 +271,13 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["备份已导出"].waitForExistence(timeout: 10))
         app.buttons["选择备份文件"].tap()
         openImportFixtureFolder(in: app)
+        let other = app.collectionViews["File View"].cells.matching(NSPredicate(format: "label BEGINSWITH %@", "JSON-Source")).firstMatch
+        XCTAssertTrue(other.waitForExistence(timeout: 8))
+        other.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "请选择 .legadobackup")).firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["合并到当前书库"].exists)
+        app.buttons["选择备份文件"].tap()
+        openImportFixtureFolder(in: app)
         let file = app.collectionViews["File View"].cells.matching(NSPredicate(format: "label BEGINSWITH %@", "Reader-Library")).firstMatch
         XCTAssertTrue(file.waitForExistence(timeout: 8))
         XCTAssertTrue(file.isEnabled)
