@@ -113,7 +113,7 @@ struct LocalBackupView: View {
             }
             if incomingURL == nil {
                 Section("云端同步") {
-                    NavigationLink("WebDAV 自动备份与历史恢复") {
+                    NavigationLink("自动备份") {
                         WebDAVBackupView()
                     }
                 }

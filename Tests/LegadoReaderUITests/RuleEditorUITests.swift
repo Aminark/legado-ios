@@ -11,13 +11,57 @@ final class RuleEditorUITests: XCTestCase {
         checkChapterComments(in: app, reader: reader)
     }
 
+    func testAutomaticBackupStoragePicker() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoOtherSettings"]
+        app.launch()
+        let entry = app.buttons["自动备份"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        let location = app.buttons["backup.location"]
+        XCTAssertTrue(location.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textFields["账号"].exists)
+        let automatic = app.switches["开启自动备份"]
+        let includeFiles = app.switches["包含本地 TXT 和 EPUB"]
+        XCTAssertTrue(automatic.exists && includeFiles.exists)
+        let initial = includeFiles.value as? String
+        includeFiles.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        let changed = includeFiles.value as? String
+        XCTAssertNotEqual(initial, changed)
+        attach(app, name: "Shared backup policy")
+        location.tap()
+        XCTAssertTrue(app.buttons["iCloud Drive"].waitForExistence(timeout: 5))
+        let original = app.buttons["WebDAV"].isSelected ? "WebDAV" : "iCloud Drive"
+        app.buttons["iCloud Drive"].tap()
+        let choose = app.buttons["选择 iCloud Drive 文件夹"]
+        XCTAssertTrue(choose.waitForExistence(timeout: 5) || app.buttons["更换文件夹"].exists || app.staticTexts["iCloud Drive / Legado"].exists)
+        XCTAssertFalse(automatic.exists)
+        attach(app, name: "Storage location")
+        app.navigationBars["存储位置"].buttons.firstMatch.tap()
+        XCTAssertTrue(location.waitForExistence(timeout: 5))
+        XCTAssertEqual(includeFiles.value as? String, changed)
+        XCTAssertTrue(app.switches["同步单本阅读进度"].exists)
+        location.tap()
+        app.buttons["WebDAV"].tap()
+        XCTAssertTrue(app.textFields["账号"].waitForExistence(timeout: 3))
+        XCTAssertFalse(choose.exists)
+        app.buttons[original].tap()
+        app.navigationBars["存储位置"].buttons.firstMatch.tap()
+        XCTAssertTrue(includeFiles.waitForExistence(timeout: 5))
+        XCTAssertEqual(includeFiles.value as? String, changed)
+        includeFiles.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertEqual(includeFiles.value as? String, initial)
+    }
+
     func testCloudReadingUsesAndroidTitleThenSavesLocalReread() throws {
         guard let fixture = ProcessInfo.processInfo.environment["LEGADO_SEARCH_FLOW_FIXTURE_URL"],
               let url = URL(string: fixture), url.host == "127.0.0.1" else { throw XCTSkip("需要本地搜索回归服务") }
         let setup = XCUIApplication()
         setup.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoOtherSettings"]
         setup.launch()
-        setup.buttons["WebDAV 云备份"].tap()
+        setup.buttons["自动备份"].tap()
+        setup.buttons["backup.location"].tap()
+        if !setup.buttons["WebDAV"].isSelected { throw XCTSkip("当前模拟器正在使用其他存储位置") }
         let address = setup.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH %@", "服务器地址")).firstMatch
         XCTAssertTrue(address.waitForExistence(timeout: 10))
         let endpoint = url.deletingLastPathComponent().appendingPathComponent("dav").absoluteString
@@ -31,7 +75,8 @@ final class RuleEditorUITests: XCTestCase {
         if password.value as? String == password.placeholderValue || (password.value as? String ?? "").isEmpty {
             password.tap(); password.typeText("fixture\n")
         }
-        setup.navigationBars["WebDAV 云备份"].buttons.element(boundBy: 0).tap()
+        setup.navigationBars["存储位置"].buttons.firstMatch.tap()
+        setup.navigationBars["自动备份"].buttons.element(boundBy: 0).tap()
         XCTAssertTrue(setup.navigationBars["其他设置"].waitForExistence(timeout: 5))
         setup.terminate()
 

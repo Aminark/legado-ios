@@ -187,6 +187,7 @@
 		D81000000000000000000005 /* SpeechInterruptionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000005 /* SpeechInterruptionCoordinator.swift */; };
 		D81000000000000000000006 /* WebDAVClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000006 /* WebDAVClient.swift */; };
 		D81000000000000000000007 /* WebDAVBackupPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000007 /* WebDAVBackupPolicy.swift */; };
+		E91000000000000000000007 /* BackupStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E92000000000000000000007 /* BackupStorage.swift */; };
 		D81000000000000000000008 /* WebDAVBackupModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000008 /* WebDAVBackupModel.swift */; };
 		D81000000000000000000009 /* WebDAVBackupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000009 /* WebDAVBackupView.swift */; };
 /* End PBXBuildFile section */
@@ -370,6 +371,7 @@
 		D82000000000000000000005 /* SpeechInterruptionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechInterruptionCoordinator.swift; sourceTree = "<group>"; };
 		D82000000000000000000006 /* WebDAVClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVClient.swift; sourceTree = "<group>"; };
 		D82000000000000000000007 /* WebDAVBackupPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVBackupPolicy.swift; sourceTree = "<group>"; };
+		E92000000000000000000007 /* BackupStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupStorage.swift; sourceTree = "<group>"; };
 		D82000000000000000000008 /* WebDAVBackupModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVBackupModel.swift; sourceTree = "<group>"; };
 		D82000000000000000000009 /* WebDAVBackupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVBackupView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -726,6 +728,7 @@
 			children = (
 				D82000000000000000000006 /* WebDAVClient.swift */,
 				D82000000000000000000007 /* WebDAVBackupPolicy.swift */,
+				E92000000000000000000007 /* BackupStorage.swift */,
 			);
 			path = Sync;
 			sourceTree = "<group>";
@@ -1030,6 +1033,7 @@
 				D81000000000000000000005 /* SpeechInterruptionCoordinator.swift in Sources */,
 				D81000000000000000000006 /* WebDAVClient.swift in Sources */,
 				D81000000000000000000007 /* WebDAVBackupPolicy.swift in Sources */,
+				E91000000000000000000007 /* BackupStorage.swift in Sources */,
 				C10000000000000000000010 /* BookSearchService.swift in Sources */,
 				3B38181D6EC19083A88CEEB4 /* LibraryPassageSearch.swift in Sources */,
 				C10000000000000000000011 /* HTMLRuleEvaluator.swift in Sources */,
@@ -1148,6 +1152,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(LEGADO_CLOUD_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 41;
 				DEVELOPMENT_ASSET_PATHS = "";
@@ -1169,6 +1174,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(LEGADO_CLOUD_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 41;
 				GENERATE_INFOPLIST_FILE = NO;
