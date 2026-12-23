@@ -253,6 +253,7 @@ private struct BookshelfView: View {
     @AppStorage("bookshelfLayout") private var bookshelfLayout = BookshelfGridLayout.automatic
     @AppStorage("bookshelfSort") private var bookshelfSort = 0
     @AppStorage("showBookshelfSmartFilters") private var showSmartFilters = true
+    @AppStorage("showBookshelfUnreadCount") private var showUnreadCount = false
 
     private var shelfGroups: [BookGroup] {
         var groups = library.visibleGroups
@@ -326,7 +327,8 @@ private struct BookshelfView: View {
                                 let width = geometry.size.width - geometry.safeAreaInsets.leading - geometry.safeAreaInsets.trailing
                                 LazyVGrid(columns: gridColumns(width: width), alignment: .leading, spacing: 24) {
                                     ForEach(books) { book in
-                                        BookshelfBookLink(book: book, compact: false, grid: true, editingRemark: $editingRemark) {
+                                        BookshelfBookLink(book: book, compact: false, grid: true,
+                                                          showUnreadCount: showUnreadCount, editingRemark: $editingRemark) {
                                             open(book)
                                         }
                                     }
@@ -335,7 +337,7 @@ private struct BookshelfView: View {
                                 let lastID = books.last?.id
                                 ForEach(books) { book in
                                     BookshelfBookLink(book: book, compact: bookshelfLayout == "compact", grid: false,
-                                                      editingRemark: $editingRemark) { open(book) }
+                                                      showUnreadCount: showUnreadCount, editingRemark: $editingRemark) { open(book) }
                                     if book.id != lastID {
                                         Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
                                             .padding(.leading, bookshelfLayout == "compact" ? 54 : 66)
@@ -535,6 +537,8 @@ private struct BookshelfView: View {
                 Button("书架分组", systemImage: "rectangle.3.group") { showsGroupManager = true }
                 Toggle("显示智能筛选", isOn: $showSmartFilters)
                     .accessibilityIdentifier("bookshelf.showSmartFilters")
+                Toggle("显示未读章节数", isOn: $showUnreadCount)
+                    .accessibilityIdentifier("bookshelf.showUnreadCount")
                 Menu("本分组设置", systemImage: "slider.horizontal.3") {
                     Picker("书籍排序", selection: Binding(
                         get: { group.bookSort },
@@ -689,6 +693,7 @@ private struct BookshelfBookLink: View {
     let book: Book
     let compact: Bool
     let grid: Bool
+    let showUnreadCount: Bool
     @Binding var editingRemark: Book?
     let open: () -> Void
     @State private var showsGroupSelector = false
@@ -698,8 +703,9 @@ private struct BookshelfBookLink: View {
 
     var body: some View {
         Button(action: open) {
-            if grid { BookshelfGridItem(book: book, source: source) }
-            else { BookshelfRow(book: book, source: source, compact: compact) }
+            let unread = showUnreadCount ? book.unreadChapterCount : nil
+            if grid { BookshelfGridItem(book: book, source: source, unread: unread) }
+            else { BookshelfRow(book: book, source: source, compact: compact, unread: unread) }
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -729,6 +735,7 @@ private struct BookshelfBookLink: View {
 private struct BookshelfGridItem: View {
     let book: Book
     var source: BookSource? = nil
+    let unread: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -766,6 +773,11 @@ private struct BookshelfGridItem: View {
             Text(BookReadingPresentation.progressLabel(book))
                 .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 .padding(.top, 7)
+            if let unread {
+                Text("未读 \(unread) 章")
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .padding(.top, 3)
+            }
         }
     }
 }
@@ -1138,6 +1150,7 @@ private struct BookshelfRow: View {
     let book: Book
     var source: BookSource? = nil
     var compact = false
+    var unread: Int? = nil
     @ScaledMetric(relativeTo: .body) private var coverWidth = 52
 
     private var readingPosition: String {
@@ -1174,8 +1187,14 @@ private struct BookshelfRow: View {
                             .accessibilityLabel("更新 \(book.lastCheckCount) 章")
                     }
                 }
-                Text(book.author.isEmpty ? "未知作者" : book.author)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                HStack {
+                    Text(book.author.isEmpty ? "未知作者" : book.author).lineLimit(1)
+                    if let unread {
+                        Spacer(minLength: 0)
+                        Text("未读 \(unread) 章").monospacedDigit().layoutPriority(1)
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
                 if !compact {
                     Text(readingPosition)
                         .font(.caption)

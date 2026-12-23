@@ -63,6 +63,13 @@ extension Book {
         durChapterIndex > 0 || durChapterPos > 0 || durChapterTime > 0
     }
 
+    /// Count chapters after the current one, consistent with the shelf's reading status.
+    var unreadChapterCount: Int? {
+        guard totalChapterNum > 0 else { return nil }
+        guard hasStartedReading, durChapterIndex >= 0 else { return totalChapterNum }
+        return max(0, totalChapterNum - 1 - durChapterIndex)
+    }
+
     fileprivate var readingStatus: BookshelfSmartFilter {
         guard hasStartedReading else { return .unread }
         return totalChapterNum > 0 && durChapterIndex >= totalChapterNum - 1 ? .finished : .reading

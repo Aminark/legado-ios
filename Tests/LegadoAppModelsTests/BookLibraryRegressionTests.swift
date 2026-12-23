@@ -17,6 +17,20 @@ struct BookLibraryRegressionTests {
         return (book, chapters)
     }
 
+    @Test func unreadCountDistinguishesUnopenedBooksFromChapterZeroAndUpdates() {
+        var (book, _) = fixture()
+        book.lastCheckCount = 1
+        #expect(book.unreadChapterCount == 2)
+        book.durChapterPos = 5
+        #expect(book.unreadChapterCount == 1)
+        book.durChapterIndex = 1
+        #expect(book.unreadChapterCount == 0)
+        book.durChapterIndex = .max
+        #expect(book.unreadChapterCount == 0)
+        book.totalChapterNum = 0
+        #expect(book.unreadChapterCount == nil)
+    }
+
     @Test func addingBookBeforeInitialLoadPreservesExistingShelfAndDirectory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
