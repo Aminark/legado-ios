@@ -27,6 +27,36 @@ import Testing
         return value
     }
 
+    @Test func optionalAppearanceTravelsSeparatelyFromLocalBooksAndLegacyBackups() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let photo = fixture.directory.appendingPathComponent("sample.jpg")
+        let bytes = Data("test attachment".utf8)
+        try bytes.write(to: photo)
+        let preferences: [String: JSONValue] = ["textSize": .number(23), "showHeaderLine": .bool(true)]
+        let appearance = LibraryReaderAppearance(preferences: preferences, backgrounds: ["preset2-night.jpg": photo])
+        let url = try await fixture.service.exportDetailed(includeLocalBooks: false, appearance: appearance).url
+        defer { try? FileManager.default.removeItem(at: url) }
+        let prepared = try await fixture.service.prepare(url)
+        #expect(prepared.manifest.includesReaderAppearance)
+        #expect(prepared.manifest.snapshot.preferences == preferences)
+        #expect(prepared.manifest.attachments.map(\.path) == ["backgrounds/preset2-night.jpg"])
+        #expect(try Data(contentsOf: prepared.directory.appendingPathComponent("backgrounds/preset2-night.jpg")) == bytes)
+        try await fixture.service.restore(prepared)
+        let legacy = try await fixture.service.export(includeLocalBooks: false)
+        defer { try? FileManager.default.removeItem(at: legacy) }
+        let plain = try await fixture.service.prepare(legacy)
+        #expect(plain.manifest.version == 1)
+        #expect(plain.manifest.snapshot.preferences.isEmpty)
+        #expect(plain.manifest.attachments.isEmpty)
+        for name in ["../other.jpg", "night-day.png", "preset6-day.jpg", "wechat-day.jpg\n", "night/day.jpg"] {
+            let invalid = LibraryReaderAppearance(preferences: [:], backgrounds: [name: photo])
+            #expect(throws: LibraryBackupError.self) {
+                try LibraryBackupArchive.write(snapshot: snapshot(), files: [:], to: url, appearance: invalid)
+            }
+        }
+    }
+
     @Test func highlightSurvivesArchiveExportAndMergeIntoExistingSQLiteLibrary() async throws {
         let original = try Fixture()
         let target = try Fixture()

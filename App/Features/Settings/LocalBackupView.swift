@@ -12,6 +12,8 @@ struct LocalBackupView: View {
     @EnvironmentObject private var rss: RSSLibraryModel
     @EnvironmentObject private var subscriptions: RuleSubscriptionModel
     @State private var includeFiles = true
+    @State private var includeAppearance = false
+    @State private var restoreAppearanceID: UUID?
     @State private var selecting = false
     @State private var working = false
     @State private var workingLabel = "正在处理书库"
@@ -75,9 +77,10 @@ struct LocalBackupView: View {
             if incomingURL == nil {
                 Section {
                     Toggle("包含本地 TXT 和 EPUB", isOn: $includeFiles)
+                    Toggle("包含阅读外观和背景图", isOn: $includeAppearance)
                     Button("导出书库备份") { Task { await createBackup() } }
                 } header: { Text("导出") } footer: {
-                    Text("保存书架、进度、目录、书源、书签、净化规则和阅读记录等数据。关闭开关会跳过本地书。网络正文缓存、整书离线下载和设备设置留在本机。")
+                    Text("保存书架、进度、目录、书源、书签、净化规则和阅读记录等。可选带上本地书或阅读外观。包含外观的备份需要支持此功能的版本才能恢复。")
                 }
             }
             Section {
@@ -106,6 +109,7 @@ struct LocalBackupView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                    RestoreAppearanceToggle(backup: preview, selection: $restoreAppearanceID)
                     Button("合并到当前书库") { Task { await restore(preview) } }
                     Button("取消选择") { self.preview = nil }
                 }
@@ -176,7 +180,8 @@ struct LocalBackupView: View {
         do {
             await waitForWrites()
             let service = try await backupService()
-            let result = try await service.exportDetailed(includeLocalBooks: includeFiles)
+            let appearance = includeAppearance ? try ReaderBackgroundStore.shared.backupAppearance() : nil
+            let result = try await service.exportDetailed(includeLocalBooks: includeFiles, appearance: appearance)
             export = ExportedBackup(url: result.url, skippedLocalBooks: result.skippedLocalBooks)
         } catch { setError(error.localizedDescription) }
     }
@@ -208,7 +213,9 @@ struct LocalBackupView: View {
         do {
             await waitForWrites()
             let service = try await backupService()
-            try await service.restore(backup)
+            let warning = try await ReaderBackgroundStore.shared.restoreLibrary(
+                backup, using: service, includeAppearance: restoreAppearanceID == backup.id
+            )
             async let loadBooks: Void = books.load()
             async let loadSources: Void = sources.load(force: true)
             async let loadRules: Void = rules.load()
@@ -217,8 +224,26 @@ struct LocalBackupView: View {
             async let loadSubs: Void = subscriptions.load()
             _ = await (loadBooks, loadSources, loadRules, loadActivity, loadRSS, loadSubs)
             preview = nil
-            setSuccess("书库已恢复")
+            if let warning { setError(warning) } else { setSuccess("书库已恢复") }
         } catch { setError(error.localizedDescription) }
+    }
+}
+
+struct RestoreAppearanceToggle: View {
+    let backup: PreparedLibraryBackup
+    @Binding var selection: UUID?
+
+    var body: some View {
+        if backup.manifest.includesReaderAppearance {
+            Toggle(isOn: Binding(
+                get: { selection == backup.id },
+                set: { selection = $0 ? backup.id : nil }
+            )) {
+                Text("恢复阅读外观和背景图")
+                Text("会覆盖本机对应的排版、页眉页脚、配色和背景图。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

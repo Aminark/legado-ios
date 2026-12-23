@@ -108,6 +108,92 @@ final class AppearanceContrastTests: XCTestCase {
         .init(presetID: "preset2", previousDayID: "wechat", manualSlot: nil, linked: true, applicationMode: "0")
     }
 
+    func testReaderAppearanceBackupRequiresConsentAndOnlyRestoresAllowedSettings() async throws {
+        let source = try backgroundFixture()
+        let target = try backgroundFixture()
+        let from = ReaderBackgroundStore(defaults: source.defaults, directory: source.directory)
+        let to = ReaderBackgroundStore(defaults: target.defaults, directory: target.directory)
+        let preset = ReaderStylePreset.resolve("preset2")
+        let day = ReaderBackgroundTarget(preset, .day)
+        let night = ReaderBackgroundTarget(preset, .night)
+        source.defaults.set(26.0, forKey: "textSize")
+        source.defaults.set(1, forKey: "headerMode")
+        source.defaults.set(false, forKey: "showFooterLine")
+        source.defaults.set(11, forKey: "tipFooterRight")
+        source.defaults.set("preset2", forKey: "readerTheme")
+        source.defaults.set("not portable", forKey: "webdavBackupSettingsV1")
+        source.defaults.set("/device/font", forKey: "textFont")
+        try await from.saveImage(photo(width: 31), for: day)
+        try await from.saveImage(photo(width: 41), for: night)
+        from.setTextColor(.blue, for: night)
+        try await to.saveImage(photo(width: 12), for: day)
+        target.defaults.set(18.0, forKey: "textSize")
+        target.defaults.set(true, forKey: "showFooterLine")
+        target.defaults.set("local", forKey: "webdavBackupSettingsV1")
+        let exported = try from.backupAppearance()
+        XCTAssertNil(exported.preferences["webdavBackupSettingsV1"])
+        XCTAssertNil(exported.preferences["textFont"])
+        var prefs = exported.preferences
+        prefs["webdavBackupSettingsV1"] = .string("should be ignored")
+        prefs["paddingTop"] = .number(1e20)
+        let file = source.directory.appendingPathComponent("test.legadobackup")
+        try LibraryBackupArchive.write(snapshot: LibrarySnapshot(), files: [:], to: file,
+            appearance: LibraryReaderAppearance(preferences: prefs, backgrounds: exported.backgrounds))
+        let database = try LegadoDatabase(url: target.directory.appendingPathComponent("test.sqlite3"))
+        let service = LibraryBackupService(database: database, support: target.directory)
+        let prepared = try await service.prepare(file)
+        let declined = try await to.restoreLibrary(prepared, using: service, includeAppearance: false)
+        XCTAssertNil(declined)
+        XCTAssertEqual(target.defaults.double(forKey: "textSize"), 18)
+        XCTAssertEqual(ReaderBackgroundStore.load(from: try XCTUnwrap(to.file(for: day)).url)?.size.width, 12)
+        XCTAssertNil(to.file(for: night))
+        let warning = try await to.restoreLibrary(prepared, using: service, includeAppearance: true)
+        XCTAssertNil(warning)
+        XCTAssertEqual(target.defaults.double(forKey: "textSize"), 26)
+        XCTAssertEqual(target.defaults.integer(forKey: "headerMode"), 1)
+        XCTAssertFalse(target.defaults.bool(forKey: "showFooterLine"))
+        XCTAssertEqual(target.defaults.integer(forKey: "tipFooterRight"), 11)
+        XCTAssertEqual(target.defaults.string(forKey: "readerTheme"), preset.id)
+        XCTAssertEqual(target.defaults.string(forKey: "webdavBackupSettingsV1"), "local")
+        XCTAssertNil(target.defaults.object(forKey: "paddingTop"))
+        let reopened = ReaderBackgroundStore(defaults: target.defaults, directory: target.directory)
+        for store in [to, reopened] {
+            XCTAssertTrue(store.isEnabled(for: preset))
+            XCTAssertEqual(store.textColor(for: night), .blue)
+            XCTAssertEqual(ReaderBackgroundStore.load(from: try XCTUnwrap(store.file(for: day)).url)?.size.width, 31)
+            XCTAssertEqual(ReaderBackgroundStore.load(from: try XCTUnwrap(store.file(for: night)).url)?.size.width, 41)
+        }
+    }
+
+    func testInvalidBackgroundDoesNotPartiallyRestoreSettingsOrBooks() async throws {
+        let fixture = try backgroundFixture()
+        let store = ReaderBackgroundStore(defaults: fixture.defaults, directory: fixture.directory)
+        let photoURL = fixture.directory.appendingPathComponent("bad.jpg")
+        try Data("not a JPEG".utf8).write(to: photoURL)
+        let appearance = LibraryReaderAppearance(
+            preferences: ["readerPresetBackgrounds": .object([:]), "textSize": .number(35)],
+            backgrounds: ["wechat-day.jpg": photoURL]
+        )
+        let file = fixture.directory.appendingPathComponent("test.legadobackup")
+        var library = LibrarySnapshot()
+        library.books = [Book(bookUrl: "https://example.test/book", name: "测试书籍", origin: "fixture")]
+        try LibraryBackupArchive.write(snapshot: library, files: [:], to: file, appearance: appearance)
+        let database = try LegadoDatabase(url: fixture.directory.appendingPathComponent("test.sqlite3"))
+        let service = LibraryBackupService(database: database, support: fixture.directory)
+        let backup = try await service.prepare(file)
+        do {
+            _ = try await store.restoreLibrary(backup, using: service, includeAppearance: true)
+            XCTFail("A corrupt photo must be rejected before merging")
+        } catch LibraryBackupError.invalid { }
+        let before = try await service.snapshot()
+        XCTAssertTrue(before.books.isEmpty)
+        XCTAssertNil(fixture.defaults.object(forKey: "textSize"))
+        let warning = try await store.restoreLibrary(backup, using: service, includeAppearance: false)
+        XCTAssertNil(warning)
+        let after = try await service.snapshot()
+        XCTAssertEqual(after.books.map(\.name), ["测试书籍"])
+    }
+
     func testBackgroundFilesAreIsolatedByPresetAndSlotAcrossReplacementRemovalAndRelaunch() async throws {
         let (defaults, directory) = try backgroundFixture()
         let store = ReaderBackgroundStore(defaults: defaults, directory: directory)

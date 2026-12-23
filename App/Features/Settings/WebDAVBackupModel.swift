@@ -242,7 +242,7 @@ final class WebDAVBackupCoordinator: ObservableObject {
         do {
             await flushLibraries()
             let summary = try await executeBackupUpload(to: storage)
-            setSuccess(settings.provider == .iCloud ? "已写入 iCloud Drive 文件夹" : "已上传云端备份", detail: summary)
+            setSuccess(settings.provider == .iCloud ? "已写入备份文件夹" : "已上传云端备份", detail: summary)
         } catch {
             settings.lastFailureAt = Date()
             settings.lastStatusMessage = "失败：\(error.localizedDescription)"
@@ -302,6 +302,7 @@ final class WebDAVBackupCoordinator: ObservableObject {
     }
 
     func commitRestore(
+        includeAppearance: Bool,
         flushLibraries: @escaping @MainActor () async -> Void,
         reloadLibraries: @escaping @MainActor () async -> Void
     ) async {
@@ -315,12 +316,15 @@ final class WebDAVBackupCoordinator: ObservableObject {
             let service = try await Task.detached(priority: .userInitiated) {
                 try LibraryBackupService.live()
             }.value
-            try await service.restore(prepared)
+            let warning = try await ReaderBackgroundStore.shared.restoreLibrary(
+                prepared, using: service, includeAppearance: includeAppearance
+            )
             await reloadLibraries()
             let restoredName = previewFileName ?? "云端备份"
             previewBackup = nil
             previewFileName = nil
-            setSuccess("已从云端恢复书库", detail: "来源：\(restoredName)")
+            if let warning { setError(warning) }
+            else { setSuccess("已从云端恢复书库", detail: "来源：\(restoredName)") }
         } catch {
             setError(error.localizedDescription)
         }
@@ -350,7 +354,8 @@ final class WebDAVBackupCoordinator: ObservableObject {
         let service = try await Task.detached(priority: .userInitiated) {
             try LibraryBackupService.live()
         }.value
-        let exported = try await service.exportDetailed(includeLocalBooks: includeLocal)
+        let appearance = settings.includeReaderAppearance ? try ReaderBackgroundStore.shared.backupAppearance() : nil
+        let exported = try await service.exportDetailed(includeLocalBooks: includeLocal, appearance: appearance)
         defer { try? FileManager.default.removeItem(at: exported.url) }
 
         let fileName = WebDAVAutoBackupPolicy.makeBackupFileName()

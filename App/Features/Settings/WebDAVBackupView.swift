@@ -11,6 +11,7 @@ struct WebDAVBackupView: View {
     @EnvironmentObject private var subscriptions: RuleSubscriptionModel
     @AppStorage("webdavReadingProgress") private var syncProgress = false
     @State private var deletingBackup: WebDAVRemoteBackup?
+    @State private var restoreAppearanceID: UUID?
 
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -80,6 +81,8 @@ struct WebDAVBackupView: View {
             .onChange(of: coordinator.settings.autoBackupIntervalHours) { _ in coordinator.persistConfiguration() }
             Toggle("包含本地 TXT 和 EPUB", isOn: $coordinator.settings.includeLocalBooks)
                 .onChange(of: coordinator.settings.includeLocalBooks) { _ in coordinator.persistConfiguration() }
+            Toggle("包含阅读外观和背景图", isOn: $coordinator.settings.includeReaderAppearance)
+                .onChange(of: coordinator.settings.includeReaderAppearance) { _ in coordinator.persistConfiguration() }
             Stepper(
                 "保留历史版本 \(coordinator.settings.maxRetainedBackups) 份",
                 value: $coordinator.settings.maxRetainedBackups,
@@ -90,7 +93,7 @@ struct WebDAVBackupView: View {
                 ReadingLabeledContent("上次成功备份", value: Self.dateFormatter.string(from: lastAt))
             }
         } footer: {
-            Text("应用启动时检查是否到期。切换存储位置会沿用以上设置，历史备份留在原位置。")
+            Text("应用启动时检查是否到期。切换位置会沿用设置，历史备份留在原位置。包含外观的备份需要支持此功能的版本才能恢复。")
         }
     }
 
@@ -135,9 +138,11 @@ struct WebDAVBackupView: View {
                 }
             }
             .padding(.vertical, 2)
+            RestoreAppearanceToggle(backup: preview, selection: $restoreAppearanceID)
             Button("确认合并到当前书库", systemImage: "arrow.down.doc") {
                 Task {
                     await coordinator.commitRestore(
+                        includeAppearance: restoreAppearanceID == preview.id,
                         flushLibraries: waitForWrites,
                         reloadLibraries: reloadAllLibraries
                     )
@@ -288,7 +293,7 @@ private struct BackupLocationView: View {
             if coordinator.settings.driveFolder?.isAutomatic == true {
                 Text("备份和单本进度自动保存到 Legado 文件夹，由系统同步到同一 Apple 账户的设备。")
             } else if !coordinator.checkingContainer {
-                Text("当前未使用应用专属目录。请在各设备选择 iCloud Drive 中同一个私人文件夹，首次授权后会记住位置。")
+                Text("请在各设备选择 iCloud Drive 中同一个私人文件夹，首次授权后会记住位置。选择「我的 iPhone」或「我的 iPad」只会保存在本机。")
             }
         }
     }

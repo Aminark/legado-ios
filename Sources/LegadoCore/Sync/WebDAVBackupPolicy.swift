@@ -5,6 +5,11 @@ import Foundation
 public struct WebDAVBackupSettings: Codable, Equatable, Sendable {
     // Optional fields keep existing webdavBackupSettingsV1 records decodable.
     private var selectedProvider: BackupProvider?
+    private var includesAppearance: Bool?
+    public var includeReaderAppearance: Bool {
+        get { includesAppearance ?? false }
+        set { includesAppearance = newValue }
+    }
     public var driveFolder: DriveFolder?
     private var inactiveStatus: Status?
 

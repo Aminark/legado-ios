@@ -1,6 +1,12 @@
 import Foundation
 import CryptoKit
 
+/// Only an explicit opt-in produces a v2 archive. Photos remain streamed attachments.
+public struct LibraryReaderAppearance: Sendable {
+    let preferences: [String: JSONValue]
+    let backgrounds: [String: URL]
+}
+
 public struct LibraryBackupManifest: Codable, Sendable {
     public struct Attachment: Codable, Sendable {
         public var path: String
@@ -11,6 +17,8 @@ public struct LibraryBackupManifest: Codable, Sendable {
     public var createdAt: Date
     public var snapshot: LibrarySnapshot
     public var attachments: [Attachment]
+
+    public var includesReaderAppearance: Bool { version == 2 }
 }
 
 public final class PreparedLibraryBackup: Identifiable, Sendable {
@@ -33,7 +41,14 @@ public enum LibraryBackupArchive {
     private static let manifestLimit = 32 * 1024 * 1024
     private static let totalLimit: Int64 = 8 * 1024 * 1024 * 1024
 
-    public static func write(snapshot: LibrarySnapshot, files: [String: URL], to destination: URL) throws {
+    public static func write(snapshot: LibrarySnapshot, files: [String: URL], to destination: URL,
+                             appearance: LibraryReaderAppearance? = nil) throws {
+        var snapshot = snapshot
+        var files = files
+        if let appearance {
+            snapshot.preferences = appearance.preferences
+            for (name, url) in appearance.backgrounds { files["backgrounds/" + name] = url }
+        }
         _ = try snapshot.validated()
         var descriptors: [LibraryBackupManifest.Attachment] = []
         for key in files.keys.sorted() {
@@ -41,11 +56,12 @@ public enum LibraryBackupArchive {
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
             guard values.isRegularFile == true, values.isSymbolicLink != true else { throw LibraryBackupError.invalid("不支持符号链接") }
             let bytes = Int64(values.fileSize ?? 0)
-            try validate(path: key, bytes: bytes)
+            try validate(path: key, bytes: bytes, allowsBackgrounds: appearance != nil)
             descriptors.append(.init(path: key, bytes: bytes, checksum: try hashFile(url)))
         }
         guard descriptors.count <= 50_000, descriptors.reduce(Int64(0), { $0 + $1.bytes }) <= totalLimit else { throw LibraryBackupError.tooLarge }
-        let manifest = LibraryBackupManifest(createdAt: Date(), snapshot: snapshot, attachments: descriptors)
+        let manifest = LibraryBackupManifest(version: appearance == nil ? 1 : 2, createdAt: Date(),
+                                             snapshot: snapshot, attachments: descriptors)
         let data = try LibrarySnapshot.encode(manifest)
         guard data.count <= manifestLimit else { throw LibraryBackupError.tooLarge }
         let manager = FileManager.default
@@ -85,13 +101,13 @@ public enum LibraryBackupArchive {
         let data = try read(input, count: Int(length))
         guard Data(SHA256.hash(data: data)) == digest else { throw LibraryBackupError.invalid("清单校验失败") }
         let manifest = try JSONDecoder().decode(LibraryBackupManifest.self, from: data)
-        guard manifest.version == 1 else { throw LibraryBackupError.unsupportedVersion }
+        guard manifest.version == 1 || manifest.includesReaderAppearance else { throw LibraryBackupError.unsupportedVersion }
         _ = try manifest.snapshot.validated()
         guard manifest.attachments.count <= 50_000,
               Set(manifest.attachments.map { $0.path.precomposedStringWithCanonicalMapping.lowercased() }).count == manifest.attachments.count else { throw LibraryBackupError.invalid("附件数量或路径重复") }
         var total: Int64 = 0
         for file in manifest.attachments {
-            try validate(path: file.path, bytes: file.bytes)
+            try validate(path: file.path, bytes: file.bytes, allowsBackgrounds: manifest.includesReaderAppearance)
             total += file.bytes
             guard total <= totalLimit, file.checksum.count == 64 else { throw LibraryBackupError.tooLarge }
         }
@@ -110,7 +126,7 @@ public enum LibraryBackupArchive {
             for file in manifest.attachments {
                 let target = directory.appendingPathComponent(file.path)
                 var output: FileHandle?
-                if file.path.hasPrefix("local/") {
+                if file.path.hasPrefix("local/") || file.path.hasPrefix("backgrounds/") {
                     try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                     guard FileManager.default.createFile(atPath: target.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
                     output = try FileHandle(forWritingTo: target)
@@ -134,7 +150,15 @@ public enum LibraryBackupArchive {
         }
     }
 
-    private static func validate(path: String, bytes: Int64) throws {
+    private static func validate(path: String, bytes: Int64, allowsBackgrounds: Bool) throws {
+        if allowsBackgrounds, path.hasPrefix("backgrounds/") {
+            guard (1...16 * 1024 * 1024).contains(bytes),
+                  path.range(of: #"\Abackgrounds/(wechat|preset[1-5]|night)-(day|night)\.jpg\z"#,
+                             options: .regularExpression) != nil else {
+                throw LibraryBackupError.invalid("阅读背景文件名或大小不正确")
+            }
+            return
+        }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 2, ["local", "chapters"].contains(parts[0]),
               !parts[1].isEmpty, !parts[1].hasPrefix("."), parts[1].utf8.count <= 255,
@@ -229,7 +253,7 @@ public actor LibraryBackupService {
         try await exportDetailed(includeLocalBooks: includeLocalBooks).url
     }
 
-    public func exportDetailed(includeLocalBooks: Bool) async throws -> LibraryBackupExportResult {
+    public func exportDetailed(includeLocalBooks: Bool, appearance: LibraryReaderAppearance? = nil) async throws -> LibraryBackupExportResult {
         var value = try await snapshot()
         var files: [String: URL] = [:]
         var skippedLocalBooks: [String] = []
@@ -275,7 +299,7 @@ public actor LibraryBackupService {
         let snapshotToWrite = value
         let filesToWrite = files
         try await Self.runBlockingIO {
-            try LibraryBackupArchive.write(snapshot: snapshotToWrite, files: filesToWrite, to: destination)
+            try LibraryBackupArchive.write(snapshot: snapshotToWrite, files: filesToWrite, to: destination, appearance: appearance)
         }
         return LibraryBackupExportResult(url: destination, skippedLocalBooks: skippedLocalBooks)
     }

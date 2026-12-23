@@ -10,6 +10,8 @@ struct BackupStorageTests {
         let old = Data(#"{"serverURL":"https://example.org","remoteDirectory":"dav","username":"reader","autoBackupEnabled":true,"autoBackupIntervalHours":12,"includeLocalBooks":false,"maxRetainedBackups":7}"#.utf8)
         var settings = try JSONDecoder().decode(WebDAVBackupSettings.self, from: old)
         #expect(settings.provider == .webDAV)
+        #expect(!settings.includeReaderAppearance)
+        settings.includeReaderAppearance = true
         let now = Date(timeIntervalSinceReferenceDate: 90_000)
         settings.lastBackupAt = now
         settings.provider = .iCloud
@@ -23,6 +25,7 @@ struct BackupStorageTests {
         #expect(WebDAVAutoBackupPolicy.shouldRunAutomaticBackup(settings: settings, hasPassword: false, now: now.addingTimeInterval(1800)))
         settings = try JSONDecoder().decode(WebDAVBackupSettings.self, from: JSONEncoder().encode(settings))
         #expect(settings.provider == .iCloud)
+        #expect(settings.includeReaderAppearance)
         settings.provider = .webDAV
         #expect(settings.lastBackupAt == now)
         #expect(settings.lastFailureAt == nil)

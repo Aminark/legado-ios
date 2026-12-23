@@ -250,7 +250,7 @@ public struct LibrarySnapshot: Codable, Equatable, Sendable {
             }
         }
         result.chapters = result.chapters.filter { positions[$0.key] != nil }
-        result.preferences = [:] // Version 1 reserves this field. Device settings stay on the device.
+        result.preferences = [:] // Reader appearance is restored separately, only with user consent.
         return result
     }
 }

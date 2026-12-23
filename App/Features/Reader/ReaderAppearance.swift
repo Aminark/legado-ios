@@ -118,16 +118,22 @@ final class ReaderBackgroundStore: ObservableObject {
         settings = defaults.data(forKey: Self.settingsKey).flatMap {
             try? JSONDecoder().decode([String: Settings].self, from: $0)
         } ?? [:]
+        reloadBackgroundFiles()
+        migrateLegacyImage()
+    }
+
+    private func reloadBackgroundFiles() {
+        var found = [ReaderBackgroundTarget: ReaderBackgroundFile]()
         for preset in ReaderStylePreset.legadoDefaults {
             for slot in ReaderBackgroundSlot.allCases {
                 let target = ReaderBackgroundTarget(preset, slot)
                 let url = fileURL(for: target)
                 if FileManager.default.fileExists(atPath: url.path) {
-                    files[target] = ReaderBackgroundFile(url: url)
+                    found[target] = ReaderBackgroundFile(url: url)
                 }
             }
         }
-        migrateLegacyImage()
+        files = found
     }
 
     nonisolated static var url: URL {
@@ -225,6 +231,133 @@ final class ReaderBackgroundStore: ObservableObject {
 
     private func persistSettings() {
         if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: Self.settingsKey) }
+    }
+
+    // Use the same allowlist on export and restore. Device paths, account details,
+    // cloud folder bookmarks and unrelated defaults must never cross this boundary.
+    private static let numberRanges: [String: ClosedRange<Double>] = [
+        "textSize": 5...50, "letterSpacing": -0.5...0.5, "lineSpacingExtra": 0...50, "paragraphSpacing": 0...50,
+        "titleSize": -10...30, "titleTopSpacing": 0...100, "titleBottomSpacing": 0...100,
+        "paddingLeft": 0...100, "paddingRight": 0...100, "paddingTop": 0...100, "paddingBottom": 0...100,
+        "headerPaddingLeft": 0...100, "headerPaddingRight": 0...100, "headerPaddingTop": 0...100, "headerPaddingBottom": 0...100,
+        "footerPaddingLeft": 0...100, "footerPaddingRight": 0...100, "footerPaddingTop": 0...100, "footerPaddingBottom": 0...100
+    ]
+    private static let integerRanges: [String: ClosedRange<Int>] = [
+        "textBold": 0...2, "titleMode": 0...2, "underlineMode": 0...2, "pageAnim": 0...4,
+        "headerMode": 0...2, "footerMode": 0...1, "tipHeaderLeft": 0...11, "tipHeaderMiddle": 0...11,
+        "tipHeaderRight": 0...11, "tipFooterLeft": 0...11, "tipFooterMiddle": 0...11, "tipFooterRight": 0...11
+    ]
+    private static let flagKeys = ["readerFullJustify", "showHeaderLine", "showFooterLine", "linkReadingAppearance",
+                                   "readerHideStatusBar", "showBookshelfUnreadCount"]
+    private static let stringKeys = ["readerTheme", "readerPreviousDayTheme", "readerManualAppearance",
+                                     "readerPageLayoutMode", "paragraphIndent"]
+
+    private static func filteredPreferences(_ input: [String: JSONValue]) -> [String: JSONValue] {
+        var result = [String: JSONValue]()
+        for (key, range) in numberRanges {
+            if case let .number(value) = input[key], range.contains(value) { result[key] = .number(value) }
+        }
+        for (key, range) in integerRanges {
+            if case let .number(value) = input[key], let integer = Int(exactly: value), range.contains(integer) {
+                result[key] = .number(value)
+            }
+        }
+        for key in flagKeys {
+            if case .bool = input[key] { result[key] = input[key] }
+        }
+        for key in stringKeys {
+            guard case let .string(value) = input[key] else { continue }
+            switch key {
+            case "readerTheme", "readerPreviousDayTheme":
+                guard ReaderStylePreset.legadoDefaults.contains(where: { $0.id == value }) else { continue }
+            case "readerManualAppearance":
+                guard value.isEmpty || ReaderBackgroundSlot(rawValue: value) != nil else { continue }
+            case "readerPageLayoutMode":
+                guard ReaderPageLayoutMode(rawValue: value) != nil else { continue }
+            case "paragraphIndent":
+                guard value.utf8.count <= 128 else { continue }
+            default: continue
+            }
+            result[key] = .string(value)
+        }
+        return result
+    }
+
+    func backupAppearance() throws -> LibraryReaderAppearance {
+        let keys = Array(Self.numberRanges.keys) + Array(Self.integerRanges.keys) + Self.flagKeys + Self.stringKeys
+        var preferences = Self.filteredPreferences(Dictionary(uniqueKeysWithValues: keys.map {
+            ($0, JSONValue.bridge(defaults.object(forKey: $0)))
+        }))
+        preferences[Self.settingsKey] = try JSONValue.decode(data: JSONEncoder().encode(settings))
+        var backgrounds = [String: URL]()
+        for file in files.values { backgrounds[file.url.lastPathComponent] = file.url }
+        return LibraryReaderAppearance(preferences: preferences, backgrounds: backgrounds)
+    }
+
+    /// Validate and stage the photos before touching either the database or live settings.
+    /// Only matching slots are replaced. A failed library merge discards the staged files.
+    func restoreLibrary(_ backup: PreparedLibraryBackup, using service: LibraryBackupService,
+                        includeAppearance: Bool) async throws -> String? {
+        guard includeAppearance, backup.manifest.includesReaderAppearance else {
+            try await service.restore(backup)
+            return nil
+        }
+        let preferences = backup.manifest.snapshot.preferences
+        guard let rawSettings = preferences[Self.settingsKey],
+              let presets = try? JSONDecoder().decode([String: Settings].self, from: JSONEncoder().encode(rawSettings)),
+              presets.allSatisfy({ id, preset in
+                  ReaderStylePreset.legadoDefaults.contains { $0.id == id }
+                      && preset.textRGB.allSatisfy { ReaderBackgroundSlot(rawValue: $0.key) != nil && $0.value <= 0xffffff }
+              }) else { throw LibraryBackupError.invalid("阅读配色设置无效") }
+
+        let images = backup.manifest.attachments.filter { $0.path.hasPrefix("backgrounds/") }
+        let manager = FileManager.default
+        let live = directory.appendingPathComponent("reader-backgrounds", isDirectory: true)
+        let staging = directory.appendingPathComponent(".reader-restore-" + UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: staging) }
+        if !images.isEmpty {
+            try await Task.detached(priority: .userInitiated) {
+                let manager = FileManager.default
+                if manager.fileExists(atPath: live.path) {
+                    try manager.copyItem(at: live, to: staging)
+                } else {
+                    try manager.createDirectory(at: staging, withIntermediateDirectories: true)
+                }
+                for file in images {
+                    let url = backup.directory.appendingPathComponent(file.path)
+                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                    guard data.starts(with: [0xff, 0xd8, 0xff]), (try? Self.downsample(data)) != nil else {
+                        throw LibraryBackupError.invalid("阅读背景图片无效")
+                    }
+                    try data.write(to: staging.appendingPathComponent(url.lastPathComponent), options: .atomic)
+                }
+            }.value
+        }
+        try Task.checkCancellation()
+        try await service.restore(backup)
+        if !images.isEmpty {
+            do {
+                if manager.fileExists(atPath: live.path) {
+                    _ = try manager.replaceItemAt(live, withItemAt: staging)
+                } else {
+                    try manager.moveItem(at: staging, to: live)
+                }
+            } catch {
+                return "书库已合并，阅读外观未恢复。\(error.localizedDescription)"
+            }
+            pendingImports.removeAll()
+            reloadBackgroundFiles()
+        }
+        settings.merge(presets) { _, restored in restored }
+        persistSettings()
+        for (key, value) in Self.filteredPreferences(preferences) {
+            if case let .number(number) = value, Self.integerRanges[key] != nil {
+                defaults.set(Int(number), forKey: key)
+            } else {
+                defaults.set(value.foundationObject, forKey: key)
+            }
+        }
+        return nil
     }
 
     private func migrateLegacyImage() {
