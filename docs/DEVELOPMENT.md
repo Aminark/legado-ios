@@ -15,6 +15,12 @@
 
 首次选择 iCloud Drive 时，应用检查容器是否可用。系统将容器内的 `Documents` 显示为 Legado，备份和进度分别位于其下的 `LegadoBackups` 和 `bookProgress`。首次写入后在「文件」中确认。已授权的自选目录继续使用，原文件不会自动迁移。自动目录暂时不可用时会报告错误，避免静默写到其他位置。
 
+## 阅读外观备份
+
+本机和自动备份共用 `LibraryBackupArchive`。关闭「包含阅读外观和背景图」时继续写入版本 1。开启后写入版本 2，`snapshot.preferences` 保存允许迁移的排版及配色，`backgrounds/` 只接受内置预设的日间和夜间 JPEG，每张最多 16 MiB。外观与本地电子书的开关独立。旧版应用无法打开版本 2 的备份。
+
+恢复时先校验附件，再由用户在该份备份的预览中选择是否恢复外观。勾选后先检查配色并准备背景图，书库合并成功后才替换对应的本机设置。自定义字体路径、设备亮度、云备份配置和文件夹授权均不迁移。
+
 ## 代码结构
 
 | 路径 | 用途 |
@@ -76,6 +82,7 @@ sh scripts/prepare-source-import-fixture.sh "$LEGADO_TEST_DEVICE"
 xcodebuild -project Legado.xcodeproj -scheme LegadoReaderUITests \
   -destination "platform=iOS Simulator,id=$LEGADO_TEST_DEVICE" \
   -only-testing:LegadoReaderUITests/ReaderScrollGestureTests/testFontPickerInstallsSelectedTrueTypeFile \
+  -only-testing:LegadoReaderUITests/ReaderScrollGestureTests/testLocalLibraryBackupCanExportAndRestoreFromFiles \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testJSONFilePickerOffersOpenAndImportsSelectedFiles \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testBookshelfFilePickerImportsTXTAndEPUBAndDisablesJSON \
   -only-testing:LegadoReaderUITests/RuleEditorUITests/testFileManagementFilePickerImportsTXTAndEPUBAndDisablesJSON \
