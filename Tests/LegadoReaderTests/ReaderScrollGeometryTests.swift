@@ -427,6 +427,15 @@ final class ReaderPagingGeometryTests: XCTestCase {
         }
     }
 
+    private final class SheetHost<Content: View>: UIHostingController<Content> {
+        var onDisappear: (() -> Void)?
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            onDisappear?()
+        }
+    }
+
     func testLegacySheetConfiguratorsIgnoreDismissingHierarchy() async throws {
         ReadingCompatibility.legacyUIOverrideForTesting = true
         defer { ReadingCompatibility.legacyUIOverrideForTesting = nil }
@@ -448,8 +457,10 @@ final class ReaderPagingGeometryTests: XCTestCase {
         .readingPresentationDragIndicator()
         .readerSheetAllowsInlineScrolling()
 
-        let presented = UIHostingController(rootView: sheetView)
-        root.present(presented, animated: false)
+        let presented = SheetHost(rootView: sheetView)
+        let ready = expectation(description: "Sheet presentation completed")
+        root.present(presented, animated: false) { ready.fulfill() }
+        await fulfillment(of: [ready], timeout: 5)
         presented.view.layoutIfNeeded()
         for _ in 0..<20 {
             presented.view.layoutIfNeeded()
@@ -478,17 +489,21 @@ final class ReaderPagingGeometryTests: XCTestCase {
         // Issue #47: once animated dismissal starts, enclosingSheetPresentation must return nil
         // and layout callbacks must not re-mutate sheet detents mid-transition.
         let dismissed = expectation(description: "Sheet animated dismissal completed")
+        let dismissing = expectation(description: "Sheet began dismissing")
+        // UIKit may defer the start of dismissal beyond the return of dismiss().
+        presented.onDisappear = {
+            XCTAssertTrue(presented.isBeingDismissed)
+            XCTAssertTrue(leaf.isInDismissingHierarchy)
+            XCTAssertNil(leaf.enclosingSheetPresentation())
+            for vc in descendants { vc.viewDidLayoutSubviews() }
+            XCTAssertTrue(presented.isBeingDismissed)
+            dismissing.fulfill()
+        }
+        defer { presented.onDisappear = nil }
         presented.dismiss(animated: true) {
             dismissed.fulfill()
         }
-        XCTAssertTrue(presented.isBeingDismissed)
-        XCTAssertTrue(leaf.isInDismissingHierarchy)
-        XCTAssertNil(leaf.enclosingSheetPresentation())
-        for vc in descendants {
-            vc.viewDidLayoutSubviews()
-        }
-        XCTAssertTrue(presented.isBeingDismissed)
-        await fulfillment(of: [dismissed], timeout: 5)
+        await fulfillment(of: [dismissing, dismissed], timeout: 5, enforceOrder: true)
         XCTAssertNil(root.presentedViewController)
     }
 
