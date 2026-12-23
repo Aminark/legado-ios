@@ -289,6 +289,24 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["书库已恢复"].waitForExistence(timeout: 10))
     }
 
+    func testShelfUnreadCountIsOptionalAcrossLayouts() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let label = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@",
+                                                   "群星沉默时", "未读 32 章")).firstMatch
+        for layout in ["grid3", "list", "compact"] {
+            app.launchArguments = ["-uiDemo", "-defaultHomePage", "bookshelf", "-bookshelfLayout", layout,
+                                   "-showBookshelfUnreadCount", "YES"]
+            app.launch()
+            XCTAssertTrue(label.waitForExistence(timeout: 10), layout)
+            app.terminate()
+        }
+        app.launchArguments = ["-uiDemo", "-defaultHomePage", "bookshelf", "-showBookshelfUnreadCount", "NO"]
+        app.launch()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "群星沉默时")).firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(label.exists)
+    }
+
     func testShelfCoverPickerOffersLocalAndSourceChoices() {
         continueAfterFailure = false
         let app = XCUIApplication()
