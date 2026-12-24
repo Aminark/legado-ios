@@ -912,7 +912,10 @@ struct EPUBReaderView: View {
                             ReaderStyleDivider()
 
                             HStack(spacing: 12) {
-                                ReaderStyleIconBadge(systemName: "book.pages")
+                                ReaderStyleIconBadge(systemName: {
+                                    if #available(iOS 17.0, *) { return "book.pages" }
+                                    return "book"
+                                }())
                                 Text("翻页动画").font(.system(size: 14, weight: .medium))
                                 Spacer(minLength: 8)
                                 Toggle("翻页动画", isOn: $animatedPageTurn).labelsHidden()

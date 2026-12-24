@@ -64,6 +64,7 @@ final class SourceInteractionSession: ObservableObject, SourceScriptInteraction 
     private var browserTicket: InteractionTicket<[String: String]>?
     private var verificationTicket: InteractionTicket<String>?
     private var pageResult: [String: String] = [:]
+    private var pendingCookieSync: Task<Void, Never>?
     private var verificationResult = ""
 
     var isPresenting: Bool { modal != nil }
@@ -137,7 +138,14 @@ final class SourceInteractionSession: ObservableObject, SourceScriptInteraction 
     fileprivate func accept(_ result: [String: String], from id: UUID) {
         guard modal?.id == id else { return }
         pageResult = result
+        pendingCookieSync = nil
         modal = nil
+    }
+
+    fileprivate func prepareDismiss(_ result: [String: String], syncTask: Task<Void, Never>?, from id: UUID) {
+        guard modal?.id == id else { return }
+        if pageResult.isEmpty { pageResult = result }
+        if let syncTask { pendingCookieSync = syncTask }
     }
 
     fileprivate func acceptVerification(_ code: String, from id: UUID) {
@@ -148,9 +156,21 @@ final class SourceInteractionSession: ObservableObject, SourceScriptInteraction 
 
     fileprivate func close() {
         let completedBrowser = browserTicket
+        let browserResult = pageResult
+        let syncTask = pendingCookieSync
         browserTicket = nil
-        completedBrowser?.finish(pageResult)
         pageResult = [:]
+        pendingCookieSync = nil
+        if let completedBrowser {
+            if let syncTask {
+                Task { @MainActor in
+                    await syncTask.value
+                    completedBrowser.finish(browserResult)
+                }
+            } else {
+                completedBrowser.finish(browserResult)
+            }
+        }
 
         let completedVerification = verificationTicket
         verificationTicket = nil
@@ -179,7 +199,13 @@ private struct SourceInteractionPresentation: ViewModifier {
             .sheet(item: $session.modal, onDismiss: session.close) { modal in
                 switch modal {
                 case .browser(let page):
-                    ScriptBrowser(page: page) { session.accept($0, from: page.id) }
+                    ScriptBrowser(
+                        page: page,
+                        onDismissPrepare: { result, syncTask in
+                            session.prepareDismiss(result, syncTask: syncTask, from: page.id)
+                        },
+                        close: { session.accept($0, from: page.id) }
+                    )
                         .readingPresentationDetents([.medium, .large])
                 case .verification(let verification):
                     SourceVerificationCodeSheet(verification: verification) { code in
@@ -323,6 +349,14 @@ private struct SourceVerificationCodeSheet: View {
             let response = try await URLSessionHTTPTransport.shared.data(for: request)
             if let setCookie = response.headers.first(where: { $0.key.caseInsensitiveCompare("Set-Cookie") == .orderedSame })?.value {
                 LegadoCookieStore.shared.setCookie(setCookie, for: response.finalURL.absoluteString)
+                if verification.source.enabledCookieJar != false {
+                    SourceNetworkPolicy.shared.enqueueScriptCookies(
+                        setCookie,
+                        sourceID: verification.source.id,
+                        url: response.finalURL,
+                        isSetCookie: true
+                    )
+                }
             }
             guard !Task.isCancelled else { return }
             if let decoded = UIImage(data: response.data) {
@@ -339,24 +373,32 @@ private struct SourceVerificationCodeSheet: View {
 
 private struct ScriptBrowser: UIViewControllerRepresentable {
     let page: SourceInteractionSession.Page
+    let onDismissPrepare: ([String: String], Task<Void, Never>?) -> Void
     let close: ([String: String]) -> Void
 
     func makeUIViewController(context: Context) -> UINavigationController {
-        let controller = BrowserController(page: page, close: close)
+        let controller = BrowserController(page: page, onDismissPrepare: onDismissPrepare, close: close)
         return UINavigationController(rootViewController: controller)
     }
     func updateUIViewController(_ controller: UINavigationController, context: Context) {}
 
     final class BrowserController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
         private let page: SourceInteractionSession.Page
+        private let onDismissPrepare: ([String: String], Task<Void, Never>?) -> Void
         private let close: ([String: String]) -> Void
         private let browser: WKWebView
         private var response: HTTPURLResponse?
         private var installedCookies: [HTTPCookie] = []
         private var cookieSyncTask: Task<Void, Never>?
+        private var didFinishExplicitly = false
 
-        init(page: SourceInteractionSession.Page, close: @escaping ([String: String]) -> Void) {
+        init(
+            page: SourceInteractionSession.Page,
+            onDismissPrepare: @escaping ([String: String], Task<Void, Never>?) -> Void,
+            close: @escaping ([String: String]) -> Void
+        ) {
             self.page = page
+            self.onDismissPrepare = onDismissPrepare
             self.close = close
             browser = WKWebView(frame: .zero, configuration: SourceWebViewSupport.makeInteractiveConfiguration())
             super.init(nibName: nil, bundle: nil)
@@ -405,9 +447,19 @@ private struct ScriptBrowser: UIViewControllerRepresentable {
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            if isBeingDismissed || navigationController?.isBeingDismissed == true {
+            if !didFinishExplicitly, (isBeingDismissed || navigationController?.isBeingDismissed == true) {
                 browser.configuration.websiteDataStore.httpCookieStore.remove(self)
                 syncCookies()
+                let headers = response?.allHeaderFields as? [String: String] ?? [:]
+                let encoded = (try? JSONEncoder().encode(headers)) ?? Data()
+                let status = response?.statusCode ?? (browser.url?.scheme == "data" ? 200 : 0)
+                let result: [String: String] = status > 0 ? [
+                    "body": "",
+                    "url": browser.url?.absoluteString ?? "",
+                    "status": String(status),
+                    "headers": String(decoding: encoded, as: UTF8.self)
+                ] : [:]
+                onDismissPrepare(result, cookieSyncTask)
             }
         }
 
@@ -480,6 +532,7 @@ private struct ScriptBrowser: UIViewControllerRepresentable {
         }
 
         @objc private func done() {
+            didFinishExplicitly = true
             navigationItem.rightBarButtonItem?.isEnabled = false
             Task {
                 let body = await captureOuterHTML()

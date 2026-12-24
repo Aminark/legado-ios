@@ -56,6 +56,9 @@ private final class ReaderAudioSession: ObservableObject {
     }
 
     var mode: AudioPlayMode { AudioPlayMode(rawPreference: config.playMode) }
+    var playableIndices: [Int] { AudioPlayMode.playableChapterIndices(in: reader.chapters) }
+    var canGoPrevious: Bool { playableIndices.contains { $0 < reader.currentIndex } }
+    var canGoNext: Bool { playableIndices.contains { $0 > reader.currentIndex } }
 
     func start() {
         guard !active else { return }
@@ -65,13 +68,19 @@ private final class ReaderAudioSession: ObservableObject {
         player.onRetry = { [weak self] in self?.reload() }
         player.onChapterFinished = { [weak self] in
             guard let self, let index = mode.nextChapterIndex(
-                current: reader.currentIndex, readableIndices: reader.directory.readableIndices
+                current: reader.currentIndex, readableIndices: playableIndices
             ) else { return }
             select(index)
         }
         player.onProgress = { [weak self] time, playing in self?.progress(time, playing: playing) }
         player.setSpeed(config.playSpeed)
         player.setCredits(open: config.openCredits, close: config.closeCredits)
+        if let current = reader.currentChapter, current.isVolume || current.isStandaloneAudioSubtitle,
+           let nextPlayable = playableIndices.first(where: { $0 >= reader.currentIndex }) ?? playableIndices.first {
+            reader.select(index: nextPlayable)
+            position = 0
+            savedPosition = nil
+        }
         player.beginLoading()
         load()
     }
@@ -92,11 +101,16 @@ private final class ReaderAudioSession: ObservableObject {
     }
 
     func move(_ direction: Int) {
-        if let index = reader.navigationIndex(direction: direction) { select(index) }
+        let indices = playableIndices
+        let target = direction > 0
+            ? indices.first(where: { $0 > reader.currentIndex })
+            : indices.last(where: { $0 < reader.currentIndex })
+        if let target { select(target) }
     }
 
     func select(_ index: Int) {
-        guard active, !switching, reader.chapters.indices.contains(index), !reader.chapters[index].isVolume else { return }
+        guard active, !switching, reader.chapters.indices.contains(index),
+              !reader.chapters[index].isVolume, !reader.chapters[index].isStandaloneAudioSubtitle else { return }
         player.beginLoading()
         reader.select(index: index)
         position = 0
@@ -114,8 +128,8 @@ private final class ReaderAudioSession: ObservableObject {
         loading?.cancel()
         chapter = nil
         lastSave = .distantPast
-        guard let current = reader.currentChapter, !current.isVolume else {
-            player.fail("目录中没有可播放的章节。")
+        guard let current = reader.currentChapter, !current.isVolume, !current.isStandaloneAudioSubtitle else {
+            player.fail("目录中没有可播放的音频章节。")
             return
         }
         loading = Task { [weak self, reader, source = reader.imageSource] in
@@ -523,7 +537,7 @@ private struct AudioPlayerPage: View {
             transportButton(session.mode.systemImage, "播放模式，\(session.mode.title)") {
                 session.updateSettings { $0.playMode = AudioPlayMode(rawPreference: $0.playMode).next().rawValue }
             }
-            transportButton("backward.end.fill", "上一章", enabled: reader.canGoPrevious) { session.move(-1) }
+            transportButton("backward.end.fill", "上一章", enabled: session.canGoPrevious) { session.move(-1) }
             transportButton("gobackward.15", "后退 15 秒", enabled: canSeek) { player.skip(-15) }
             Button { player.togglePlayback() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
@@ -535,7 +549,7 @@ private struct AudioPlayerPage: View {
             }
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
             transportButton("goforward.15", "前进 15 秒", enabled: canSeek) { player.skip(15) }
-            transportButton("forward.end.fill", "下一章", enabled: reader.canGoNext) { session.move(1) }
+            transportButton("forward.end.fill", "下一章", enabled: session.canGoNext) { session.move(1) }
             transportButton("list.bullet", "目录") { sheet = .chapters }
         }
         .buttonStyle(.plain)

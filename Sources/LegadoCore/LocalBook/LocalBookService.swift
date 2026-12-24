@@ -162,6 +162,27 @@ public struct LocalBookService: Sendable {
         return fm.fileExists(atPath: recovered.path) ? recovered : nil
     }
 
+    /// Matches a local book entry to a file inside the managed `LocalBooks`
+    /// directory, including entries whose persisted `bookUrl` still references
+    /// a previous sandbox container UUID after resigning or device restore.
+    public static func matchesManagedLocalFile(
+        bookURL: String,
+        fileURL: URL,
+        managedDirectory: URL
+    ) -> Bool {
+        if bookURL == fileURL.absoluteString { return true }
+        guard let parsed = URL(string: bookURL), parsed.isFileURL else { return false }
+        let target = fileURL.standardizedFileURL.resolvingSymlinksInPath()
+        if parsed.standardizedFileURL.resolvingSymlinksInPath() == target { return true }
+        let managed = managedDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        guard target.deletingLastPathComponent() == managed,
+              !FileManager.default.fileExists(atPath: parsed.path),
+              parsed.deletingLastPathComponent().lastPathComponent == managed.lastPathComponent else {
+            return false
+        }
+        return parsed.lastPathComponent == target.lastPathComponent
+    }
+
     public func loadCover(at url: URL) throws -> Data? {
         guard url.isFileURL, url.pathExtension.lowercased() == "epub" else { return nil }
         try validateFile(url)

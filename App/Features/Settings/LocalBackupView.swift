@@ -239,9 +239,11 @@ struct RestoreAppearanceToggle: View {
                 get: { selection == backup.id },
                 set: { selection = $0 ? backup.id : nil }
             )) {
-                Text("恢复阅读外观和背景图")
-                Text("会覆盖本机对应的排版、页眉页脚、配色和背景图。")
-                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("恢复阅读外观和背景图")
+                    Text("会覆盖本机对应的排版、页眉页脚、配色和背景图。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
     }

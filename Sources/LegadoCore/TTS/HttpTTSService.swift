@@ -126,8 +126,10 @@ public actor HttpTTSService {
         let engine: HttpTTS
         let text: String
         let speechRate: Int
-        // Omit the key for ordinary playback to retain the existing on-disk cache.
+        // Omit optional keys when unused to retain existing on-disk cache entries.
         let voice: String?
+        let loginInfo: String?
+        let loginRevision: UInt64?
 
         init(engine: HttpTTS, text: String, speechRate: Int, voice: String) throws {
             try Task.checkCancellation()
@@ -136,6 +138,10 @@ public actor HttpTTSService {
             self.engine = engine
             self.speechRate = speechRate
             self.voice = voice.isEmpty ? nil : voice
+            let storedLoginInfo = BookSourceRuntimeStore.shared.get(sourceID: engine.sourceKey, key: "loginInfo")
+            self.loginInfo = storedLoginInfo.isEmpty ? nil : storedLoginInfo
+            let rev = BookSourceRuntimeStore.shared.loginRevision(for: engine.sourceKey)
+            self.loginRevision = rev == 0 ? nil : rev
         }
 
         var variables: [String: String] {

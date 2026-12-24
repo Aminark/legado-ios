@@ -60,11 +60,20 @@ final class ReadingActivityModel: ObservableObject {
 
     // A scrolling window requests each visible chapter on every position update.
     // Build the index on edits and restores, including a failed save's rollback.
+    private struct BookKey: Hashable {
+        let name: String
+        let author: String
+    }
     private var highlightIndex: [HighlightKey: [Bookmark]] = [:]
+    private var highlightsByBook: [BookKey: [Bookmark]] = [:]
     @Published private(set) var bookmarks: [Bookmark] = [] {
         didSet {
-            highlightIndex = Dictionary(grouping: bookmarks.lazy.filter(\.isHighlight)) {
+            let highlights = bookmarks.filter(\.isHighlight)
+            highlightIndex = Dictionary(grouping: highlights) {
                 HighlightKey(name: $0.bookName, author: $0.bookAuthor, chapter: $0.chapterIndex)
+            }
+            highlightsByBook = Dictionary(grouping: highlights) {
+                BookKey(name: $0.bookName, author: $0.bookAuthor)
             }
         }
     }
@@ -148,6 +157,7 @@ final class ReadingActivityModel: ObservableObject {
     // editing, even if the reader was opened while startup was still running.
     private func loadBookmarks(force: Bool = false) async -> Bool {
         if hasLoadedBookmarks && !force { return true }
+        _ = await bookmarkSaveTask?.value
         let generation = bookmarkSaveGeneration
         do {
             let loadedBookmarks = try await repository.loadBookmarks()
@@ -165,6 +175,7 @@ final class ReadingActivityModel: ObservableObject {
 
     private func loadRecords(force: Bool = false) async -> Bool {
         if hasLoadedRecords && !force { return true }
+        await recordSaveTask?.value
         let generation = recordSaveGeneration
         do {
             let loadedRecords = try await repository.loadReadRecords()
@@ -194,6 +205,10 @@ final class ReadingActivityModel: ObservableObject {
 
     func highlights(for book: Book, chapterIndex: Int) -> [Bookmark] {
         highlightIndex[HighlightKey(name: book.name, author: book.author, chapter: chapterIndex)] ?? []
+    }
+
+    func highlights(for book: Book) -> [Bookmark] {
+        highlightsByBook[BookKey(name: book.name, author: book.author)] ?? []
     }
 
     private func newBookmark(book: Book, chapter: BookChapter, position: Int) -> Bookmark {

@@ -303,6 +303,41 @@ struct ReadingActivityRegressionTests {
         await model.endReading(book, now: start.addingTimeInterval(67))
         #expect(await repository.loadReadRecords().first?.readTime == 22_000)
     }
+
+    @Test func reloadWaitsForInFlightBookmarkSaveBeforeReadingRepository() async throws {
+        let repository = PausedActivityRepository(pauseBookmarks: true)
+        let model = ReadingActivityModel(repository: repository, deviceID: "test")
+        let book = Book(bookUrl: "https://book.test", name: "测试书")
+        let chapter = BookChapter(url: "https://book.test/1", title: "第一章", bookUrl: book.bookUrl, index: 0)
+
+        let save = Task { await model.addBookmark(book: book, chapter: chapter, position: 15, content: "新书签") }
+        try await repository.waitUntilPaused()
+        let reload = Task { await model.load() }
+        await Task.yield()
+        await repository.resume()
+        await save.value
+        await reload.value
+
+        #expect(model.bookmarks.map(\.bookText) == ["新书签"])
+    }
+
+    @Test func highlightsForBookResolvesShiftedChapterIndexByTitle() async throws {
+        let book = Book(bookUrl: "book", name: "潮声", author: "甲")
+        let oldChapter = BookChapter(url: "c1", title: "海边", bookUrl: book.id, index: 1)
+        let model = ReadingActivityModel(repository: InMemoryReadingActivityRepository(), deviceID: "test")
+        let saved = try #require(await model.addHighlight(
+            book: book, chapter: oldChapter, position: 2, length: 4, quote: "海风吹", color: .amber
+        ))
+
+        let shiftedChapters = [
+            BookChapter(url: "c0", title: "序章", bookUrl: book.id, index: 0),
+            BookChapter(url: "c-insert", title: "插章", bookUrl: book.id, index: 1),
+            BookChapter(url: "c1-new", title: "海边", bookUrl: book.id, index: 2)
+        ]
+        let bookHighlights = model.highlights(for: book)
+        let matched = bookHighlights.filter { $0.resolvedChapterIndex(in: shiftedChapters) == 2 }
+        #expect(matched == [saved])
+    }
 }
 
 private actor PausedActivityRepository: ReadingActivityRepository {

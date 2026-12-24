@@ -289,4 +289,21 @@ struct AudioBookTests {
         #expect(report.content == "https://cdn.test/1.m4a")
         #expect(report.lyric == "[00:01.00]歌词")
     }
+
+    @Test func skipsStandaloneSubtitleChaptersAndStreams() {
+        let chapters: [BookChapter] = [
+            .init(url: "https://audio.test/ep1.mp3", title: "第一集", bookUrl: book.bookUrl, index: 0),
+            .init(url: "https://audio.test/ep1.vtt", title: "第一集字幕", bookUrl: book.bookUrl, index: 1),
+            .init(url: "https://audio.test/ep2.srt?token=1", title: "第二集字幕", bookUrl: book.bookUrl, index: 2),
+            .init(url: "https://audio.test/ep2.m4a", title: "第二集", bookUrl: book.bookUrl, index: 3)
+        ]
+        #expect(AudioPlayMode.playableChapterIndices(in: chapters) == [0, 3])
+        #expect(chapters[1].isStandaloneAudioSubtitle)
+        #expect(chapters[2].isStandaloneAudioSubtitle)
+        #expect(!chapters[0].isStandaloneAudioSubtitle)
+
+        let raw = "https://audio.test/ep1.vtt\nhttps://audio.test/ep1.mp3\nhttps://audio.test/ep1.lrc"
+        let streams = AudioBookSourceResolver().resolveStreams(rawContent: raw, chapter: chapters[0], source: source)
+        #expect(streams.map(\.url.absoluteString) == ["https://audio.test/ep1.mp3"])
+    }
 }

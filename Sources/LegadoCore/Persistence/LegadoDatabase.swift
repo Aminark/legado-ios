@@ -502,10 +502,13 @@ public actor LegadoDatabase {
                 OR `key` = 'loginHeader_' || ?
                 OR `key` = 'sourceVariable_' || ?
                 OR `key` = 'infoMap_' || ?
+                OR `key` = 'webLoginGeneration_' || ?
+                OR `key` = 'sourceCookies_' || ?
             """)
         defer { sqlite3_finalize(statement) }
-        for index in 1...5 { try bind(sourceKey, to: statement, at: Int32(index)) }
+        for index in 1...7 { try bind(sourceKey, to: statement, at: Int32(index)) }
         try stepDone(statement)
+        BookSourceRuntimeStore.shared.evict(sourceID: sourceKey)
     }
 
     public func clearExpiredCaches(now: Int64) throws {

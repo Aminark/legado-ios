@@ -138,13 +138,18 @@ public struct ChapterImageLoader: Sendable {
         if let decode = source.ruleContent?.imageDecode, !decode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ChapterImageError.unsupportedDecode
         }
+        let sourceBase = URL(string: source.bookSourceUrl)
+        let bookBase = URL(string: book.bookUrl, relativeTo: sourceBase)?.absoluteURL ?? sourceBase
+        let rawChapterBase = chapter.baseUrl.isEmpty ? chapter.url : chapter.baseUrl
+        let cleanChapterBase = LegadoURLBuilder().splitOptions(rawChapterBase).first?.url ?? rawChapterBase
+        let baseURL = URL(string: cleanChapterBase, relativeTo: bookBase)?.absoluteURL ?? bookBase
         var request = try await RuleExecutionWorker.run {
             let headers = try BookSourceHeaderResolver().resolve(source)
             var variables = (book.variable.flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) }) ?? [:]
             variables.merge((chapter.variable.flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) }) ?? [:]) { _, value in value }
             var request = try LegadoURLBuilder().prepare(address,
                 context: .init(variables: variables, source: source, book: book, chapter: chapter),
-                baseURL: URL(string: chapter.baseUrl.isEmpty ? chapter.url : chapter.baseUrl), defaultHeaders: headers)
+                baseURL: baseURL, defaultHeaders: headers)
             // Rule-engine binary responses are normally converted to hex text.
             // The native image decoder needs the original response bytes.
             request.responseType = nil
@@ -155,9 +160,12 @@ public struct ChapterImageLoader: Sendable {
             throw ChapterImageError.unsupportedURL
         }
         // The source or per-image options can override the chapter Referer.
-        if request.headers.keys.allSatisfy({ $0.caseInsensitiveCompare("Referer") != .orderedSame }),
-           let chapterURL = URL(string: chapter.url), ["http", "https"].contains(chapterURL.scheme?.lowercased() ?? "") {
-            request.headers["Referer"] = chapterURL.absoluteString
+        if request.headers.keys.allSatisfy({ $0.caseInsensitiveCompare("Referer") != .orderedSame }) {
+            let chapterAddress = LegadoURLBuilder().splitOptions(chapter.url).first?.url ?? chapter.url
+            if let chapterURL = URL(string: chapterAddress, relativeTo: baseURL)?.absoluteURL,
+               ["http", "https"].contains(chapterURL.scheme?.lowercased() ?? "") {
+                request.headers["Referer"] = chapterURL.absoluteString
+            }
         }
         request.maximumResponseBytes = 24 * 1024 * 1024
         let response = try await policy.execute(request, source: source, transport: transport, timeout: 30)
@@ -192,12 +200,29 @@ public struct ChapterInlineMedia: Equatable, Sendable {
             let svg = address.lowercased().hasPrefix("data:image/svg+xml")
             for candidate in LegadoURLBuilder().splitOptions(address) where !candidate.options.isEmpty {
                 guard case .object(var options) = try? LegadoURLBuilder.decodeLenientJSON(candidate.options) else { continue }
-                textSized = options["style"]?.stringValue.uppercased() == "TEXT"
-                action = options.removeValue(forKey: "click")?.stringValue
-                if svg || textSized { action = action ?? options.removeValue(forKey: "js")?.stringValue }
-                options.removeValue(forKey: "style")
-                request = candidate.url
-                if !options.isEmpty { request += "," + JSONValue.object(options).stringValue }
+                let hadStyle = options.removeValue(forKey: "style")
+                textSized = hadStyle?.stringValue.uppercased() == "TEXT"
+                let hadClick = options.removeValue(forKey: "click")
+                action = hadClick?.stringValue
+                var strippedJS = false
+                if svg || textSized {
+                    if let jsAction = options.removeValue(forKey: "js")?.stringValue {
+                        action = action ?? jsAction
+                        strippedJS = true
+                    }
+                }
+                if hadStyle != nil || hadClick != nil || strippedJS {
+                    request = candidate.url
+                    if !options.isEmpty {
+                        let encoder = JSONEncoder()
+                        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+                        if let encoded = try? encoder.encode(JSONValue.object(options)) {
+                            request += "," + String(decoding: encoded, as: UTF8.self)
+                        } else {
+                            request += "," + JSONValue.object(options).stringValue
+                        }
+                    }
+                }
                 break
             }
             guard ["https", "http", "data"].contains(request.prefix(while: { $0 != ":" }).lowercased()) else { continue }

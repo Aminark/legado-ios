@@ -157,6 +157,60 @@ struct SourceCatalogIndexTests {
         #expect(message.count <= 241)
         #expect(message.hasSuffix("…"))
     }
+
+    @Test func failedBulkSaveForcesFullSaveOnQueuedSingleUpdate() async throws {
+        let first = BookSource(bookSourceUrl: "https://a.test", bookSourceName: "源A")
+        let second = BookSource(bookSourceUrl: "https://b.test", bookSourceName: "源B")
+        let repository = FailingFirstSaveSourceRepository(sources: [first, second])
+        let model = SourceLibraryModel(repository: repository)
+        await model.load()
+
+        let deleteTask = Task { await model.remove(sourceIDs: [first.id]) }
+        await repository.waitForFirstSave()
+        let toggleTask = Task { await model.setEnabled(false, for: second.id) }
+        while model.sources.first(where: { $0.id == second.id })?.enabled != false {
+            await Task.yield()
+        }
+        await repository.finishFirstSave()
+        await deleteTask.value
+        await toggleTask.value
+
+        #expect(await repository.load().map(\.id) == [second.id])
+        #expect(await repository.load().first?.enabled == false)
+        #expect(await repository.singleUpdateCallCount == 0)
+    }
+}
+
+private actor FailingFirstSaveSourceRepository: BookSourceRepository {
+    private var stored: [BookSource]
+    private var failedFirst = false
+    private var paused = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var singleUpdateCallCount = 0
+
+    init(sources: [BookSource]) { self.stored = sources }
+
+    func load() -> [BookSource] { stored }
+
+    func save(_ sources: [BookSource]) async throws {
+        if !failedFirst {
+            failedFirst = true
+            paused = true
+            await withCheckedContinuation { continuation = $0 }
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        stored = sources
+    }
+
+    func saveUpdate(_ source: BookSource, in sources: [BookSource]) async throws {
+        singleUpdateCallCount += 1
+        if let index = stored.firstIndex(where: { $0.id == source.id }) {
+            stored[index] = source
+        }
+    }
+
+    func waitForFirstSave() async { while !paused { await Task.yield() } }
+    func finishFirstSave() { continuation?.resume(); continuation = nil }
 }
 
 private actor BatchScaleTestTransport: HTTPTransport {

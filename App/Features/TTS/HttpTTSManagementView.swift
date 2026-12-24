@@ -338,12 +338,17 @@ private struct HttpTTSEditorView: View {
     @StateObject private var speech = ReaderSpeechController()
     @State private var testText = "这是一段在线朗读引擎测试文本。"
     @State private var loginInfo: String
+    @State private var committedLoginInfo: String
+    @State private var didSyncTestLoginInfo = false
+    @State private var didSave = false
     @State private var showsLoginForm = false
 
     init(engine: HttpTTS, onSave: @escaping (HttpTTS) -> Void) {
         _engine = State(initialValue: engine)
         self.onSave = onSave
-        _loginInfo = State(initialValue: BookSourceRuntimeStore.shared.get(sourceID: engine.sourceKey, key: "loginInfo"))
+        let storedLoginInfo = BookSourceRuntimeStore.shared.get(sourceID: engine.sourceKey, key: "loginInfo")
+        _loginInfo = State(initialValue: storedLoginInfo)
+        _committedLoginInfo = State(initialValue: storedLoginInfo)
     }
 
     var body: some View {
@@ -375,6 +380,10 @@ private struct HttpTTSEditorView: View {
             Section("测试") {
                 TextField("测试文本", text: $testText)
                 Button(speech.hasActivePlayback ? "停止测试" : "播放测试", systemImage: speech.hasActivePlayback ? "stop.fill" : "play.fill") {
+                    if !speech.hasActivePlayback {
+                        BookSourceRuntimeStore.shared.put(sourceID: engine.sourceKey, key: "loginInfo", value: loginInfo)
+                        didSyncTestLoginInfo = true
+                    }
                     speech.configure(followsSystemRate: false, speechRate: 5, readByPage: true, streamsHTTPAudio: true)
                     speech.toggleHTTP(engine: engine, text: testText)
                 }
@@ -388,6 +397,8 @@ private struct HttpTTSEditorView: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") {
                     BookSourceRuntimeStore.shared.put(sourceID: engine.sourceKey, key: "loginInfo", value: loginInfo)
+                    committedLoginInfo = loginInfo
+                    didSave = true
                     onSave(engine)
                     dismiss()
                 }
@@ -396,10 +407,18 @@ private struct HttpTTSEditorView: View {
         }
         .sheet(isPresented: $showsLoginForm) {
             ReadingNavigationStack {
-                SourceCredentialsForm(source: engine.bookSourceAdapter) { value in loginInfo = value }
+                SourceCredentialsForm(source: engine.bookSourceAdapter) { value in
+                    loginInfo = value
+                    committedLoginInfo = value
+                }
             }
         }
-        .onDisappear { speech.stop() }
+        .onDisappear {
+            speech.stop()
+            if !didSave, didSyncTestLoginInfo {
+                BookSourceRuntimeStore.shared.put(sourceID: engine.sourceKey, key: "loginInfo", value: committedLoginInfo)
+            }
+        }
     }
 
     private func fieldLabel(_ value: String) -> some View {

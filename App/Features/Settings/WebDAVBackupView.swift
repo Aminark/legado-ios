@@ -279,6 +279,11 @@ private struct BackupLocationView: View {
                 ProgressView("正在检查 iCloud Drive…")
             } else if coordinator.settings.driveFolder?.isAutomatic == true {
                 Label("iCloud Drive / Legado", systemImage: "folder")
+                Button("更换文件夹") { choosingFolder = true }
+                Button("取消文件夹授权", role: .destructive) {
+                    coordinator.settings.driveFolder = nil
+                    coordinator.persistConfiguration()
+                }
             } else if let folder = coordinator.settings.driveFolder {
                 Label(folder.name, systemImage: "folder")
                 Button("更换文件夹") { choosingFolder = true }

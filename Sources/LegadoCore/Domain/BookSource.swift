@@ -223,15 +223,21 @@ public extension BookSource {
 extension KeyedDecodingContainer {
     fileprivate func decodeFlexible<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T? {
         guard contains(key), try !decodeNil(forKey: key) else { return nil }
-        if let value = try? decode(T.self, forKey: key) {
-            return value
+        if let array = try? decode([JSONValue].self, forKey: key) {
+            if array.isEmpty { return nil }
+            throw DecodingError.typeMismatch(
+                T.self,
+                .init(codingPath: codingPath + [key], debugDescription: "规则字段不能为非空数组")
+            )
         }
-        let json = try decode(String.self, forKey: key)
-        guard !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let data = json.data(using: .utf8) else {
-            return nil
+        if let json = try? decode(String.self, forKey: key) {
+            guard !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let data = json.data(using: .utf8) else {
+                return nil
+            }
+            return try JSONDecoder().decode(T.self, from: data)
         }
-        return try JSONDecoder().decode(T.self, from: data)
+        return try decode(T.self, forKey: key)
     }
 
     func decodeLossyBool(forKey key: Key) throws -> Bool? {

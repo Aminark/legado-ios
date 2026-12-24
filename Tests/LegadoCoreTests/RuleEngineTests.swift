@@ -195,4 +195,13 @@ struct RuleEngineTests {
         #expect(rows.values[0][1]?.stringValue == "first")
         #expect(rows.values[1][1]?.stringValue == "second")
     }
+
+    @Test func textFallbackSkipsEmptyFirstBranchAndUsesNextAlternative() async {
+        let html = "<div><span class='empty' title=''>   </span><span class='ok'>备选正文</span></div>"
+        let emptyCSS = await engine.evaluate(".empty@text||.ok@text", inText: html)
+        #expect(emptyCSS.firstString == "备选正文")
+
+        let emptyAttr = await engine.evaluate(".empty@title||.ok@text", inText: html)
+        #expect(emptyAttr.firstString == "备选正文")
+    }
 }

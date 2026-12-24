@@ -86,15 +86,32 @@ final class RSSLibraryModel: ObservableObject {
         await perform {
             var incoming: [RssSource] = []
             for url in urls {
-                let granted = url.startAccessingSecurityScopedResource()
-                defer { if granted { url.stopAccessingSecurityScopedResource() } }
-                let payload = try self.importer.decode(Data(contentsOf: url))
+                let data = try await Task.detached(priority: .userInitiated) {
+                    try Self.readCoordinatedFile(at: url)
+                }.value
+                let payload = try self.importer.decode(data)
                 incoming += payload.sources
                 for remote in payload.subscriptionURLs { incoming += try await self.importRemote(remote) }
             }
             try await self.database.importRssSources(incoming)
             self.sources = try await self.sourceRepository.all()
         }
+    }
+
+    private nonisolated static func readCoordinatedFile(at url: URL) throws -> Data {
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        if url.hasDirectoryPath || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            throw BookSourceImportError.invalidDocument("所选项目是文件夹，请选择 RSS 源 JSON 文件。")
+        }
+        var coordinationError: NSError?
+        var readResult: Result<Data, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readableURL in
+            readResult = Result { try Data(contentsOf: readableURL) }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let readResult else { throw CocoaError(.fileReadUnknown) }
+        return try readResult.get()
     }
 
     @discardableResult

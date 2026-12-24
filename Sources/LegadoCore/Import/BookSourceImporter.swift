@@ -95,11 +95,48 @@ public struct BookSourceImporter: Sendable {
             } catch {
                 let placeholder = BookSource(bookSourceUrl: entry["bookSourceUrl"]?.stringValue ?? "",
                                              bookSourceName: entry["bookSourceName"]?.stringValue ?? "第 \(index + 1) 项")
+                let detail = Self.describeDecodeError(error, index: index)
                 rejected.append(.init(source: placeholder, issues: [.init(severity: .error, code: "source.decode",
-                    field: "[\(index)]", message: "第 \(index + 1) 项：\(error.localizedDescription)")]))
+                    field: detail.field, message: detail.message)]))
             }
         }
         return .init(sources: sources, rejected: rejected)
+    }
+
+    private static func describeDecodeError(_ error: Error, index: Int) -> (field: String, message: String) {
+        let prefix = "[\(index)]"
+        guard let decodingError = error as? DecodingError else {
+            return (prefix, "第 \(index + 1) 项：\(error.localizedDescription)")
+        }
+        func formatPath(_ path: [CodingKey]) -> String {
+            path.map { key in
+                if let intValue = key.intValue { return "[\(intValue)]" }
+                return key.stringValue
+            }.joined(separator: ".")
+        }
+        switch decodingError {
+        case .typeMismatch(let type, let context):
+            let path = formatPath(context.codingPath)
+            let field = path.isEmpty ? prefix : "\(prefix).\(path)"
+            let label = path.isEmpty ? "字段" : "字段 \(path)"
+            return (field, "第 \(index + 1) 项：\(label) 类型不匹配（期望 \(type)）")
+        case .valueNotFound(let type, let context):
+            let path = formatPath(context.codingPath)
+            let field = path.isEmpty ? prefix : "\(prefix).\(path)"
+            let label = path.isEmpty ? "字段" : "字段 \(path)"
+            return (field, "第 \(index + 1) 项：\(label) 缺少有效值（期望 \(type)）")
+        case .keyNotFound(let key, let context):
+            let path = formatPath(context.codingPath + [key])
+            let field = path.isEmpty ? prefix : "\(prefix).\(path)"
+            return (field, "第 \(index + 1) 项：缺少必需字段 \(path)")
+        case .dataCorrupted(let context):
+            let path = formatPath(context.codingPath)
+            let field = path.isEmpty ? prefix : "\(prefix).\(path)"
+            let label = path.isEmpty ? "JSON 数据格式无效" : "字段 \(path) 格式无效"
+            return (field, "第 \(index + 1) 项：\(label)")
+        @unknown default:
+            return (prefix, "第 \(index + 1) 项：\(error.localizedDescription)")
+        }
     }
 
     public func decode(_ data: Data) throws -> [BookSource] {

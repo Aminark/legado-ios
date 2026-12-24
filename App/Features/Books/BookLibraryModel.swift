@@ -307,7 +307,11 @@ final class BookLibraryModel: ObservableObject {
                 }
             }
             for book in books where book.origin == "local" && book.coverUrl?.isEmpty != false {
-                guard !Task.isCancelled, let url = URL(string: book.bookUrl),
+                guard !Task.isCancelled,
+                      let url = LocalBookService.resolveLocalFileURL(
+                          for: book.bookUrl,
+                          supportDirectory: localDirectory.deletingLastPathComponent()
+                      ),
                       url.isFileURL, url.pathExtension.lowercased() == "epub" else { continue }
                 if let cover = try? await Task.detached(priority: .utility, operation: { [localService] in
                     try localService.loadCover(at: url)
@@ -580,7 +584,7 @@ final class BookLibraryModel: ObservableObject {
         updated[index].durChapterPos = max(position, 0)
         updated[index].durChapterTime = Int64(Date().timeIntervalSince1970 * 1_000)
         updated[index].lastCheckCount = 0
-        updated[index].totalChapterNum = max(updated[index].totalChapterNum, chapter.index + 1)
+        updated[index].totalChapterNum = max(updated[index].totalChapterNum, book.totalChapterNum, chapter.index + 1)
         await persist(updated, progressBook: updated[index])
     }
 
@@ -1017,16 +1021,44 @@ final class BookLibraryModel: ObservableObject {
         errorMessage = failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
 
+    func managedLocalBook(matching url: URL) -> Book? {
+        if let exact = books.first(where: { $0.origin == "local" && $0.bookUrl == url.absoluteString }) {
+            return exact
+        }
+        let matches = books.filter {
+            $0.origin == "local" && LocalBookService.matchesManagedLocalFile(
+                bookURL: $0.bookUrl,
+                fileURL: url,
+                managedDirectory: localDirectory
+            )
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    private func matchedLocalBookURLs(for url: URL) -> Set<String> {
+        var urls = Set<String>()
+        for book in books where book.origin == "local" {
+            if LocalBookService.matchesManagedLocalFile(
+                bookURL: book.bookUrl,
+                fileURL: url,
+                managedDirectory: localDirectory
+            ) {
+                urls.insert(book.bookUrl)
+            }
+        }
+        return urls
+    }
+
     func addLocalFile(at url: URL) async throws {
         guard await ensureShelfLoaded() else { throw LocalFileError.saveFailed(errorMessage ?? "无法读取书架") }
-        guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
+        guard managedLocalBook(matching: url) == nil else { return }
         let service: LocalBookService
         if let txtTocRuleRepository {
             service = try await localService.usingStoredTocRules(from: txtTocRuleRepository)
         } else { service = localService }
         let report = try await Task.detached { try service.openFile(at: url) }.value
         try await commitLocalFileChange { [self] in
-            guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
+            guard managedLocalBook(matching: url) == nil else { return }
             guard FileManager.default.fileExists(atPath: url.path) else { throw LocalFileError.missingFile }
             guard await persist(books + [report.book]) else {
                 throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
@@ -1113,10 +1145,12 @@ final class BookLibraryModel: ObservableObject {
     }
 
     private func renameFileAndBook(at url: URL, to name: String) async throws {
+        let matchedURLs = matchedLocalBookURLs(for: url)
         let target = try await localFiles.rename(url, to: name, reserving: localBookFilenames)
         guard target != url else { return }
         var updated = books
-        for index in updated.indices where updated[index].origin == "local" && updated[index].bookUrl == url.absoluteString {
+        for index in updated.indices where updated[index].origin == "local"
+            && (updated[index].bookUrl == url.absoluteString || matchedURLs.contains(updated[index].bookUrl)) {
             updated[index].bookUrl = target.absoluteString
             updated[index].originName = target.lastPathComponent
         }
@@ -1124,12 +1158,19 @@ final class BookLibraryModel: ObservableObject {
             _ = try await localFiles.rename(target, to: url.lastPathComponent)
             throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
         }
-        if let progress = pendingProgress.removeValue(forKey: url.absoluteString) {
-            pendingProgress[target.absoluteString] = progress
-            persistPendingProgress()
+        let changedURLs = matchedURLs.union([url.absoluteString])
+        var pendingChanged = false
+        for oldURL in changedURLs {
+            if let progress = pendingProgress.removeValue(forKey: oldURL) {
+                pendingProgress[target.absoluteString] = progress
+                pendingChanged = true
+            }
         }
-        bookURLChanges.send((url.absoluteString, target.absoluteString))
-        try? await chapterRepository.remove(bookURL: url.absoluteString)
+        if pendingChanged { persistPendingProgress() }
+        for oldURL in changedURLs {
+            bookURLChanges.send((oldURL, target.absoluteString))
+            try? await chapterRepository.remove(bookURL: oldURL)
+        }
     }
 
     func deleteLocalFile(at url: URL) async throws {
@@ -1138,6 +1179,7 @@ final class BookLibraryModel: ObservableObject {
     }
 
     private func deleteFileAndBook(at url: URL) async throws {
+        let matchedURLs = matchedLocalBookURLs(for: url)
         let staged: StagedLocalFile?
         if url.isFileURL,
            books.contains(where: { $0.origin == "local" && $0.bookUrl == url.absoluteString }),
@@ -1148,13 +1190,18 @@ final class BookLibraryModel: ObservableObject {
         } else {
             staged = try await localFiles.stageRemoval(url)
         }
-        guard await persist(books.filter { $0.bookUrl != url.absoluteString }) else {
+        let removedURLs = matchedURLs.union([url.absoluteString])
+        guard await persist(books.filter { !removedURLs.contains($0.bookUrl) }) else {
             if let staged { try await localFiles.restore(staged) }
             throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
         }
-        pendingProgress[url.absoluteString] = nil
+        for removedURL in removedURLs {
+            pendingProgress[removedURL] = nil
+        }
         persistPendingProgress()
-        try? await chapterRepository.remove(bookURL: url.absoluteString)
+        for removedURL in removedURLs {
+            try? await chapterRepository.remove(bookURL: removedURL)
+        }
         if let staged { try await localFiles.finishRemoval(staged) }
     }
 
@@ -1184,7 +1231,7 @@ final class BookLibraryModel: ObservableObject {
             } catch {
                 if let self, bookSaveGeneration == generation {
                     books = persistedBooks
-                    errorMessage = error.localizedDescription
+                    errorMessage = friendlySaveError(error, attempted: updated)
                 }
                 return false
             }
@@ -1193,6 +1240,20 @@ final class BookLibraryModel: ObservableObject {
         let succeeded = await save.value
         if bookSaveGeneration == generation { bookSaveTask = nil }
         return succeeded
+    }
+
+    private func friendlySaveError(_ error: Error, attempted: [Book]) -> String {
+        let message = error.localizedDescription
+        if message.localizedCaseInsensitiveContains("books.name, books.author") {
+            let persistedURLs = Set(persistedBooks.map(\.bookUrl))
+            if let added = attempted.first(where: { !persistedURLs.contains($0.bookUrl) }),
+               let existing = persistedBooks.first(where: { $0.name == added.name && $0.author == added.author }) {
+                let sourceName = existing.originName.isEmpty ? existing.origin : existing.originName
+                return "《\(added.name)》已在书架中（当前来源：\(sourceName)）。如需更换书源，请从书架打开后使用“换源”。"
+            }
+            return "书架中已存在同名同作者的书籍，如需更换书源请从书架打开后使用“换源”。"
+        }
+        return message
     }
 
     @discardableResult

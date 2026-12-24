@@ -174,14 +174,26 @@ public struct LegadoURLBuilder: Sendable {
     public static func resolve(_ value: String, against baseURL: URL) -> String {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.lowercased().hasPrefix("javascript:") { return "" }
+        func resolveAddress(_ raw: String) -> String {
+            if let resolved = URL(string: raw, relativeTo: baseURL)?.absoluteURL.absoluteString {
+                return resolved
+            }
+            var allowed = CharacterSet.urlFragmentAllowed
+            allowed.insert(charactersIn: "%")
+            if let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed),
+               let resolved = URL(string: encoded, relativeTo: baseURL)?.absoluteURL.absoluteString {
+                return resolved
+            }
+            return raw
+        }
         guard let pattern = try? NSRegularExpression(pattern: #",\s*(?=\{)"#),
               let match = pattern.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
               let range = Range(match.range, in: value) else {
-            return URL(string: value, relativeTo: baseURL)?.absoluteURL.absoluteString ?? value
+            return resolveAddress(value)
         }
         let address = String(value[..<range.lowerBound])
         let options = String(value[range.lowerBound...])
-        return (URL(string: address, relativeTo: baseURL)?.absoluteURL.absoluteString ?? address) + options
+        return resolveAddress(address) + options
     }
 
     public func loginRequest(for source: BookSource) async throws -> URLRequest? {
@@ -456,29 +468,40 @@ public struct LegadoURLBuilder: Sendable {
         )
         var result = segments.text
         variables = segments.variables
+        context.variables = variables
         context.rssArticle = segments.rssArticle
         let inline = try NSRegularExpression(pattern: #"\{\{([\s\S]*?)\}\}"#)
-        let matches = inline.matches(in: result, range: NSRange(result.startIndex..., in: result)).reversed()
-        for match in matches {
-            guard let fullRange = Range(match.range(at: 0), in: result),
-                  let expressionRange = Range(match.range(at: 1), in: result) else { continue }
-            let expression = String(result[expressionRange])
-            let value: String
-            if let literal = context.value(for: expression) {
-                value = literal
-            } else {
-                let evaluated = try evaluateJavaScript(
-                    expression,
-                    result: .string(result),
-                    context: context,
-                    variables: variables,
-                    baseURL: baseURL
-                )
-                value = evaluated.value.stringValue
-                variables = evaluated.variables
-                context.rssArticle = evaluated.rssArticle ?? context.rssArticle
+        let matches = inline.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        if !matches.isEmpty {
+            var rendered = ""
+            rendered.reserveCapacity(result.count)
+            var cursor = result.startIndex
+            for match in matches {
+                guard let fullRange = Range(match.range(at: 0), in: result),
+                      let expressionRange = Range(match.range(at: 1), in: result) else { continue }
+                rendered += result[cursor..<fullRange.lowerBound]
+                let expression = String(result[expressionRange])
+                let value: String
+                if let literal = context.value(for: expression) {
+                    value = literal
+                } else {
+                    let evaluated = try evaluateJavaScript(
+                        expression,
+                        result: .string(result),
+                        context: context,
+                        variables: variables,
+                        baseURL: baseURL
+                    )
+                    value = evaluated.value.stringValue
+                    variables = evaluated.variables
+                    context.variables = variables
+                    context.rssArticle = evaluated.rssArticle ?? context.rssArticle
+                }
+                rendered += value
+                cursor = fullRange.upperBound
             }
-            result.replaceSubrange(fullRange, with: value)
+            rendered += result[cursor...]
+            result = rendered
         }
         if let key = context.key {
             result = result.replacingOccurrences(of: "searchKey", with: key)
@@ -495,9 +518,14 @@ public struct LegadoURLBuilder: Sendable {
             for match in pageMatches {
                 guard let fullRange = Range(match.range(at: 0), in: result),
                       let listRange = Range(match.range(at: 1), in: result) else { continue }
-                let choices = result[listRange].split(separator: ",", omittingEmptySubsequences: false)
+                let inside = result[listRange]
+                // Require a comma-separated choice list without code/JSON syntax so
+                // XML POST bodies and JS `< ... >` comparisons in options stay intact.
+                guard inside.contains(","),
+                      !inside.contains(where: { ";{}\"\'\n\r".contains($0) }) else { continue }
+                let choices = inside.split(separator: ",", omittingEmptySubsequences: false)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                guard !choices.isEmpty else { continue }
+                guard choices.count >= 2 else { continue }
                 let selected = choices[min(max(page - 1, 0), choices.count - 1)]
                 result.replaceSubrange(fullRange, with: selected)
             }

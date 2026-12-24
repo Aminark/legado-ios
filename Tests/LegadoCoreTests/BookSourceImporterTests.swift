@@ -252,6 +252,35 @@ struct BookSourceImporterTests {
         #expect(IncomingURLRoute.classify(epubFile) == .localBook)
         #expect(IncomingURLRoute.classify(backupFile) == .libraryBackup)
         #expect(IncomingURLRoute.classify(try #require(URL(string: "legado://import/replaceRule?src=https%3A%2F%2Fa.test"))) == .replaceRuleDeepLink)
+        #expect(IncomingURLRoute.classify(try #require(URL(string: "legado://import/rssSource?src=https%3A%2F%2Fa.test"))) == .rssSourceDeepLink)
+        #expect(IncomingURLRoute.classify(try #require(URL(string: "legado://import/httpTTS?src=https%3A%2F%2Fa.test"))) == .httpTTSDeepLink)
+        #expect(IncomingURLRoute.classify(try #require(URL(string: "legado://import/textTocRule?src=https%3A%2F%2Fa.test"))) == .txtTocRuleDeepLink)
         #expect(IncomingURLRoute.classify(try #require(URL(string: "legado://import/bookSource?src=https%3A%2F%2Fa.test"))) == .bookSource)
+    }
+
+    @Test func flexibleRuleFieldsAcceptEmptyArrayAndReportNestedDecodePath() throws {
+        let validData = Data(#"""
+        [{"bookSourceUrl":"https://empty-arr.test","bookSourceName":"空数组","ruleExplore":[],"ruleSearch":{"bookList":".item"}}]
+        """#.utf8)
+        let validReport = try BookSourceImporter().inspect(validData)
+        #expect(validReport.rejected.isEmpty)
+        #expect(validReport.sources.count == 1)
+        #expect(validReport.sources.first?.ruleExplore == nil)
+
+        let badNestedData = Data(#"""
+        [{"bookSourceUrl":"https://nested-err.test","bookSourceName":"嵌套错误","ruleSearch":{"bookList":123}}]
+        """#.utf8)
+        let badNested = try BookSourceImporter().inspect(badNestedData)
+        #expect(badNested.sources.isEmpty)
+        let nestedMessage = try #require(badNested.rejected.first?.issues.first?.message)
+        #expect(nestedMessage.contains("ruleSearch.bookList"))
+
+        let nonEmptyArrayData = Data(#"""
+        [{"bookSourceUrl":"https://array-err.test","bookSourceName":"非空数组","ruleExplore":[{"title":"x"}]}]
+        """#.utf8)
+        let badArray = try BookSourceImporter().inspect(nonEmptyArrayData)
+        #expect(badArray.sources.isEmpty)
+        let arrayMessage = try #require(badArray.rejected.first?.issues.first?.message)
+        #expect(arrayMessage.contains("ruleExplore"))
     }
 }

@@ -173,6 +173,7 @@ struct OfflineBooksView: View {
         do {
             let database = try LegadoDatabase.shared()
             var chapters = try await database.loadChapters(bookURL: book.id)
+            var target = book
             if chapters.isEmpty {
                 let report = await NetworkBookService().loadChapters(book: book, source: source)
                 if let problem = report.diagnostics.first(where: { $0.severity == .error }) {
@@ -181,9 +182,18 @@ struct OfflineBooksView: View {
                 }
                 chapters = report.chapters
                 guard !chapters.isEmpty else { message = "书源没有返回可下载的章节。"; return }
-                try await database.replaceChapters(chapters, bookURL: book.id)
+                target.totalChapterNum = chapters.count
+                if target.latestChapterTitle?.isEmpty != false { target.latestChapterTitle = chapters.last?.title }
+                guard await library.addOrUpdate(target, chapters: chapters) else {
+                    message = library.errorMessage ?? "无法保存章节目录。"
+                    return
+                }
+            } else if target.totalChapterNum == 0 {
+                target.totalChapterNum = chapters.count
+                if target.latestChapterTitle?.isEmpty != false { target.latestChapterTitle = chapters.last?.title }
+                _ = await library.addOrUpdate(target)
             }
-            try await OfflineEditions.shared.enqueue(book: book, chapters: chapters, source: source, scope: scope)
+            try await OfflineEditions.shared.enqueue(book: target, chapters: chapters, source: source, scope: scope)
         } catch { message = error.localizedDescription }
     }
 }

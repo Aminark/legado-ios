@@ -220,14 +220,16 @@ struct RSSWebReaderView: UIViewRepresentable {
                 guard !rule.isEmpty else { completionHandler(operation == "getStringList" || operation == "getElements" ? "null" : "\"\""); return }
                 let input = (object["hasContent"] as? Bool) == true ? JSONValue.bridge(object["content"]) : analyzeContent
                 let baseURL = analyzeRedirectURL ?? analyzeBaseURL
-                let context = RuleExecutionContext(variables: analyzeVariables, baseURL: baseURL, source: source.bookSourceAdapter)
+                var context = RuleExecutionContext(variables: analyzeVariables, baseURL: baseURL, source: source.bookSourceAdapter)
+                context.replacesEachListItem = operation == "getStringList"
+                let listMode = operation == "getElement" || operation == "getElements"
                 Task {
                     let evaluation: RuleEvaluation
                     switch input {
                     case .string(let text):
-                        evaluation = await RuleEngine().evaluate(rule, inText: text, baseURL: baseURL, listMode: operation == "getStringList" || operation == "getElements", context: context)
+                        evaluation = await RuleEngine().evaluate(rule, inText: text, baseURL: baseURL, listMode: listMode, context: context)
                     default:
-                        evaluation = await RuleEngine().evaluate(rule, in: input, context: context)
+                        evaluation = await RuleEngine().evaluate(rule, in: input, listMode: listMode, context: context)
                     }
                     self.analyzeVariables = evaluation.variables
                     let isURL = object["isUrl"] as? Bool == true

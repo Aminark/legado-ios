@@ -160,6 +160,15 @@ struct DriveDirectory {
         return try result.get()
     }
 
+    private func placeholderURL(for url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+    }
+
+    private func unwrappedPlaceholderName(_ name: String) -> String? {
+        guard name.hasPrefix("."), name.hasSuffix(".icloud"), name.count > 8 else { return nil }
+        return String(name.dropFirst().dropLast(7))
+    }
+
     private func checkFile(_ url: URL) throws {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .ubiquitousItemDownloadingStatusKey,
                                                        .ubiquitousItemHasUnresolvedConflictsKey])
@@ -170,6 +179,13 @@ struct DriveDirectory {
             throw DriveError.downloading
         }
         guard values.isRegularFile == true else { throw CocoaError(.fileReadCorruptFile) }
+    }
+
+    private func checkPlaceholderIfPresent(for url: URL) throws {
+        let placeholder = placeholderURL(for: url)
+        guard manager.fileExists(atPath: placeholder.path) else { return }
+        _ = try? manager.startDownloadingUbiquitousItem(at: placeholder)
+        throw DriveError.downloading
     }
 
     // Never let retention touch unrelated files in a user-selected folder.
@@ -187,14 +203,31 @@ struct DriveDirectory {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         return try coordinated(directory("LegadoBackups")) { folder in
             let urls = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
-            var result = [WebDAVRemoteBackup]()
-            for url in urls where validArchive(url.lastPathComponent) {
+            var byName = [String: WebDAVRemoteBackup]()
+            for url in urls {
+                let rawName = url.lastPathComponent
+                let logicalName: String
+                let isPlaceholder: Bool
+                if validArchive(rawName) {
+                    logicalName = rawName
+                    isPlaceholder = false
+                } else if let unwrapped = unwrappedPlaceholderName(rawName), validArchive(unwrapped) {
+                    logicalName = unwrapped
+                    isPlaceholder = true
+                } else {
+                    continue
+                }
                 let values = try url.resourceValues(forKeys: keys)
                 guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-                result.append(.init(fileName: url.lastPathComponent, href: url.lastPathComponent,
-                                    sizeBytes: Int64(values.fileSize ?? 0), lastModified: values.contentModificationDate))
+                if isPlaceholder, byName[logicalName] != nil { continue }
+                byName[logicalName] = .init(
+                    fileName: logicalName,
+                    href: logicalName,
+                    sizeBytes: isPlaceholder ? 0 : Int64(values.fileSize ?? 0),
+                    lastModified: values.contentModificationDate
+                )
             }
-            return result.sorted { ($0.lastModified ?? .distantPast, $0.fileName) > ($1.lastModified ?? .distantPast, $1.fileName) }
+            return byName.values.sorted { ($0.lastModified ?? .distantPast, $0.fileName) > ($1.lastModified ?? .distantPast, $1.fileName) }
         }
     }
 
@@ -209,6 +242,9 @@ struct DriveDirectory {
 
     func download(_ name: String, to destination: URL) throws {
         let source = try archive(name)
+        if !manager.fileExists(atPath: source.path) {
+            try checkPlaceholderIfPresent(for: source)
+        }
         try checkFile(source)
         try coordinated(source) { file in
             try checkFile(file)
@@ -217,7 +253,15 @@ struct DriveDirectory {
     }
 
     func delete(_ name: String) throws {
-        try coordinated(archive(name), writing: .forDeleting) { url in
+        let target = try archive(name)
+        let resolved: URL
+        if manager.fileExists(atPath: target.path) {
+            resolved = target
+        } else {
+            let placeholder = placeholderURL(for: target)
+            resolved = manager.fileExists(atPath: placeholder.path) ? placeholder : target
+        }
+        try coordinated(resolved, writing: .forDeleting) { url in
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard values.isRegularFile == true, values.isSymbolicLink != true else { throw DriveError.permission }
             try manager.removeItem(at: url)
@@ -243,7 +287,10 @@ struct DriveDirectory {
 
     func readProgress(for book: BookProgress) throws -> WebDAVClient.ProgressFile? {
         let url = try progressURL(book)
-        guard manager.fileExists(atPath: url.path) else { return nil }
+        if !manager.fileExists(atPath: url.path) {
+            try checkPlaceholderIfPresent(for: url)
+            return nil
+        }
         try checkFile(url)
         return try coordinated(url) { try loadProgress($0, for: book) }
     }
@@ -252,6 +299,9 @@ struct DriveDirectory {
         let data = try JSONEncoder().encode(book)
         guard data.count <= 64 * 1024 else { throw LibraryBackupError.tooLarge }
         try coordinated(progressURL(book), writing: .forReplacing) { file in
+            if !manager.fileExists(atPath: file.path) {
+                try checkPlaceholderIfPresent(for: file)
+            }
             let current = manager.fileExists(atPath: file.path) ? try loadProgress(file, for: book) : nil
             // Compare and replace in one local coordination block. iCloud may
             // still deliver offline edits later, unlike a server-side If-Match.

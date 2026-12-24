@@ -280,8 +280,10 @@ public struct RuleEngine: Sendable {
                     )
                     execution.variables = evaluation.variables
                     execution.rssArticle = evaluation.rssArticle ?? execution.rssArticle
-                    results.append(evaluation.values)
-                    if plan.combination == .fallback, !evaluation.values.isEmpty { break }
+                    var values = evaluation.values
+                    if plan.combination == .fallback, isEmpty(values, listMode: listMode) { values = [] }
+                    results.append(values)
+                    if plan.combination == .fallback, !values.isEmpty { break }
                 } catch let error as RuleEngineError {
                     diagnostics.append(error.diagnostic)
                     results.append([])

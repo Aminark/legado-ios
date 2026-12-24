@@ -1164,6 +1164,44 @@ struct BookLibraryRegressionTests {
         #expect(model.groups.first?.show == false)
         #expect(await repository.load() == model.groups)
     }
+
+    @Test func bookshelfReadViewModelBackfillsZeroTotalChaptersAndPropagatesOnProgressUpdate() async throws {
+        var book = Book(bookUrl: "https://zero-total.test/book", name: "未统计章节数", origin: "source")
+        book.totalChapterNum = 0
+        let chapters = (0..<5).map { BookChapter(url: "c\($0)", title: "第\($0 + 1)章", bookUrl: book.bookUrl, index: $0) }
+        let restored = try #require(BookshelfReadViewModel.restoredBook(book, chapters: chapters))
+        #expect(restored.totalChapterNum == 5)
+        #expect(restored.latestChapterTitle == "第5章")
+
+        let model = BookLibraryModel(repository: InMemoryBookRepository(books: [book]))
+        await model.load()
+        await model.updateProgress(for: restored, chapter: chapters[0], position: 10)
+        #expect(model.books.first?.totalChapterNum == 5)
+    }
+
+    @Test func duplicateNameAndAuthorSQLiteErrorTranslatesToFriendlyMessage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = try LegadoDatabase(url: root.appendingPathComponent("test.sqlite3"))
+        let model = BookLibraryModel(
+            repository: SQLiteBookRepository(database: database),
+            chapterRepository: SQLiteBookChapterRepository(database: database)
+        )
+        await model.load()
+
+        var first = Book(bookUrl: "https://a.test/book/1", name: "同名书", author: "同作者", origin: "https://a.test")
+        first.originName = "源A"
+        var second = Book(bookUrl: "https://b.test/book/1", name: "同名书", author: "同作者", origin: "https://b.test")
+        second.originName = "源B"
+
+        #expect(await model.addOrUpdate(first))
+        #expect(await model.addOrUpdate(second) == false)
+        #expect(model.errorMessage?.contains("换源") == true)
+        #expect(model.errorMessage?.contains("UNIQUE constraint") == false)
+        #expect(model.books == [first])
+    }
 }
 
 private actor RecordingShelfChapterLoader: ChapterListLoading {

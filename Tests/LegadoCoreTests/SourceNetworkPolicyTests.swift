@@ -560,6 +560,48 @@ struct SourceNetworkPolicyTests {
         #expect(await transport.requestCount() == 1)
     }
 
+    @Test func persistentCookiesHydrateAcrossPolicyInstancesAndClearOnRemove() async throws {
+        let sourceID = "https://persist-\(UUID().uuidString.lowercased()).example"
+        let url = try #require(URL(string: "\(sourceID)/chapter"))
+        let firstPolicy = SourceNetworkPolicy(persistentCookies: true)
+        await firstPolicy.setCookieHeader("token=persisted123", sourceID: sourceID, url: url)
+
+        let secondPolicy = SourceNetworkPolicy(persistentCookies: true)
+        let hydrated = await secondPolicy.cookieHeader(sourceID: sourceID, url: url)
+        #expect(hydrated.contains("token=persisted123"))
+
+        await secondPolicy.removeCookies(sourceID: sourceID)
+        let thirdPolicy = SourceNetworkPolicy(persistentCookies: true)
+        #expect(await thirdPolicy.cookieHeader(sourceID: sourceID, url: url).isEmpty)
+    }
+
+    @Test func httpTTSCacheInvalidatesWhenLoginInfoOrRevisionChanges() async throws {
+        let url = try #require(URL(string: "https://tts-auth.example/audio"))
+        let audio1 = Data([0x01, 0x02, 0x03, 0x04])
+        let audio2 = Data([0x05, 0x06, 0x07, 0x08])
+        let transport = RecordingPolicyTransport(results: [
+            .success(.init(data: audio1, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url)),
+            .success(.init(data: audio2, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url))
+        ])
+        let engineID = Int64.random(in: 100_000...999_999)
+        var engine = HttpTTS(id: engineID, name: "鉴权测试", url: url.absoluteString)
+        engine.contentType = #"audio/.*"#
+        defer { BookSourceRuntimeStore.shared.evict(sourceID: engine.sourceKey) }
+
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let service = HttpTTSService(networkPolicy: .init(), transport: transport, cache: .init(directory: cacheDir))
+
+        BookSourceRuntimeStore.shared.put(sourceID: engine.sourceKey, key: "loginInfo", value: #"{"token":"v1"}"#)
+        let first = try await service.audio(engine: engine, text: "同一句", speechRate: 5)
+        #expect(first.data == audio1)
+
+        BookSourceRuntimeStore.shared.put(sourceID: engine.sourceKey, key: "loginInfo", value: #"{"token":"v2"}"#)
+        let second = try await service.audio(engine: engine, text: "同一句", speechRate: 5)
+        #expect(second.data == audio2)
+        #expect(await transport.requests().count == 2)
+    }
+
     @Test func httpTTSCacheSeparatesEnginesAndInvalidatesEditedVoiceConfiguration() async throws {
         let url = try #require(URL(string: "https://tts.example/shared"))
         let transport = RecordingPolicyTransport(results: ["first", "second", "edited"].map {

@@ -334,7 +334,8 @@ public actor LibraryBackupService {
             if localByID[book.id] == nil { localByID[book.id] = book }
             let workKey = [book.name, book.author]
             if let existing = localByWork[workKey] {
-                if !Self.hasReadableLocalFile(existing), Self.hasReadableLocalFile(book) {
+                if !Self.hasReadableLocalFile(existing, supportDirectory: support),
+                   Self.hasReadableLocalFile(book, supportDirectory: support) {
                     localByWork[workKey] = book
                 }
             } else {
@@ -354,7 +355,7 @@ public actor LibraryBackupService {
             existing.group |= book.group
             incoming.relocateLocalBook(at: index, to: existing.bookUrl)
             incoming.books[index] = existing
-            if Self.hasReadableLocalFile(existing) { retainedLocalBooks.insert(existing.id) }
+            if Self.hasReadableLocalFile(existing, supportDirectory: support) { retainedLocalBooks.insert(existing.id) }
             else { missingLocalBooks.insert(existing.id) }
         }
         var created: [URL] = []
@@ -390,7 +391,7 @@ public actor LibraryBackupService {
                     if missingLocalBooks.contains(old) { replacements[old] = target.absoluteString }
                 }
             }
-            guard incoming.books.filter({ $0.origin == "local" }).allSatisfy(Self.hasReadableLocalFile) else {
+            guard incoming.books.filter({ $0.origin == "local" }).allSatisfy({ Self.hasReadableLocalFile($0, supportDirectory: supportDirectory) }) else {
                 throw LibraryBackupError.invalid("备份未能恢复可读取的本地书文件")
             }
             var current = before
@@ -408,8 +409,8 @@ public actor LibraryBackupService {
         }
     }
 
-    private static func hasReadableLocalFile(_ book: Book) -> Bool {
-        guard let url = URL(string: book.bookUrl), url.isFileURL,
+    private static func hasReadableLocalFile(_ book: Book, supportDirectory: URL) -> Bool {
+        guard let url = LocalBookService.resolveLocalFileURL(for: book.bookUrl, supportDirectory: supportDirectory),
               let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               values.isRegularFile == true, values.isSymbolicLink != true,
               let handle = try? FileHandle(forReadingFrom: url) else { return false }

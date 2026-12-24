@@ -16,6 +16,7 @@ struct BookDetailView: View {
     @State private var warmedReader: ReaderViewModel?
     @State private var openedReader: ReaderViewModel?
     @State private var opening: Task<Void, Never>?
+    @State private var saveErrorMessage: String?
 
     init(searchBook: SearchBook, source: BookSource) {
         _model = StateObject(wrappedValue: BookDetailViewModel(searchBook: searchBook, source: source))
@@ -151,6 +152,14 @@ struct BookDetailView: View {
             }
             Button("取消", role: .cancel) { }
         }
+        .alert("无法加入书架", isPresented: Binding(
+            get: { saveErrorMessage != nil },
+            set: { if !$0 { saveErrorMessage = nil } }
+        )) {
+            Button("好") { saveErrorMessage = nil }
+        } message: {
+            Text(saveErrorMessage ?? "")
+        }
     }
 
     private var cacheProgressCard: some View {
@@ -279,9 +288,12 @@ struct BookDetailView: View {
     }
 
     private func saveCurrentBook() async {
-        await library.addOrUpdate(model.book, chapters: model.chapters)
-        if let stored = library.books.first(where: { $0.bookUrl == model.book.bookUrl }) {
+        let saved = await library.addOrUpdate(model.book, chapters: model.chapters)
+        if saved, let stored = library.books.first(where: { $0.bookUrl == model.book.bookUrl }) {
             model.restoreReadingProgress(from: stored)
+        } else if !saved {
+            saveErrorMessage = library.errorMessage ?? "无法加入书架，请稍后重试。"
+            library.clearError()
         }
     }
 

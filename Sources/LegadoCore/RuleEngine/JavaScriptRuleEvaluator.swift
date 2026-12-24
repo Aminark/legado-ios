@@ -549,7 +549,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             context.setObject(rate, forKeyedSubscript: "speakSpeed" as NSString)
         }
         installJava(in: context, variables: box, result: result, executionContext: executionContext)
-        installCookie(in: context)
+        installCookie(in: context, source: executionContext.source)
         if let source = executionContext.source { installCache(in: context, sourceID: source.id) }
         installJavaImporterCompatibility(in: context)
         installSource(in: context, source: executionContext.source, variables: box)
@@ -694,7 +694,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
         )
     }
 
-    private func installCookie(in context: JSContext) {
+    private func installCookie(in context: JSContext, source: BookSource?) {
         let object = JSValue(newObjectIn: context)
         let getCookie: @convention(block) (String) -> String = {
             LegadoCookieStore.shared.cookieHeader(for: $0)
@@ -703,7 +703,12 @@ public struct JavaScriptRuleEvaluator: Sendable {
             LegadoCookieStore.shared.cookie(for: $0, key: $1)
         }
         let setCookie: @convention(block) (String, String?) -> Void = { url, value in
-            LegadoCookieStore.shared.setScriptCookies(value ?? "", for: url)
+            let text = value ?? ""
+            LegadoCookieStore.shared.setScriptCookies(text, for: url)
+            if let source, source.enabledCookieJar == true,
+               let parsed = URL(string: url)?.scheme != nil ? URL(string: url) : URL(string: "https://\(url)") {
+                SourceNetworkPolicy.shared.enqueueScriptCookies(text, sourceID: source.id, url: parsed, isSetCookie: true)
+            }
         }
         let removeCookie: @convention(block) (String) -> Void = {
             LegadoCookieStore.shared.removeCookies(for: $0)
@@ -962,8 +967,12 @@ public struct JavaScriptRuleEvaluator: Sendable {
         let getCookieValue: @convention(block) (String, String) -> String = {
             LegadoCookieStore.shared.cookie(for: $0, key: $1)
         }
-        let setCookie: @convention(block) (String, String) -> Void = {
-            LegadoCookieStore.shared.setScriptCookies($1, for: $0)
+        let setCookie: @convention(block) (String, String) -> Void = { url, value in
+            LegadoCookieStore.shared.setScriptCookies(value, for: url)
+            if let source = executionContext.source, source.enabledCookieJar == true,
+               let parsed = URL(string: url)?.scheme != nil ? URL(string: url) : URL(string: "https://\(url)") {
+                SourceNetworkPolicy.shared.enqueueScriptCookies(value, sourceID: source.id, url: parsed, isSetCookie: true)
+            }
         }
         let ajax: @convention(block) (Any?, Any?) -> String = { value, timeoutValue in
             let rawURL = Self.firstURL(value)
@@ -1285,7 +1294,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             request.httpBody = Data((body ?? "").utf8)
         }
         if executionContext.source?.enabledCookieJar == true {
-            let stored = LegadoCookieStore.shared.cookieHeader(for: rawURL)
+            let stored = LegadoCookieStore.shared.cookieHeader(for: url.absoluteString)
             let explicit = request.value(forHTTPHeaderField: "Cookie") ?? ""
             let merged = Self.mergeCookieHeaders(stored, explicit)
             if !merged.isEmpty { request.setValue(merged, forHTTPHeaderField: "Cookie") }
@@ -1305,6 +1314,9 @@ public struct JavaScriptRuleEvaluator: Sendable {
         }
         if let cookie = response.headers.first(where: { $0.key.caseInsensitiveCompare("Set-Cookie") == .orderedSame })?.value {
             LegadoCookieStore.shared.setCookie(cookie, for: response.finalURL.absoluteString)
+            if let sourceID = executionContext.source?.id, executionContext.source?.enabledCookieJar == true {
+                SourceNetworkPolicy.shared.enqueueScriptCookies(cookie, sourceID: sourceID, url: response.finalURL, isSetCookie: true)
+            }
         }
         return response
     }
@@ -1381,6 +1393,9 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 response.rssArticle = prepared.rssArticle
                 if let cookie = response.headers.first(where: { $0.key.caseInsensitiveCompare("Set-Cookie") == .orderedSame })?.value {
                     LegadoCookieStore.shared.setCookie(cookie, for: response.finalURL.absoluteString)
+                    if let sourceID = executionContext.source?.id, executionContext.source?.enabledCookieJar == true {
+                        SourceNetworkPolicy.shared.enqueueScriptCookies(cookie, sourceID: sourceID, url: response.finalURL, isSetCookie: true)
+                    }
                 }
                 guard (200 ... 299).contains(response.statusCode) else {
                     throw HTTPClientError.statusResponse(response)
@@ -1436,15 +1451,32 @@ public struct JavaScriptRuleEvaluator: Sendable {
         let resolvedURL: URL
         if targetText.isEmpty {
             resolvedURL = baseURL ?? URL(string: "about:blank")!
-        } else if let prepared = try? urlBuilder.prepare(
-            targetText,
-            context: URLTemplateContext(
+        } else if let prepared = try? { () -> PreparedRequest in
+            let defaultHeaders = try source.map {
+                try BookSourceHeaderResolver().resolve(
+                    $0,
+                    cancellation: executionContext.cancellation,
+                    requestTimeout: executionContext.requestTimeout,
+                    maximumResponseBytes: executionContext.maximumResponseBytes,
+                    explore: executionContext.explore
+                )
+            } ?? [:]
+            var templateContext = URLTemplateContext(
                 key: executionContext.key, page: executionContext.page, variables: executionContext.variables,
                 source: source, book: executionContext.book, chapter: executionContext.chapter, rssArticle: executionContext.rssArticle
-            ),
-            baseURL: baseURL,
-            defaultHeaders: [:]
-        ) {
+            )
+            templateContext.cancellation = executionContext.cancellation
+            templateContext.explore = executionContext.explore
+            templateContext.nestedRuleDepth = executionContext.nestedRuleDepth
+            templateContext.requestTimeout = executionContext.requestTimeout
+            templateContext.maximumResponseBytes = executionContext.maximumResponseBytes
+            return try urlBuilder.prepare(
+                targetText,
+                context: templateContext,
+                baseURL: baseURL,
+                defaultHeaders: defaultHeaders
+            )
+        }() {
             var req = prepared
             req.useWebView = true
             if let html, !html.isEmpty { req.webViewHTML = html }
@@ -1662,6 +1694,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
         object?.setObject(source?.header ?? "", forKeyedSubscript: "header" as NSString)
         object?.setObject(source?.loginUi ?? "", forKeyedSubscript: "loginUi" as NSString)
         object?.setObject(source?.loginUrl ?? "", forKeyedSubscript: "loginUrl" as NSString)
+        object?.setObject(source?.loginScript ?? "", forKeyedSubscript: "__loginScript" as NSString)
         object?.setObject(source?.searchUrl ?? "", forKeyedSubscript: "searchUrl" as NSString)
         object?.setObject(source?.exploreUrl ?? "", forKeyedSubscript: "exploreUrl" as NSString)
         object?.setObject(source?.respondTime ?? 0, forKeyedSubscript: "respondTime" as NSString)
@@ -1689,8 +1722,12 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 return map;
               };
               source.login = function () {
-                if (!source.loginUrl) return null;
-                (0, eval)(String(source.loginUrl));
+                var script = source.__loginScript || source.loginUrl;
+                if (!script) return null;
+                script = String(script).trim();
+                if (/^@js:/i.test(script)) script = script.slice(4);
+                else if (/^<js>[\\s\\S]*<\\/js>$/i.test(script)) script = script.slice(4, -5);
+                (0, eval)(script);
                 return typeof login === 'function' ? login() : null;
               };
             })();
@@ -2548,6 +2585,13 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
         values[sourceID, default: [:]][key] = value
         lock.unlock()
         persistent.put(persistentKey(sourceID: sourceID, key: key), value: value)
+    }
+
+    public func evict(sourceID: String) {
+        lock.lock()
+        values.removeValue(forKey: sourceID)
+        loginRevisions.removeValue(forKey: sourceID)
+        lock.unlock()
     }
 
     public func loginHeaders(sourceID: String) -> [String: String] {

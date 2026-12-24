@@ -977,13 +977,79 @@ struct SourceBrowserCookies: Sendable {
 }
 
 public actor SourceNetworkPolicy {
-    public static let shared = SourceNetworkPolicy()
+    public static let shared = SourceNetworkPolicy(persistentCookies: true)
+
+    private struct PersistedCookie: Codable {
+        var name: String
+        var value: String
+        var domain: String
+        var path: String
+        var isSecure: Bool
+        var expiresAt: TimeInterval?
+
+        init(_ cookie: HTTPCookie) {
+            name = cookie.name
+            value = cookie.value
+            domain = cookie.domain
+            path = cookie.path
+            isSecure = cookie.isSecure
+            expiresAt = cookie.expiresDate?.timeIntervalSince1970
+        }
+
+        func makeCookie() -> HTTPCookie? {
+            if let expiresAt, expiresAt <= Date().timeIntervalSince1970 { return nil }
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: domain,
+                .path: path
+            ]
+            if isSecure { props[.secure] = "TRUE" }
+            if let expiresAt { props[.expires] = Date(timeIntervalSince1970: expiresAt) }
+            return HTTPCookie(properties: props)
+        }
+    }
+
+    private final class PendingCookieQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: [(header: String, url: URL, isSetCookie: Bool)]] = [:]
+
+        func enqueue(header: String, sourceID: String, url: URL, isSetCookie: Bool) {
+            guard !sourceID.isEmpty, !header.isEmpty else { return }
+            lock.lock()
+            entries[sourceID, default: []].append((header, url, isSetCookie))
+            lock.unlock()
+        }
+
+        func drain(sourceID: String) -> [(header: String, url: URL, isSetCookie: Bool)] {
+            lock.lock()
+            let drained = entries.removeValue(forKey: sourceID) ?? []
+            lock.unlock()
+            return drained
+        }
+
+        func clear(sourceID: String) {
+            lock.lock()
+            entries.removeValue(forKey: sourceID)
+            lock.unlock()
+        }
+    }
 
     private var windows: [String: SourceRateWindow] = [:]
     private var cookies: [String: [HTTPCookie]] = [:]
+    private var hydratedSources: Set<String> = []
+    private let persistentCookies: Bool
+    private let pendingScriptCookies = PendingCookieQueue()
     private let javaScript: JavaScriptRuleEvaluator
 
-    public init(javaScript: JavaScriptRuleEvaluator = .init()) { self.javaScript = javaScript }
+    public init(javaScript: JavaScriptRuleEvaluator = .init(), persistentCookies: Bool = false) {
+        self.javaScript = javaScript
+        self.persistentCookies = persistentCookies
+    }
+
+    public nonisolated func enqueueScriptCookies(_ header: String, sourceID: String, url: URL, isSetCookie: Bool = false) {
+        pendingScriptCookies.enqueue(header: header, sourceID: sourceID, url: url, isSetCookie: isSetCookie)
+    }
 
     public func execute(
         _ prepared: PreparedRequest,
@@ -1250,16 +1316,61 @@ public actor SourceNetworkPolicy {
         return response
     }
 
-    public func cookieHeader(sourceID: String, url: URL) -> String {
-        matchingCookies(sourceID: sourceID, url: url).map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    private func cookiePersistenceKey(for sourceID: String) -> String {
+        "sourceCookies_\(sourceID)"
     }
 
-    private func matchingCookies(sourceID: String, url: URL) -> [HTTPCookie] {
-        (cookies[sourceID] ?? []).filter { SourceBrowserCookies.matches($0, url: url) }
+    private func hydrateCookiesIfNeeded(sourceID: String) {
+        if persistentCookies, !hydratedSources.contains(sourceID) {
+            hydratedSources.insert(sourceID)
+            if let raw = PersistentRuntimeCache.shared.get(cookiePersistenceKey(for: sourceID)),
+               let data = raw.data(using: .utf8),
+               let stored = try? JSONDecoder().decode([PersistedCookie].self, from: data) {
+                for item in stored {
+                    if let cookie = item.makeCookie() {
+                        upsert(cookie, sourceID: sourceID)
+                    }
+                }
+            }
+        }
+        let queued = pendingScriptCookies.drain(sourceID: sourceID)
+        if !queued.isEmpty {
+            var changed = false
+            for entry in queued {
+                if entry.isSetCookie {
+                    let parsed = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": entry.header], for: entry.url)
+                    if !parsed.isEmpty {
+                        for cookie in parsed {
+                            if upsert(cookie, sourceID: sourceID) { changed = true }
+                        }
+                    } else if applyCookieHeaderPairs(entry.header, sourceID: sourceID, url: entry.url) {
+                        changed = true
+                    }
+                } else if applyCookieHeaderPairs(entry.header, sourceID: sourceID, url: entry.url) {
+                    changed = true
+                }
+            }
+            if changed { persistCookies(for: sourceID) }
+        }
     }
 
-    public func setCookieHeader(_ header: String, sourceID: String, url: URL) {
-        guard let host = url.host else { return }
+    private func persistCookies(for sourceID: String) {
+        guard persistentCookies else { return }
+        let key = cookiePersistenceKey(for: sourceID)
+        let active = (cookies[sourceID] ?? []).filter { $0.expiresDate.map { $0 > Date() } ?? true }
+        if active.isEmpty {
+            PersistentRuntimeCache.shared.remove(key)
+            return
+        }
+        let encoded = active.map(PersistedCookie.init)
+        if let data = try? JSONEncoder().encode(encoded),
+           let text = String(data: data, encoding: .utf8) {
+            PersistentRuntimeCache.shared.put(key, value: text)
+        }
+    }
+
+    private func applyCookieHeaderPairs(_ header: String, sourceID: String, url: URL) -> Bool {
+        guard let host = url.host else { return false }
         var changed = false
         for part in header.split(separator: ";") {
             let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -1271,7 +1382,24 @@ public actor SourceNetworkPolicy {
             if url.scheme?.lowercased() == "https" { properties[.secure] = "TRUE" }
             if let cookie = HTTPCookie(properties: properties), upsert(cookie, sourceID: sourceID) { changed = true }
         }
-        if changed { BookSourceRuntimeStore.shared.bumpLoginRevision(for: sourceID) }
+        return changed
+    }
+
+    public func cookieHeader(sourceID: String, url: URL) -> String {
+        matchingCookies(sourceID: sourceID, url: url).map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    private func matchingCookies(sourceID: String, url: URL) -> [HTTPCookie] {
+        hydrateCookiesIfNeeded(sourceID: sourceID)
+        return (cookies[sourceID] ?? []).filter { SourceBrowserCookies.matches($0, url: url) }
+    }
+
+    public func setCookieHeader(_ header: String, sourceID: String, url: URL) {
+        hydrateCookiesIfNeeded(sourceID: sourceID)
+        if applyCookieHeaderPairs(header, sourceID: sourceID, url: url) {
+            persistCookies(for: sourceID)
+            BookSourceRuntimeStore.shared.bumpLoginRevision(for: sourceID)
+        }
     }
 
     func syncWebLoginCookies(_ snapshot: SourceBrowserCookies, sourceID: String) {
@@ -1282,6 +1410,7 @@ public actor SourceNetworkPolicy {
 
     @discardableResult
     private func storeWebViewCookies(_ snapshot: SourceBrowserCookies, sourceID: String) -> Bool {
+        hydrateCookiesIfNeeded(sourceID: sourceID)
         var changedCookies: [HTTPCookie] = []
         for old in snapshot.removed {
             // A concurrent request may have refreshed this cookie since the browser opened.
@@ -1302,10 +1431,18 @@ public actor SourceNetworkPolicy {
             if upsert(cookie, sourceID: sourceID) { changedCookies.append(cookie) }
         }
         LegadoCookieStore.shared.retireLegacyCookies(changedCookies)
+        if !changedCookies.isEmpty { persistCookies(for: sourceID) }
         return !changedCookies.isEmpty
     }
 
-    public func removeCookies(sourceID: String) { cookies[sourceID] = nil }
+    public func removeCookies(sourceID: String) {
+        pendingScriptCookies.clear(sourceID: sourceID)
+        cookies[sourceID] = nil
+        hydratedSources.insert(sourceID)
+        if persistentCookies {
+            PersistentRuntimeCache.shared.remove(cookiePersistenceKey(for: sourceID))
+        }
+    }
 
     private func acquire(source: BookSource) async throws {
         guard let limit = SourceRateLimit(rawValue: source.concurrentRate) else { return }
@@ -1326,10 +1463,14 @@ public actor SourceNetworkPolicy {
             return
         }
         guard let header = response.headers.first(where: { $0.key.caseInsensitiveCompare("Set-Cookie") == .orderedSame })?.value else { return }
+        hydrateCookiesIfNeeded(sourceID: sourceID)
         LegadoCookieStore.shared.setCookie(header, for: response.finalURL.absoluteString)
+        var changed = false
         for cookie in HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: response.finalURL) {
-            upsert(cookie, sourceID: sourceID)
+            if persistentCookies { HTTPCookieStorage.shared.setCookie(cookie) }
+            if upsert(cookie, sourceID: sourceID) { changed = true }
         }
+        if changed { persistCookies(for: sourceID) }
     }
 
     private func dataURIResponse(for prepared: PreparedRequest) throws -> HTTPResponse {

@@ -540,17 +540,21 @@ private struct SourceGroupManagerView: View {
             .navigationTitle("书源分组")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-            .alert("重命名分组", isPresented: Binding(
-                get: { renaming != nil },
-                set: { if !$0 { renaming = nil } }
-            )) {
-                TextField("分组名称", text: $renamedValue)
-                Button("取消", role: .cancel) { renaming = nil }
-                Button("保存") {
-                    if let old = renaming { Task { await library.renameGroup(old, to: renamedValue) } }
+            .readingTextInputAlert(
+                "重命名分组",
+                isPresented: Binding(
+                    get: { renaming != nil },
+                    set: { if !$0 { renaming = nil } }
+                ),
+                placeholder: "分组名称",
+                text: $renamedValue,
+                confirmTitle: "保存",
+                onCancel: { renaming = nil },
+                onConfirm: { name in
+                    if let old = renaming { Task { await library.renameGroup(old, to: name) } }
                     renaming = nil
                 }
-            }
+            )
         }
     }
 }

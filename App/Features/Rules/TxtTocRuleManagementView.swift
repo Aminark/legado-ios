@@ -6,6 +6,9 @@ final class TxtTocRuleManagementModel: ObservableObject {
     @Published private(set) var rules: [TxtTocRule] = []
     @Published var message: String?
     private let repository: SQLiteConfigurationRepository?
+    private var saveTask: Task<Result<Void, Error>, Never>?
+    private var saveGeneration = 0
+    private var persistedRules: [TxtTocRule] = []
 
     init() {
         repository = (try? LegadoDatabase.shared()).map {
@@ -15,8 +18,11 @@ final class TxtTocRuleManagementModel: ObservableObject {
 
     func load() async {
         guard let repository else { message = "无法打开目录规则数据库"; return }
+        _ = await saveTask?.value
         do {
-            rules = try await repository.loadTxtTocRules(initialDefaults: TxtTocRuleDefaults.load()).sorted { $0.serialNumber < $1.serialNumber }
+            let loaded = try await repository.loadTxtTocRules(initialDefaults: TxtTocRuleDefaults.load()).sorted { $0.serialNumber < $1.serialNumber }
+            rules = loaded
+            persistedRules = loaded
         }
         catch { message = error.localizedDescription }
     }
@@ -78,6 +84,19 @@ final class TxtTocRuleManagementModel: ObservableObject {
         } catch { message = error.localizedDescription }
     }
 
+    func importFile(_ file: SecurityScopedImportURL) async {
+        guard !file.isDirectory else {
+            message = "所选项目是文件夹，请选择目录规则 JSON 文件。"
+            return
+        }
+        do {
+            let data = try await Task.detached(priority: .userInitiated) { try file.readData() }.value
+            await importData(data)
+        } catch {
+            message = "无法读取目录规则文件“\(file.url.lastPathComponent)”：\(error.localizedDescription)"
+        }
+    }
+
     private struct InvalidRule: LocalizedError {
         let errorDescription: String?
     }
@@ -100,8 +119,26 @@ final class TxtTocRuleManagementModel: ObservableObject {
 
     private func saveRules(_ values: [TxtTocRule]) async throws {
         guard let repository else { throw LegadoDatabaseError.open("无法打开目录规则数据库") }
-        try await repository.saveTxtTocRules(values)
-        rules = try await repository.loadTxtTocRules().sorted { $0.serialNumber < $1.serialNumber }
+        let sorted = values.sorted { $0.serialNumber < $1.serialNumber }
+        rules = sorted
+        saveGeneration &+= 1
+        let generation = saveGeneration
+        let previousSave = saveTask
+        let task = Task { @MainActor [weak self, repository] () -> Result<Void, Error> in
+            _ = await previousSave?.value
+            do {
+                try await repository.saveTxtTocRules(sorted)
+                self?.persistedRules = sorted
+                return .success(())
+            } catch {
+                if let self, saveGeneration == generation { rules = persistedRules }
+                return .failure(error)
+            }
+        }
+        saveTask = task
+        let result = await task.value
+        if saveGeneration == generation { saveTask = nil }
+        try result.get()
     }
 
     private func persist(_ values: [TxtTocRule]) async -> Bool {
@@ -145,6 +182,7 @@ struct TxtTocRuleManagementView: View {
         }
         .navigationTitle("TXT目录规则")
         .toolbar {
+            ToolbarItem(placement: .primaryAction) { EditButton() }
             ToolbarItem(placement: .primaryAction) {
                 Button("新建", systemImage: "plus") { editing = TxtTocRule() }
             }
@@ -157,7 +195,6 @@ struct TxtTocRuleManagementView: View {
                     Button("恢复内置规则", systemImage: "arrow.counterclockwise") {
                         Task { await model.importDefaults() }
                     }
-                    EditButton()
                 } label: { Image(systemName: "ellipsis.circle") }
             }
         }
@@ -168,11 +205,16 @@ struct TxtTocRuleManagementView: View {
         .sheet(item: $editing) { value in
             TxtTocRuleEditView(value: value) { await model.save($0) }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .plainText]) { result in
-            guard case .success(let url) = result else { return }
-            let granted = url.startAccessingSecurityScopedResource()
-            defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) { Task { await model.importData(data) } }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
+            switch result {
+            case .success(let url):
+                let file = SecurityScopedImportURL(url: url)
+                Task { await model.importFile(file) }
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    model.message = error.localizedDescription
+                }
+            }
         }
         .fileExporter(
             isPresented: $exporting,

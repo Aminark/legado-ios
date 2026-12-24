@@ -35,6 +35,12 @@ public enum AudioPlayMode: Int, Codable, CaseIterable, Identifiable, Sendable {
         Self(rawPreference: rawValue + 1)
     }
 
+    /// Returns playable audio chapter indices in book order, excluding volume
+    /// headings and standalone subtitle/lyric track entries.
+    public static func playableChapterIndices(in chapters: [BookChapter]) -> [Int] {
+        chapters.indices.filter { !chapters[$0].isVolume && !chapters[$0].isStandaloneAudioSubtitle }
+    }
+
     /// The caller supplies playable chapter indices in book order, omitting volume headings.
     public func nextChapterIndex(
         current: Int, readableIndices: [Int], randomIndex: ((Int) -> Int)? = nil
@@ -114,10 +120,27 @@ public extension BookChapter {
               !lyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return lyric
     }
+
+    /// True when the chapter URL directly points to a standalone subtitle/lyric
+    /// file (such as `.vtt`, `.srt`, `.lrc`) rather than an audio stream.
+    var isStandaloneAudioSubtitle: Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let address = LegadoURLBuilder().splitOptions(trimmed).first?.url ?? trimmed
+        let base = URL(string: baseUrl.isEmpty ? "https://audio.invalid/" : baseUrl)
+        guard let parsed = URL(string: address, relativeTo: base)?.absoluteURL else { return false }
+        return AudioBookSourceResolver.isStandaloneSubtitleURL(parsed)
+    }
 }
 
 public struct AudioBookSourceResolver: Sendable {
+    private static let subtitleExtensions: Set<String> = ["vtt", "srt", "lrc", "ass", "ssa", "ttml"]
+
     public init() {}
+
+    public static func isStandaloneSubtitleURL(_ url: URL) -> Bool {
+        subtitleExtensions.contains(url.pathExtension.lowercased())
+    }
 
     public func resolveStreams(rawContent: String, chapter: BookChapter, source: BookSource) -> [AudioStreamRequest] {
         let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,6 +156,7 @@ public struct AudioBookSourceResolver: Sendable {
             // returned URLs as new JavaScript or URL templates.
             for candidate in builder.splitOptions(address) {
                 guard let url = httpURL(candidate.url, relativeTo: base),
+                      !Self.isStandaloneSubtitleURL(url),
                       let overrides = inlineHeaders(candidate.options) else { continue }
                 // Explicit source and segment headers can target a CDN. Login
                 // state belongs only to the source that supplied it.

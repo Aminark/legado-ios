@@ -694,9 +694,15 @@ final class SourceLibraryModel: ObservableObject {
         let generation = saveGeneration
         let previousSave = saveTask
         let task = Task { @MainActor [weak self, repository] () -> Result<Void, Error> in
-            _ = await previousSave?.value
+            let previousResult = await previousSave?.value
+            let previousSucceeded: Bool
+            if case .failure = previousResult {
+                previousSucceeded = false
+            } else {
+                previousSucceeded = true
+            }
             do {
-                if let singleUpdate {
+                if let singleUpdate, previousSucceeded {
                     try await repository.saveUpdate(singleUpdate, in: updated)
                 } else {
                     try await repository.save(updated)
@@ -969,6 +975,8 @@ enum IncomingURLHandler {
         bookLibrary: BookLibraryModel,
         sourceLibrary: SourceLibraryModel,
         replaceRuleLibrary: ReplaceRuleLibraryModel,
+        rssLibrary: RSSLibraryModel? = nil,
+        openDatabase: @escaping @Sendable () throws -> LegadoDatabase = { try .shared() },
         onBackup: (URL) -> Void
     ) async {
         if url.isFileURL && url.pathExtension.lowercased() == "legadobackup" {
@@ -1008,6 +1016,102 @@ enum IncomingURLHandler {
                     detail: notice.detail
                 )
                 replaceRuleLibrary.notice = nil
+            }
+        case .rssSourceDeepLink:
+            await sourceLibrary.load()
+            if let rssLibrary {
+                await rssLibrary.load()
+                let error = await rssLibrary.importText(url.absoluteString, reportError: false)
+                sourceLibrary.notice = .init(
+                    kind: error == nil ? .success : .error,
+                    title: error == nil ? "RSS 源导入完成" : "RSS 源导入失败",
+                    detail: error ?? "已添加到 RSS 订阅列表。"
+                )
+            } else {
+                do {
+                    let input = try RuleImportInput.parse(url.absoluteString, kind: "rssSource")
+                    let data = try await input.documentData()
+                    let payload = try RSSSourceImporter().decode(data)
+                    let database = try openDatabase()
+                    try await database.importRssSources(payload.sources)
+                    sourceLibrary.notice = .init(
+                        kind: .success,
+                        title: "RSS 源导入完成",
+                        detail: "已导入 \(payload.sources.count) 个 RSS 源。"
+                    )
+                } catch {
+                    sourceLibrary.notice = .init(
+                        kind: .error,
+                        title: "RSS 源导入失败",
+                        detail: error.localizedDescription
+                    )
+                }
+            }
+        case .httpTTSDeepLink:
+            await sourceLibrary.load()
+            do {
+                let input = try RuleImportInput.parse(url.absoluteString, kind: "httpTTS")
+                let data = try await input.documentData()
+                let imported = try await Task.detached(priority: .userInitiated) {
+                    try HttpTTSImporter.decode(data)
+                }.value
+                let database = try openDatabase()
+                _ = try await database.importHttpTTS(imported)
+                sourceLibrary.notice = .init(
+                    kind: .success,
+                    title: "在线朗读引擎导入完成",
+                    detail: "已导入 \(imported.count) 个朗读引擎。"
+                )
+            } catch {
+                sourceLibrary.notice = .init(
+                    kind: .error,
+                    title: "朗读引擎导入失败",
+                    detail: error.localizedDescription
+                )
+            }
+        case .txtTocRuleDeepLink:
+            await sourceLibrary.load()
+            do {
+                let input = try RuleImportInput.parse(url.absoluteString, kind: "textTocRule")
+                let data = try await input.documentData()
+                let decoded: [TxtTocRule]
+                if let list = try? JSONDecoder().decode([TxtTocRule].self, from: data) {
+                    decoded = list
+                } else {
+                    decoded = [try JSONDecoder().decode(TxtTocRule.self, from: data)]
+                }
+                guard !decoded.isEmpty else {
+                    throw BookSourceImportError.invalidDocument("目录规则内容为空")
+                }
+                for value in decoded {
+                    guard !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          !value.rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || value.id == -100 else {
+                        throw BookSourceImportError.invalidDocument("目录规则名称和正则不能为空")
+                    }
+                    guard value.rule.isEmpty || (try? NSRegularExpression(pattern: value.rule, options: .anchorsMatchLines)) != nil else {
+                        throw BookSourceImportError.invalidDocument("目录正则语法错误")
+                    }
+                }
+                let repository = SQLiteConfigurationRepository(database: try openDatabase())
+                var merged = try await repository.loadTxtTocRules(initialDefaults: TxtTocRuleDefaults.load())
+                    .sorted { $0.serialNumber < $1.serialNumber }
+                for value in decoded {
+                    if let index = merged.firstIndex(where: { $0.id == value.id }) { merged[index] = value }
+                    else { merged.append(value) }
+                }
+                for index in merged.indices { merged[index].serialNumber = index + 1 }
+                try await repository.saveTxtTocRules(merged)
+                sourceLibrary.notice = .init(
+                    kind: .success,
+                    title: "TXT 目录规则导入完成",
+                    detail: "已导入 \(decoded.count) 条目录规则。"
+                )
+            } catch {
+                sourceLibrary.notice = .init(
+                    kind: .error,
+                    title: "TXT 目录规则导入失败",
+                    detail: error.localizedDescription
+                )
             }
         case .bookSource:
             await sourceLibrary.load()

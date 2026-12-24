@@ -165,6 +165,51 @@ final class AppearanceContrastTests: XCTestCase {
         }
     }
 
+    func testLegacyThemeNormalizationAndDayBackupClearsStaleNightState() async throws {
+        let source = try backgroundFixture()
+        let target = try backgroundFixture()
+        let from = ReaderBackgroundStore(defaults: source.defaults, directory: source.directory)
+        let to = ReaderBackgroundStore(defaults: target.defaults, directory: target.directory)
+
+        target.defaults.set("night", forKey: "readerTheme")
+        target.defaults.set("night", forKey: "readerManualAppearance")
+        target.defaults.set(true, forKey: "linkReadingAppearance")
+
+        let exported = try from.backupAppearance()
+        XCTAssertEqual(exported.preferences["readerTheme"], .string("wechat"))
+        XCTAssertEqual(exported.preferences["readerManualAppearance"], .string(""))
+        XCTAssertEqual(exported.preferences["linkReadingAppearance"], .bool(false))
+
+        let dayFile = source.directory.appendingPathComponent("day.legadobackup")
+        try LibraryBackupArchive.write(snapshot: LibrarySnapshot(), files: [:], to: dayFile, appearance: exported)
+        let database = try LegadoDatabase(url: target.directory.appendingPathComponent("test.sqlite3"))
+        let service = LibraryBackupService(database: database, support: target.directory)
+        let preparedDay = try await service.prepare(dayFile)
+        let dayWarning = try await to.restoreLibrary(preparedDay, using: service, includeAppearance: true)
+        XCTAssertNil(dayWarning)
+        XCTAssertEqual(target.defaults.string(forKey: "readerTheme"), "wechat")
+        XCTAssertEqual(target.defaults.string(forKey: "readerManualAppearance"), "")
+        XCTAssertFalse(target.defaults.bool(forKey: "linkReadingAppearance"))
+
+        let legacyFile = source.directory.appendingPathComponent("legacy.legadobackup")
+        try LibraryBackupArchive.write(
+            snapshot: LibrarySnapshot(),
+            files: [:],
+            to: legacyFile,
+            appearance: LibraryReaderAppearance(
+                preferences: [
+                    "readerPresetBackgrounds": .object([:]),
+                    "readerTheme": .string("paper")
+                ],
+                backgrounds: [:]
+            )
+        )
+        let preparedLegacy = try await service.prepare(legacyFile)
+        let legacyWarning = try await to.restoreLibrary(preparedLegacy, using: service, includeAppearance: true)
+        XCTAssertNil(legacyWarning)
+        XCTAssertEqual(target.defaults.string(forKey: "readerTheme"), "preset2")
+    }
+
     func testInvalidBackgroundDoesNotPartiallyRestoreSettingsOrBooks() async throws {
         let fixture = try backgroundFixture()
         let store = ReaderBackgroundStore(defaults: fixture.defaults, directory: fixture.directory)

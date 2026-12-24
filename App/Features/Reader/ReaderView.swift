@@ -1210,14 +1210,18 @@ struct ReaderView: View {
     }
 
     private var visibleHighlights: [ReaderHighlightSpan] {
-        guard !activity.bookmarks.isEmpty else { return [] }
-        let indices = pageAnimation == 3 ? model.visibleScrollChapters.map(\.id) :
-            [model.navigationIndex(direction: -1), model.currentIndex, model.navigationIndex(direction: 1)].compactMap { $0 }
-        // The renderer identifies chapters by directory offset. Bookmarks store BookChapter.index.
-        return indices.flatMap { index -> [ReaderHighlightSpan] in
-            guard model.chapters.indices.contains(index) else { return [] }
-            return activity.highlights(for: book, chapterIndex: model.chapters[index].index)
-                .map { ReaderHighlightSpan(chapterIndex: index, bookmark: $0) }
+        let bookHighlights = activity.highlights(for: book)
+        guard !bookHighlights.isEmpty else { return [] }
+        let indices = Set(
+            pageAnimation == 3 ? model.visibleScrollChapters.map(\.id) :
+                [model.navigationIndex(direction: -1), model.currentIndex, model.navigationIndex(direction: 1)].compactMap { $0 }
+        )
+        // Resolve by chapterName first (matching bookmark navigation) so highlights
+        // remain visible after TOC index shifts, source switches, or TXT re-splitting.
+        return bookHighlights.compactMap { bookmark in
+            guard let resolved = bookmark.resolvedChapterIndex(in: model.chapters),
+                  indices.contains(resolved) else { return nil }
+            return ReaderHighlightSpan(chapterIndex: resolved, bookmark: bookmark)
         }
     }
 
@@ -2057,7 +2061,7 @@ struct ReaderView: View {
     }
 
     private var readerToolbarColumns: [GridItem] {
-        let actions = (model.canEditContent ? 5 : 4) + (speech.isPaused ? 1 : 0)
+        let actions = model.canEditContent ? 5 : 4
         let count = dynamicTypeSize.isAccessibilitySize ? (actions + 1) / 2 : actions
         return Array(repeating: GridItem(.flexible(), spacing: 0), count: count)
     }

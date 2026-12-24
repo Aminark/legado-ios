@@ -111,7 +111,9 @@ struct ReadingShareLink<Label: View>: View {
             .filter({ $0.activationState == .foregroundActive })
             .flatMap(\.windows)
             .first(where: \.isKeyWindow)?.rootViewController else { return }
-        while let presented = presenter.presentedViewController { presenter = presented }
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+            presenter = presented
+        }
         guard !(presenter is UIActivityViewController) else { return }
         let activity = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let popover = activity.popoverPresentationController {
@@ -119,7 +121,20 @@ struct ReadingShareLink<Label: View>: View {
             popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 0, height: 0)
             popover.permittedArrowDirections = []
         }
-        presenter.present(activity, animated: true)
+        let presentNow: @MainActor () -> Void = {
+            presenter.present(activity, animated: true)
+        }
+        if let dismissing = presenter.presentedViewController, dismissing.isBeingDismissed {
+            if let coordinator = dismissing.transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { _ in
+                    Task { @MainActor in presentNow() }
+                }
+            } else {
+                DispatchQueue.main.async { presentNow() }
+            }
+        } else {
+            presentNow()
+        }
     }
 }
 
@@ -624,6 +639,152 @@ extension View {
                     if !sheet.prefersGrabberVisible { sheet.prefersGrabberVisible = true }
                 }
             })
+        }
+    }
+
+    @ViewBuilder
+    func readingTextInputAlert(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        placeholder: String,
+        text: Binding<String>,
+        message: String? = nil,
+        confirmTitle: String = "确定",
+        onCancel: @escaping () -> Void = {},
+        onConfirm: @escaping (String) -> Void
+    ) -> some View {
+        if #available(iOS 16.0, *), !ReadingCompatibility.usesLegacyUI {
+            alert(title, isPresented: isPresented) {
+                TextField(placeholder, text: text)
+                Button("取消", role: .cancel) { onCancel() }
+                Button(confirmTitle) { onConfirm(text.wrappedValue) }
+            } message: {
+                if let message { Text(message) }
+            }
+        } else {
+            background(ReadingLegacyTextInputAlert(
+                title: title,
+                message: message,
+                placeholder: placeholder,
+                confirmTitle: confirmTitle,
+                isPresented: isPresented,
+                text: text,
+                onCancel: onCancel,
+                onConfirm: onConfirm
+            ))
+        }
+    }
+}
+
+private struct ReadingLegacyTextInputAlert: UIViewControllerRepresentable {
+    let title: String
+    let message: String?
+    let placeholder: String
+    let confirmTitle: String
+    @Binding var isPresented: Bool
+    @Binding var text: String
+    let onCancel: () -> Void
+    let onConfirm: (String) -> Void
+
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        if isPresented {
+            controller.presentIfNeeded(
+                title: title,
+                message: message,
+                placeholder: placeholder,
+                confirmTitle: confirmTitle,
+                initialText: text,
+                onDismiss: { isPresented = false },
+                onCancel: onCancel,
+                onConfirm: { entered in
+                    text = entered
+                    onConfirm(entered)
+                }
+            )
+        } else {
+            controller.dismissIfNeeded()
+        }
+    }
+
+    final class Controller: UIViewController {
+        private weak var activeAlert: UIAlertController?
+        private var isSchedulingPresentation = false
+
+        override func loadView() {
+            view = UIView()
+            view.isUserInteractionEnabled = false
+        }
+
+        func presentIfNeeded(
+            title: String,
+            message: String?,
+            placeholder: String,
+            confirmTitle: String,
+            initialText: String,
+            onDismiss: @escaping @MainActor () -> Void,
+            onCancel: @escaping @MainActor () -> Void,
+            onConfirm: @escaping @MainActor (String) -> Void
+        ) {
+            guard activeAlert == nil, !isSchedulingPresentation else { return }
+            guard var presenter = (view.window?.rootViewController ?? parent ?? self) as UIViewController? else { return }
+            while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+                presenter = presented
+            }
+            guard !(presenter is UIAlertController) else { return }
+
+            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+            alert.addTextField { field in
+                field.placeholder = placeholder
+                field.text = initialText
+            }
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { [weak self] _ in
+                self?.activeAlert = nil
+                onDismiss()
+                onCancel()
+            })
+            alert.addAction(UIAlertAction(title: confirmTitle, style: .default) { [weak self, weak alert] _ in
+                let entered = alert?.textFields?.first?.text ?? ""
+                self?.activeAlert = nil
+                onDismiss()
+                onConfirm(entered)
+            })
+            activeAlert = alert
+            isSchedulingPresentation = true
+
+            let presentNow: @MainActor () -> Void = { [weak self, weak presenter] in
+                guard let self else { return }
+                self.isSchedulingPresentation = false
+                guard self.activeAlert === alert, let presenter else { return }
+                presenter.present(alert, animated: true) {
+                    Task { @MainActor [weak self] in
+                        if alert.presentingViewController == nil {
+                            self?.activeAlert = nil
+                            onDismiss()
+                        }
+                    }
+                }
+            }
+            if let dismissing = presenter.presentedViewController, dismissing.isBeingDismissed {
+                if let coordinator = dismissing.transitionCoordinator {
+                    coordinator.animate(alongsideTransition: nil) { _ in
+                        Task { @MainActor in presentNow() }
+                    }
+                } else {
+                    DispatchQueue.main.async { presentNow() }
+                }
+            } else {
+                presentNow()
+            }
+        }
+
+        func dismissIfNeeded() {
+            guard let alert = activeAlert else { return }
+            activeAlert = nil
+            if alert.presentingViewController != nil, !alert.isBeingDismissed {
+                alert.dismiss(animated: true)
+            }
         }
     }
 }

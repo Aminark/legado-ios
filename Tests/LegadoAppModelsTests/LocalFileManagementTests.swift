@@ -429,6 +429,44 @@ struct LocalFileManagementTests {
         #expect(sourceLibrary.pendingImport == nil)
         #expect(sourceLibrary.notice == nil)
     }
+
+    @Test func staleContainerLocalBookMatchesRenameAndDeleteByManagedFilename() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let managed = root.appendingPathComponent("LocalBooks", isDirectory: true)
+        try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let currentFile = managed.appendingPathComponent("小说.txt")
+        try Data("第一章 开始\n正文内容。".utf8).write(to: currentFile)
+        let staleURL = root.appendingPathComponent("old-container/LocalBooks/小说.txt")
+        var book = Book(bookUrl: staleURL.absoluteString, name: "小说", origin: "local")
+        book.originName = "小说.txt"
+
+        let model = BookLibraryModel(
+            repository: InMemoryBookRepository(books: [book]),
+            localDirectory: managed,
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        await model.load()
+
+        #expect(model.managedLocalBook(matching: currentFile)?.bookUrl == staleURL.absoluteString)
+        try await model.addLocalFile(at: currentFile)
+        #expect(model.books.count == 1)
+
+        var emittedChanges: [(from: String, to: String)] = []
+        let cancellable = model.bookURLChanges.sink { emittedChanges.append($0) }
+        defer { cancellable.cancel() }
+
+        try await model.renameLocalFile(at: currentFile, to: "改名小说")
+        let renamedFile = managed.appendingPathComponent("改名小说.txt")
+        #expect(model.books.first?.bookUrl == renamedFile.absoluteString)
+        #expect(model.books.first?.originName == "改名小说.txt")
+        #expect(emittedChanges.contains { $0.from == staleURL.absoluteString && $0.to == renamedFile.absoluteString })
+
+        try await model.deleteLocalFile(at: renamedFile)
+        #expect(model.books.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: renamedFile.path))
+    }
 }
 
 private actor FileOperationFailingRepository: BookRepository {

@@ -185,4 +185,32 @@ extension ChapterImageTests {
         }
         #expect(media.sourceOffset("🌙前□中□章末".utf16.count) == body.utf16.count)
     }
+
+    @Test func inlineMediaPreservesUnmodifiedAddressAndDeterministicSortedOptions() throws {
+        let unmodified = #"<img src="/art.png,{&quot;headers&quot;:{&quot;Z-Key&quot;:&quot;1&quot;,&quot;A-Key&quot;:&quot;2&quot;}}">"#
+        let media1 = ChapterInlineMedia(unmodified, baseURL: URL(string: "https://media.invalid/book"))
+        let item1 = try #require(media1.items.first)
+        #expect(item1.request == #"https://media.invalid/art.png,{"headers":{"Z-Key":"1","A-Key":"2"}}"#)
+
+        let withStyle = #"<img src="/art.png,{&quot;style&quot;:&quot;TEXT&quot;,&quot;z&quot;:1,&quot;a&quot;:2}">"#
+        let firstRun = try #require(ChapterInlineMedia(withStyle, baseURL: URL(string: "https://media.invalid/book")).items.first).request
+        let secondRun = try #require(ChapterInlineMedia(withStyle, baseURL: URL(string: "https://media.invalid/book")).items.first).request
+        #expect(firstRun == secondRun)
+        #expect(firstRun == #"https://media.invalid/art.png,{"a":2,"z":1}"#)
+    }
+
+    @Test func defaultRefererResolvesRelativeChapterURLAndStripsInlineOptions() async throws {
+        let source = BookSource(bookSourceUrl: "https://comic.invalid", bookSourceName: "漫画测试")
+        let book = Book(bookUrl: "https://comic.invalid/book", name: "测试漫画", origin: source.id)
+        let chapter = BookChapter(
+            url: #"/read/1,{"webView":true}"#,
+            title: "第一话",
+            bookUrl: book.bookUrl,
+            index: 0
+        )
+        let transport = ComicTransport()
+        let loader = ChapterImageLoader(transport: transport, policy: SourceNetworkPolicy())
+        _ = try await loader.load("/page.jpg", source: source, book: book, chapter: chapter)
+        #expect(await transport.requests.first?.value(forHTTPHeaderField: "Referer") == "https://comic.invalid/read/1")
+    }
 }

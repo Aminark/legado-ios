@@ -79,12 +79,13 @@ public enum WebViewChallengePolicy {
         requestHeaders: [String: String],
         applicationDefault: String
     ) -> String {
+        let configured = applicationDefault.trimmingCharacters(in: .whitespacesAndNewlines)
         if let explicit = requestHeaders.first(where: { $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame })?.value
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty {
+           !explicit.isEmpty,
+           explicit != LegadoURLBuilder.defaultUserAgent || !configured.isEmpty {
             return explicit
         }
-        let configured = applicationDefault.trimmingCharacters(in: .whitespacesAndNewlines)
         if !configured.isEmpty {
             return configured
         }

@@ -13,6 +13,7 @@ struct RSSHomeView: View {
     @State private var showsExport = false
     @State private var confirmsClear = false
     @State private var editingStar: RssStar?
+    @State private var editingSource: RssSource?
     private enum MenuDestination { case newSource, ruleSubscription }
     @State private var menuDestination: MenuDestination?
 
@@ -43,9 +44,11 @@ struct RSSHomeView: View {
                 else if section == 2, !library.records.isEmpty { Button("清空记录", systemImage: "trash", role: .destructive) { confirmsClear = true } }
             }
         })
-        let importing = AnyView(actions.fileImporter(isPresented: $showsFiles, allowedContentTypes: [.json, .text], allowsMultipleSelection: true) { result in
+        let importing = AnyView(actions.fileImporter(isPresented: $showsFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { Task { await library.importFiles(urls) } }
-            if case .failure(let error) = result { library.errorMessage = error.localizedDescription }
+            if case .failure(let error) = result, (error as NSError).code != NSUserCancelledError {
+                library.errorMessage = error.localizedDescription
+            }
         })
         let sheets = AnyView(importing
             .sheet(isPresented: $showsTextImport) {
@@ -67,6 +70,11 @@ struct RSSHomeView: View {
         return status.confirmationDialog(section == 1 ? "确定清空全部RSS收藏？" : "确定清空全部RSS阅读记录？", isPresented: $confirmsClear, titleVisibility: Visibility.visible) {
             Button("清空", role: .destructive) { Task { if section == 1 { await library.clearStars() } else { await library.clearRecords() } } }
             Button("取消", role: .cancel) {}
+        }
+        .readingNavigationDestination(isPresented: Binding(
+            get: { editingSource != nil }, set: { if !$0 { editingSource = nil } }
+        )) {
+            if let editingSource { RSSSourceEditorView(source: editingSource) }
         }
         .readingNavigationDestination(isPresented: Binding(
             get: { menuDestination != nil }, set: { if !$0 { menuDestination = nil } }
@@ -108,7 +116,7 @@ struct RSSHomeView: View {
                     Button("删除", role: .destructive) { Task { await library.remove(source) } }
                 }
                 .contextMenu {
-                    NavigationLink { RSSSourceEditorView(source: source) } label: { Label("编辑", systemImage: "pencil") }
+                    Button("编辑", systemImage: "pencil") { editingSource = source }
                 }
                 .moveDisabled(!searchText.isEmpty)
             }
@@ -146,6 +154,7 @@ private struct RSSArticleListView: View {
     @EnvironmentObject private var library: RSSLibraryModel
     let source: RssSource
     @State private var searchKey = ""
+    @State private var activeSearchKey = ""
     @State private var sorts: [RSSSort] = []
     @State private var selectedSort = 0
 
@@ -164,7 +173,16 @@ private struct RSSArticleListView: View {
         .overlay { if library.articles.isEmpty, !library.isWorking { ReadingUnavailableView("没有文章", systemImage: "newspaper") } }
         .navigationTitle(source.sourceName)
         .searchable(text: $searchKey, prompt: "源内搜索")
-        .onSubmit(of: .search) { Task { await refresh() } }
+        .onSubmit(of: .search) {
+            activeSearchKey = searchKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { await refresh() }
+        }
+        .onChange(of: searchKey) { value in
+            if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !activeSearchKey.isEmpty {
+                activeSearchKey = ""
+                Task { await refresh() }
+            }
+        }
         .refreshable { await refresh() }
         .toolbar {
             ToolbarItem(placement: .primaryAction) { Button("刷新", systemImage: "arrow.clockwise") { Task { await refresh() } } }
@@ -261,7 +279,12 @@ private struct RSSStandaloneReaderView: View {
             switch name.lowercased() {
             case "login": route = .login
             case "search": if let value = title ?? url { route = .search(value) }
-            case "sort": var value = source; value.sortUrl = url; route = .sort(value)
+            case "sort":
+                var value = source
+                if let url, !url.isEmpty {
+                    value.sortUrl = url.contains("::") ? url : "\(title ?? "")::\(url)"
+                }
+                route = .sort(value)
             case "rss":
                 if let url { route = .rss(.init(origin: source.sourceUrl, sort: "", title: title ?? source.sourceName, link: url)) }
                 else if source.singleUrl { route = .start(.web(url: source.sourceUrl)) }
@@ -429,9 +452,8 @@ private struct RSSArticleDetailView: View {
             case "login": nativeRoute = .login
             case "sort":
                 var target = source
-                if let url {
-                    if let title, let data = try? JSONSerialization.data(withJSONObject: [title: url]) { target.sortUrl = String(decoding: data, as: UTF8.self) }
-                    else { target.sortUrl = url }
+                if let url, !url.isEmpty {
+                    target.sortUrl = url.contains("::") ? url : "\(title ?? "")::\(url)"
                 }
                 nativeRoute = .sort(target)
             case "rss":

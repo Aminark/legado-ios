@@ -511,6 +511,39 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertEqual(ReaderSpeechController.formattedSleepTimerCaption(seconds: 3661), "1 小时 1 分 01 秒")
     }
 
+    func testSkippingSegmentWhilePausedResumesSleepTimer() {
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+        let controller = ReaderSpeechController(
+            httpService: .init(transport: HangingVoiceTransport()),
+            now: { now }
+        )
+        defer { controller.stop() }
+        var expiredCount = 0
+        controller.onSleepTimerExpired = { expiredCount += 1 }
+
+        let engine = HttpTTS(name: "语音", url: "https://tts.example/sleep-skip")
+        controller.speakHTTP(engine: engine, text: "第一段\n第二段\n第三段")
+        controller.setSleepTimer(minutes: 10)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 600)
+
+        controller.togglePlaybackPause()
+        XCTAssertTrue(controller.isPaused)
+        now.addTimeInterval(1200)
+        controller.refreshSleepTimer()
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 600)
+
+        controller.nextSegment()
+        XCTAssertTrue(controller.isSpeaking)
+        XCTAssertFalse(controller.isPaused)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 600)
+
+        now.addTimeInterval(605)
+        controller.refreshSleepTimer()
+        XCTAssertFalse(controller.hasActivePlayback)
+        XCTAssertEqual(controller.sleepTimerRemainingSeconds, 0)
+        XCTAssertEqual(expiredCount, 1)
+    }
+
     func testOfflineSynthesizerFallsBackAcrossMirrorsHandles200And206ResumeAndReportsProgress() async throws {
         let tokenData = Data("token-content".utf8)
         let modelData = Data((0..<4096).map { UInt8($0 & 0xff) })

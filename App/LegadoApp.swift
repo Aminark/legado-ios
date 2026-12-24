@@ -96,7 +96,8 @@ struct LegadoApp: App {
                             url,
                             bookLibrary: bookLibrary,
                             sourceLibrary: sourceLibrary,
-                            replaceRuleLibrary: replaceRuleLibrary
+                            replaceRuleLibrary: replaceRuleLibrary,
+                            rssLibrary: rssLibrary
                         ) { incomingBackupURL = $0 }
                     }
                 }

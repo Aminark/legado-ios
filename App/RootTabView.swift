@@ -696,6 +696,7 @@ private struct BookshelfBookLink: View {
     let showUnreadCount: Bool
     @Binding var editingRemark: Book?
     let open: () -> Void
+    @State private var showsBookInfo = false
     @State private var showsGroupSelector = false
     @State private var showsCoverPicker = false
 
@@ -709,12 +710,7 @@ private struct BookshelfBookLink: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            NavigationLink {
-                if let source { BookDetailView(book: book, source: source) }
-                else { LocalBookDetailView(book: book) }
-            } label: {
-                Label("书籍信息", systemImage: "info.circle")
-            }
+            Button("书籍信息", systemImage: "info.circle") { showsBookInfo = true }
             Button("书籍备注", systemImage: "note.text") { editingRemark = book }
                 .accessibilityIdentifier("bookshelf.editRemark")
             Button("更换封面", systemImage: "photo") { showsCoverPicker = true }
@@ -722,6 +718,10 @@ private struct BookshelfBookLink: View {
             Button("移出书架", systemImage: "trash", role: .destructive) {
                 Task { await library.remove(bookURL: book.bookUrl) }
             }
+        }
+        .readingNavigationDestination(isPresented: $showsBookInfo) {
+            if let source { BookDetailView(book: book, source: source) }
+            else { LocalBookDetailView(book: book) }
         }
         .sheet(isPresented: $showsCoverPicker) {
             BookCoverPicker(book: book)
@@ -909,23 +909,29 @@ private struct BookGroupManagerView: View {
                     Button("新建", systemImage: "plus") { newName = ""; showsCreate = true }
                 }
             }
-            .alert("新建分组", isPresented: $showsCreate) {
-                TextField("分组名称", text: $newName)
-                Button("取消", role: .cancel) {}
-                Button("确定") { Task { await library.createGroup(name: newName) } }
+            .readingTextInputAlert(
+                "新建分组",
+                isPresented: $showsCreate,
+                placeholder: "分组名称",
+                text: $newName
+            ) { name in
+                Task { await library.createGroup(name: name) }
             }
-            .alert("编辑分组", isPresented: Binding(
-                get: { editingGroup != nil },
-                set: { if !$0 { editingGroup = nil } }
-            )) {
-                TextField("分组名称", text: $editingName)
-                Button("取消", role: .cancel) { editingGroup = nil }
-                Button("确定") {
+            .readingTextInputAlert(
+                "编辑分组",
+                isPresented: Binding(
+                    get: { editingGroup != nil },
+                    set: { if !$0 { editingGroup = nil } }
+                ),
+                placeholder: "分组名称",
+                text: $editingName,
+                onCancel: { editingGroup = nil },
+                onConfirm: { name in
                     guard let group = editingGroup else { return }
-                    Task { await library.renameGroup(group, name: editingName) }
+                    Task { await library.renameGroup(group, name: name) }
                     editingGroup = nil
                 }
-            }
+            )
         }
     }
 }
@@ -2635,7 +2641,9 @@ private struct ReadingPreferencesView: View {
                 Toggle("音量键翻页", isOn: $volumePaging)
                 Toggle("阅读配色与应用联动", isOn: palette.$linked)
                 Toggle("阅读时不自动锁屏", isOn: $keepScreenOn)
-                Toggle("阅读时隐藏小横条", isOn: $hideHomeIndicator)
+                if #available(iOS 16.0, *) {
+                    Toggle("阅读时隐藏小横条", isOn: $hideHomeIndicator)
+                }
             }
             Section("阅读背景") {
                 ForEach(ReaderStylePreset.legadoDefaults) { preset in

@@ -106,4 +106,39 @@ struct BackupStorageTests {
         #expect(reread.syncAction(remote: newest.progress, since: baseline) == .synchronized)
         #expect(try directory.list().isEmpty)
     }
+
+    @Test func icloudPlaceholdersAppearInListingsAndGuardProgressWrites() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let backupsDir = root.appendingPathComponent("LegadoBackups", isDirectory: true)
+        try FileManager.default.createDirectory(at: backupsDir, withIntermediateDirectories: true)
+        let backupName = WebDAVAutoBackupPolicy.makeBackupFileName()
+        let backupPlaceholder = backupsDir.appendingPathComponent(".\(backupName).icloud")
+        try Data("evicted".utf8).write(to: backupPlaceholder)
+
+        let listed = try directory.list()
+        #expect(listed.map(\.fileName) == [backupName])
+        #expect(throws: DriveError.downloading) {
+            try directory.download(backupName, to: root.appendingPathComponent("out.legadobackup"))
+        }
+        try directory.delete(backupName)
+        #expect(try directory.list().isEmpty)
+
+        let progressDir = root.appendingPathComponent("bookProgress", isDirectory: true)
+        try FileManager.default.createDirectory(at: progressDir, withIntermediateDirectories: true)
+        let book = Book(bookUrl: "https://example.org/b", name: "雪中", author: "烽火", origin: "source")
+        let progress = BookProgress(book: book)
+        let progressName = WebDAVClient.progressFilename(name: book.name, author: book.author)
+        let progressPlaceholder = progressDir.appendingPathComponent(".\(progressName).icloud")
+        try Data("evicted".utf8).write(to: progressPlaceholder)
+
+        #expect(throws: DriveError.downloading) {
+            _ = try directory.readProgress(for: progress)
+        }
+        #expect(throws: DriveError.downloading) {
+            try directory.writeProgress(progress, replacing: nil)
+        }
+        #expect(!FileManager.default.fileExists(atPath: progressDir.appendingPathComponent(progressName).path))
+    }
 }

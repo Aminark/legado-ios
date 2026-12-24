@@ -79,7 +79,7 @@ struct FileManagementView: View {
     private var networkBooks: [Book] {
         library.books.filter { $0.origin != "local" && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
     }
-    private func book(for url: URL) -> Book? { localBooks.first { $0.bookUrl == url.absoluteString } }
+    private func book(for url: URL) -> Book? { library.managedLocalBook(matching: url) }
     private func filename(for url: URL) -> String {
         guard let book = book(for: url), !book.originName.isEmpty else { return url.lastPathComponent }
         return book.originName
@@ -92,8 +92,8 @@ struct FileManagementView: View {
             }
     }
     private var missingBooks: [Book] {
-        let available = Set(model.files.map(\.url.absoluteString))
-        return localBooks.filter { !available.contains($0.bookUrl) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
+        let matched = Set(model.files.compactMap { library.managedLocalBook(matching: $0.url)?.bookUrl })
+        return localBooks.filter { !matched.contains($0.bookUrl) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
     }
 
     private var fileList: some View {
@@ -168,17 +168,20 @@ struct FileManagementView: View {
         } onError: { error in
             model.errorMessage = error.localizedDescription
         }
-        .alert("重命名文件", isPresented: Binding(get: { renameURL != nil }, set: { if !$0 { renameURL = nil } }), presenting: renameURL) { url in
-            TextField("文件名", text: $newName)
-            Button("取消", role: .cancel) { renameURL = nil }
-            Button("保存") {
-                let name = newName
+        .readingTextInputAlert(
+            "重命名文件",
+            isPresented: Binding(get: { renameURL != nil }, set: { if !$0 { renameURL = nil } }),
+            placeholder: "文件名",
+            text: $newName,
+            message: "保留原文件格式，书架中的书名、书签和阅读进度不变。",
+            confirmTitle: "保存",
+            onCancel: { renameURL = nil },
+            onConfirm: { name in
+                guard let url = renameURL else { return }
                 renameURL = nil
                 Task { await model.run(library) { try await library.renameLocalFile(at: url, to: name) } }
             }
-        } message: { _ in
-            Text("保留原文件格式，书架中的书名、书签和阅读进度不变。")
-        }
+        )
     }
 
     private var deletionView: some View {

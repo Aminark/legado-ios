@@ -575,6 +575,50 @@ struct JavaScriptRuleEvaluatorTests {
         }
         #expect(!leaked)
     }
+
+    @Test func sourceLoginStripsJsWrappersAndDirectGetResolvesRelativeCookie() throws {
+        var prefixSource = BookSource(bookSourceUrl: "https://login-prefix.test", bookSourceName: "前缀登录")
+        prefixSource.loginUrl = "@js:function login() { return 'ok-prefix'; }"
+        let evaluator = JavaScriptRuleEvaluator()
+        let prefixResult = try evaluator.evaluate(
+            script: "source.login()",
+            result: .null,
+            executionContext: .init(source: prefixSource)
+        )
+        #expect(prefixResult.value.stringValue == "ok-prefix")
+
+        var tagSource = BookSource(bookSourceUrl: "https://login-tag.test", bookSourceName: "标签登录")
+        tagSource.loginUrl = "<js>\nfunction login() { return 'ok-tag'; }\n</js>"
+        let tagResult = try evaluator.evaluate(
+            script: "source.login()",
+            result: .null,
+            executionContext: .init(source: tagSource)
+        )
+        #expect(tagResult.value.stringValue == "ok-tag")
+
+        let host = "cookie-rel-\(UUID().uuidString.lowercased()).test"
+        let baseURL = "https://\(host)/book/1"
+        var cookieSource = BookSource(bookSourceUrl: "https://\(host)", bookSourceName: "Cookie源")
+        cookieSource.enabledCookieJar = true
+        LegadoCookieStore.shared.setCookie("sid=rel123", for: "https://\(host)/")
+        defer { LegadoCookieStore.shared.removeCookies(for: "https://\(host)/") }
+        let recording = RecordingJSNetworkMock()
+        let networkEvaluator = JavaScriptRuleEvaluator(networkLoader: recording)
+        let response = try networkEvaluator.evaluate(
+            script: "java.get('/secret').body()",
+            result: .null,
+            executionContext: .init(baseURL: baseURL, source: cookieSource)
+        )
+        #expect(response.value.stringValue == "sid=rel123")
+    }
+}
+
+private final class RecordingJSNetworkMock: JavaScriptNetworkLoading, @unchecked Sendable {
+    func load(_ request: URLRequest) throws -> HTTPResponse {
+        let url = try #require(request.url)
+        let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+        return .init(data: Data(cookie.utf8), statusCode: 200, headers: [:], finalURL: url)
+    }
 }
 
 private struct InactiveWebScriptNetworkMock: JavaScriptNetworkLoading {

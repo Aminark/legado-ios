@@ -97,6 +97,7 @@ struct SourceCredentialsForm: View {
     }
 
     private func loadRows() async {
+        isLoading = true
         defer { isLoading = false }
         do {
             values = decodeLoginInfo()

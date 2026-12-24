@@ -91,14 +91,14 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
                 return false
             }
             let offset = max(Int(dataRequest.currentOffset), Int(dataRequest.requestedOffset))
+            let (sumEnd, overflow) = Int(dataRequest.requestedOffset).addingReportingOverflow(dataRequest.requestedLength)
+            let requestedEnd = (dataRequest.requestsAllDataToEndOfResource || overflow) ? Int.max : sumEnd
             if offset < data.count {
-                let requestedEnd = Int(dataRequest.requestedOffset) + dataRequest.requestedLength
                 let end = min(data.count, requestedEnd)
                 if end > offset { dataRequest.respond(with: data.subdata(in: offset..<end)) }
             }
             let deliveredEnd = max(Int(dataRequest.currentOffset), Int(dataRequest.requestedOffset))
-            let requestedEnd = Int(dataRequest.requestedOffset) + dataRequest.requestedLength
-            if deliveredEnd >= requestedEnd || finished {
+            if (!dataRequest.requestsAllDataToEndOfResource && deliveredEnd >= requestedEnd) || finished {
                 request.finishLoading()
                 return true
             }
@@ -816,6 +816,11 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func skipForward(usesChapterPreference: Bool) {
+        guard !enforceSleepTimerIfExpired() else { return }
+        if isPaused {
+            interruptionCoordinator.didResumeByUser()
+            resumeSleepTimer()
+        }
         if usesChapterPreference && mediaButtonPerNext {
             onNextChapter?()
         } else if !castParts.isEmpty && castParts.indices.contains(castIndex + 1) {
@@ -836,6 +841,11 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func skipBackward(usesChapterPreference: Bool) {
+        guard !enforceSleepTimerIfExpired() else { return }
+        if isPaused {
+            interruptionCoordinator.didResumeByUser()
+            resumeSleepTimer()
+        }
         if usesChapterPreference && mediaButtonPerNext {
             onPreviousChapter?()
         } else if !castParts.isEmpty && castIndex > 0 {
@@ -929,6 +939,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         isSpeaking = true
         isPaused = false
         currentSegmentIndex = index
+        beginContinuationBackgroundTask()
 
         let prepared = synthesisPrefetch?.index == index ? synthesisPrefetch?.task : nil
         if prepared == nil { synthesisPrefetch?.task.cancel() }
@@ -981,6 +992,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         isSpeaking = true
         isPaused = false
         currentSegmentIndex = httpSegmentIndex
+        beginContinuationBackgroundTask()
         let rate = speechRate + 5
         let prepared = httpLookahead?.index == httpSegmentIndex ? httpLookahead?.task : nil
         if prepared != nil {

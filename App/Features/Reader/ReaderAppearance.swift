@@ -267,9 +267,17 @@ final class ReaderBackgroundStore: ObservableObject {
         }
         for key in stringKeys {
             guard case let .string(value) = input[key] else { continue }
+            var normalized = value
             switch key {
             case "readerTheme", "readerPreviousDayTheme":
-                guard ReaderStylePreset.legadoDefaults.contains(where: { $0.id == value }) else { continue }
+                let migrated = switch value {
+                case "dark": "night"
+                case "light": "preset1"
+                case "paper": "preset2"
+                default: value
+                }
+                guard ReaderStylePreset.legadoDefaults.contains(where: { $0.id == migrated }) else { continue }
+                normalized = migrated
             case "readerManualAppearance":
                 guard value.isEmpty || ReaderBackgroundSlot(rawValue: value) != nil else { continue }
             case "readerPageLayoutMode":
@@ -278,7 +286,7 @@ final class ReaderBackgroundStore: ObservableObject {
                 guard value.utf8.count <= 128 else { continue }
             default: continue
             }
-            result[key] = .string(value)
+            result[key] = .string(normalized)
         }
         return result
     }
@@ -288,6 +296,11 @@ final class ReaderBackgroundStore: ObservableObject {
         var preferences = Self.filteredPreferences(Dictionary(uniqueKeysWithValues: keys.map {
             ($0, JSONValue.bridge(defaults.object(forKey: $0)))
         }))
+        // Ensure active day/night appearance mode travels even when left at default
+        // so restoring a day backup onto a night-mode device clears stale night state.
+        if preferences["readerTheme"] == nil { preferences["readerTheme"] = .string("wechat") }
+        if preferences["readerManualAppearance"] == nil { preferences["readerManualAppearance"] = .string("") }
+        if preferences["linkReadingAppearance"] == nil { preferences["linkReadingAppearance"] = .bool(false) }
         preferences[Self.settingsKey] = try JSONValue.decode(data: JSONEncoder().encode(settings))
         var backgrounds = [String: URL]()
         for file in files.values { backgrounds[file.url.lastPathComponent] = file.url }

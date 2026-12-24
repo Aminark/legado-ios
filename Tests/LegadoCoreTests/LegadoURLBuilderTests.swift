@@ -176,4 +176,34 @@ struct LegadoURLBuilderTests {
         #expect(String(decoding: try #require(prepared.body), as: UTF8.self) == "原始 空格")
         #expect(prepared.headers["content-type"] == "text/plain; charset=utf-8")
     }
+
+    @Test func evaluatesBracesLeftToRightAndPreservesXMLAndScriptAngleBrackets() throws {
+        let ordered = try builder.prepare(
+            "https://example.test/search?a={{java.put('k','v');'first'}}&b={{java.get('k')}}",
+            context: .init(page: 2)
+        )
+        #expect(ordered.url.absoluteString == "https://example.test/search?a=first&b=v")
+
+        let jsVars = try builder.prepare(
+            "<js>java.put('tok','42');'https://example.test/api?t={{tok}}'</js>",
+            context: .init(page: 1)
+        )
+        #expect(jsVars.url.absoluteString == "https://example.test/api?t=42")
+
+        let xmlPost = try builder.prepare(
+            #"https://example.test/xml, {"method":"POST","headers":{"Content-Type":"application/xml"},"body":"<req><q>{{key}}</q></req>","webJs":"if (a < b && c > d) { return 'ok'; }"}"#,
+            context: .init(key: "三体", page: 2)
+        )
+        #expect(String(decoding: try #require(xmlPost.body), as: UTF8.self) == "<req><q>三体</q></req>")
+        #expect(xmlPost.webJavaScript == "if (a < b && c > d) { return 'ok'; }")
+
+        let resolved = LegadoURLBuilder.resolve("章节 1.html", against: try #require(URL(string: "https://example.test/book/")))
+        #expect(resolved == "https://example.test/book/%E7%AB%A0%E8%8A%82%201.html")
+
+        let webViewUA = WebViewChallengePolicy.resolveUserAgent(
+            requestHeaders: ["User-Agent": LegadoURLBuilder.defaultUserAgent],
+            applicationDefault: ""
+        )
+        #expect(webViewUA == WebViewChallengePolicy.defaultBrowserUserAgent)
+    }
 }
