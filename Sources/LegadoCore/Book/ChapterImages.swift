@@ -78,7 +78,7 @@ public struct ChapterImageParser: Sendable {
         let address = baseURL.map { LegadoURLBuilder.resolve(value, against: $0) } ?? value
         // Request options are interpreted by LegadoURLBuilder when loading.
         let scheme = address.prefix(while: { $0 != ":" }).lowercased()
-        guard ["http", "https", "data"].contains(scheme) else { return nil }
+        guard ["http", "https", "data", ComicArchiveBook.archiveImageScheme].contains(scheme) else { return nil }
         if scheme == "data", !address.lowercased().hasPrefix("data:image/") { return nil }
         return address
     }
@@ -133,6 +133,14 @@ public struct ChapterImageLoader: Sendable {
 
     public func load(_ address: String, source: BookSource, book: Book, chapter: BookChapter,
                      offlineFiles: OfflineEditionFiles = .live) async throws -> Data {
+        if let entryPath = ComicArchiveBook.entryPath(fromImageAddress: address) {
+            guard let archiveURL = LocalBookService.resolveLocalFileURL(for: book.bookUrl) else {
+                throw LocalBookError.missingFile
+            }
+            let data = try await ComicArchiveImageStore.shared.imageData(forEntryPath: entryPath, in: archiveURL)
+            guard !data.isEmpty else { throw ChapterImageError.emptyImage }
+            return data
+        }
         let file = offlineFiles.imageFile(address, book: book, chapter: chapter, source: source)
         if let data = try? Data(contentsOf: file, options: .mappedIfSafe), !data.isEmpty { return data }
         if let decode = source.ruleContent?.imageDecode, !decode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

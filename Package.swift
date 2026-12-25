@@ -49,7 +49,7 @@ let package = Package(
                 "Reader/ReaderAppearance.swift", "Reader/ReaderSpeechController.swift", "Reader/OfflineSpeechSynthesizer.swift", "Reader/EdgeSpeechSynthesizer.swift", "Reader/ReaderSupport.swift",
                 "Reader/ReaderInlineMedia.swift", "Reader/ReaderVolumeInput.swift", "Reader/ReaderHardwareInput.swift",
                 "Reader/ReaderAudioController.swift", "Reader/ReaderAudioView.swift",
-                "Reader/ReaderTextSelection.swift", "Reader/ReaderSelectionUI.swift",
+                "Reader/ReaderTextSelection.swift", "Reader/ReaderSelectionUI.swift", "Reader/ReaderAIPurifySheet.swift",
                 "Sources/SourceCredentialsForm.swift", "Sources/SourceInteractionSession.swift",
                 "Reader/ReaderComicView.swift", "Reader/EPUBReaderView.swift", "Reader/EPUBIllustrationsView.swift", "Reader/ReaderTextView.swift", "Reader/ReaderPageTurn.swift", "Reader/ReaderScrollView.swift", "Reader/ReaderView.swift", "Reader/ReaderPresentationStages.swift"
             ],

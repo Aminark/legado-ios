@@ -170,7 +170,7 @@ public enum LibraryBackupArchive {
                   parts[1].dropLast(5).allSatisfy({ $0.isHexDigit || $0 == "-" }) else {
                 throw LibraryBackupError.invalid("正文缓存附件不正确")
             }
-        } else if !["txt", "epub"].contains(URL(fileURLWithPath: String(parts[1])).pathExtension.lowercased()) { throw LibraryBackupError.invalid("本地书格式不正确") }
+        } else if !LocalBookService.supportedExtensions.contains(URL(fileURLWithPath: String(parts[1])).pathExtension.lowercased()) { throw LibraryBackupError.invalid("本地书格式不正确") }
     }
 
     private static func read(_ input: FileHandle, count: Int) throws -> Data {

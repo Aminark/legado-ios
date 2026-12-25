@@ -194,60 +194,250 @@ struct ReaderHighlightNoteSheet: View {
 }
 
 struct ReaderQuickPurifySheet: View {
+    private enum Mode: String, CaseIterable, Identifiable {
+        case rule = "净化规则"
+        case rewrite = "AI 改写选段"
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
+    let selectedText: String
     let book: Book
+    let chapter: BookChapter?
+    let chapterContent: String
+    let selectionRange: NSRange?
     let onSaved: () -> Void
+    let onRewriteApplied: ((String) async throws -> Void)?
+
+    @State private var mode: Mode = .rule
     @State private var pattern: String
     @State private var replacement = ""
+    @State private var ruleName: String?
     @State private var global = false
     @State private var isRegex = false
     @State private var isSaving = false
+    @State private var isGeneratingAI = false
+    @State private var aiCandidate: AIPurifyRuleCandidate?
+    @State private var rewriteStyle: AIPurifyStyle = .purifyAndFix
+    @State private var rewrittenSelection = ""
+    @State private var isRewritingSelection = false
+    @State private var showsAISettings = false
+    @State private var highRiskPendingSave = false
+    @State private var activeTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
-    init(selectedText: String, book: Book, onSaved: @escaping () -> Void) {
+    init(
+        selectedText: String,
+        book: Book,
+        chapter: BookChapter? = nil,
+        chapterContent: String = "",
+        selectionRange: NSRange? = nil,
+        onSaved: @escaping () -> Void,
+        onRewriteApplied: ((String) async throws -> Void)? = nil
+    ) {
+        self.selectedText = selectedText
         self.book = book
+        self.chapter = chapter
+        self.chapterContent = chapterContent
+        self.selectionRange = selectionRange
         self.onSaved = onSaved
+        self.onRewriteApplied = onRewriteApplied
         _pattern = State(initialValue: selectedText)
+    }
+
+    private var canRewriteSelection: Bool {
+        onRewriteApplied != nil && !chapterContent.isEmpty
     }
 
     var body: some View {
         ReadingNavigationStack {
             Form {
-                Section("匹配内容") {
-                    field("匹配内容", text: $pattern)
-                    Toggle("使用正则表达式", isOn: $isRegex)
-                }
-                Section("替换为（留空即删除）") {
-                    field("替换为", text: $replacement)
-                }
-                Section {
-                    Picker("作用范围", selection: $global) {
-                        Text("仅对本书生效").tag(false)
-                        Text("全局生效").tag(true)
+                if canRewriteSelection {
+                    Section {
+                        Picker("处理方式", selection: $mode) {
+                            ForEach(Mode.allCases) { item in
+                                Text(item.rawValue).tag(item)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(isSaving || isGeneratingAI || isRewritingSelection)
                     }
-                    .pickerStyle(.segmented)
-                } footer: {
-                    Text(book.readConfig?.useReplaceRule == false
-                         ? "保存后会开启本书的净化功能。规则只修改正文，不影响章节标题。"
-                         : "规则只修改正文，不影响章节标题。")
+                }
+
+                if mode == .rule {
+                    ruleSectionContent
+                } else {
+                    selectionRewriteContent
                 }
             }
             .disabled(isSaving)
             .readingScrollDismissesKeyboard()
-            .navigationTitle("一键净化")
+            .navigationTitle(mode == .rule ? "一键净化" : "AI 改写选段")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(isSaving) }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isSaving ? "保存中" : "保存", action: save).disabled(isSaving || pattern.isEmpty)
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        activeTask?.cancel()
+                        dismiss()
+                    }
+                    .disabled(isSaving)
+                }
+                ToolbarItemGroup(placement: .confirmationAction) {
+                    Button {
+                        showsAISettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("AI 净化设置")
+                    .disabled(isSaving || isGeneratingAI || isRewritingSelection)
+
+                    if mode == .rule {
+                        Button(isSaving ? "保存中" : "保存", action: attemptSaveRule)
+                            .disabled(isSaving || isGeneratingAI || pattern.isEmpty)
+                    } else {
+                        Button(isSaving ? "应用中" : "替换", action: applyRewrittenSelection)
+                            .disabled(isSaving || isRewritingSelection || rewrittenSelection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
             }
-            .alert("净化规则未保存", isPresented: Binding(
+            .sheet(isPresented: $showsAISettings) {
+                AISettingsView(presentedModally: true)
+            }
+            .confirmationDialog(
+                "这条规则改动范围较大",
+                isPresented: $highRiskPendingSave,
+                titleVisibility: .visible
+            ) {
+                Button("仍然保存规则", role: .destructive) { save() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                let pct = Int(((aiCandidate?.removedCharacterRatio ?? 0) * 100).rounded())
+                Text("当前规则在本章预计删除约 \(pct)% 的文字，确认不会误删正常正文后再保存。")
+            }
+            .alert(mode == .rule ? "净化规则未保存" : "AI 改写提示", isPresented: Binding(
                 get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
             )) { Button("好") {} } message: { Text(errorMessage ?? "") }
+            .onDisappear { activeTask?.cancel() }
         }
         .interactiveDismissDisabled(isSaving)
+    }
+
+    @ViewBuilder
+    private var ruleSectionContent: some View {
+        Section {
+            field("匹配内容", text: $pattern)
+            Toggle("使用正则表达式", isOn: $isRegex)
+            if isGeneratingAI {
+                HStack {
+                    ProgressView()
+                    Text("AI 正在生成正则并校验…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("停止", role: .destructive) { activeTask?.cancel() }
+                        .font(.footnote)
+                }
+            } else {
+                Button {
+                    generateAIRegex()
+                } label: {
+                    Label("AI 智能生成正则表达式", systemImage: "sparkles")
+                }
+            }
+        } header: {
+            Text("匹配内容")
+        }
+
+        if let candidate = aiCandidate {
+            Section("AI 校验预览") {
+                if !candidate.reason.isEmpty {
+                    Text(candidate.reason)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    Text("本章命中 \(candidate.matchCount) 处")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(candidate.matchCount > 0 ? .green : .secondary)
+                    if candidate.isHighRisk {
+                        let pct = Int((candidate.removedCharacterRatio * 100).rounded())
+                        Text("高危：预计删除 \(pct)%")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                if let error = candidate.validationError {
+                    Text("正则校验失败：\(error)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else {
+                    ForEach(Array(candidate.previews.prefix(3).enumerated()), id: \.offset) { _, preview in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("原文：\(preview.before)").font(.caption).foregroundStyle(.secondary)
+                            Text("改后：\(preview.after.isEmpty ? "（删除）" : preview.after)").font(.caption)
+                        }
+                    }
+                }
+            }
+        }
+
+        Section("替换为（留空即删除）") {
+            field("替换为", text: $replacement)
+        }
+        Section {
+            Picker("作用范围", selection: $global) {
+                Text("仅对本书生效").tag(false)
+                Text("全局生效").tag(true)
+            }
+            .pickerStyle(.segmented)
+        } footer: {
+            Text(book.readConfig?.useReplaceRule == false
+                 ? "保存后会开启本书的净化功能。规则只修改正文，不影响章节标题。"
+                 : "规则只修改正文，不影响章节标题。")
+        }
+    }
+
+    @ViewBuilder
+    private var selectionRewriteContent: some View {
+        Section("原文选段") {
+            Text(selectedText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        Section("AI 改写") {
+            Picker("改写风格", selection: $rewriteStyle) {
+                ForEach(AIPurifyStyle.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .disabled(isRewritingSelection)
+
+            if isRewritingSelection {
+                HStack {
+                    ProgressView()
+                    Text("AI 正在润色选段…").font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("停止", role: .destructive) { activeTask?.cancel() }
+                        .font(.footnote)
+                }
+            } else {
+                Button {
+                    runSelectionRewrite()
+                } label: {
+                    Label(rewrittenSelection.isEmpty ? "AI 一键润色这段文字" : "重新生成润色", systemImage: "sparkles")
+                }
+            }
+        }
+        Section {
+            TextEditor(text: $rewrittenSelection)
+                .frame(minHeight: 110)
+                .accessibilityLabel("改写结果")
+        } header: {
+            Text("改写结果（可直接微调）")
+        } footer: {
+            Text("替换后会保留本章原文备份，可在「本章净化」或「AI 净化与改写」中随时一键恢复原文。")
+        }
     }
 
     private func field(_ title: String, text: Binding<String>) -> some View {
@@ -258,11 +448,138 @@ struct ReaderQuickPurifySheet: View {
             .accessibilityLabel(title)
     }
 
+    private func generateAIRegex() {
+        let config = AIConfigurationStore.shared.configuration
+        let key = AIKeychain.loadAPIKey()
+        if !config.isConfigured || (config.preset.requiresAPIKey && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            showsAISettings = true
+            return
+        }
+        isGeneratingAI = true
+        aiCandidate = nil
+        errorMessage = nil
+        activeTask?.cancel()
+        let currentChapter = chapter ?? BookChapter(url: book.bookUrl, title: book.durChapterTitle ?? book.name, bookUrl: book.bookUrl, index: book.durChapterIndex)
+        let sourceContent = chapterContent.isEmpty ? pattern : chapterContent
+        activeTask = Task {
+            defer { isGeneratingAI = false }
+            do {
+                let candidates = try await AIPurifyService().generateReplaceRules(
+                    selectedText: pattern,
+                    chapterContent: sourceContent,
+                    book: book,
+                    chapter: currentChapter,
+                    scopeGlobal: global,
+                    configuration: config,
+                    apiKey: key
+                )
+                guard !Task.isCancelled else { return }
+                guard let first = candidates.first else {
+                    errorMessage = "AI 未识别出可泛化的净化规则，可以直接按原文保存替换。"
+                    return
+                }
+                pattern = first.rule.pattern
+                replacement = first.rule.replacement
+                isRegex = first.rule.isRegex
+                ruleName = first.rule.name
+                aiCandidate = first
+            } catch AIClientError.cancelled, is CancellationError {
+                return
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func runSelectionRewrite() {
+        let config = AIConfigurationStore.shared.configuration
+        let key = AIKeychain.loadAPIKey()
+        if !config.isConfigured || (config.preset.requiresAPIKey && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            showsAISettings = true
+            return
+        }
+        isRewritingSelection = true
+        rewrittenSelection = ""
+        errorMessage = nil
+        activeTask?.cancel()
+
+        let (before, after) = selectionContext()
+        let selectedStyle = rewriteStyle
+        activeTask = Task {
+            defer { isRewritingSelection = false }
+            do {
+                let output = try await AIPurifyService().rewriteSelection(
+                    selectedText: selectedText,
+                    contextBefore: before,
+                    contextAfter: after,
+                    bookName: book.name,
+                    style: selectedStyle,
+                    configuration: config,
+                    apiKey: key
+                ) { delta in
+                    await MainActor.run {
+                        rewrittenSelection += delta
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                rewrittenSelection = output
+            } catch AIClientError.cancelled, is CancellationError {
+                return
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func selectionContext() -> (String, String) {
+        guard !chapterContent.isEmpty else { return ("", "") }
+        let ns = chapterContent as NSString
+        if let range = selectionRange, range.location != NSNotFound, NSMaxRange(range) <= ns.length {
+            let beforeStart = max(0, range.location - 120)
+            let before = ns.substring(with: NSRange(location: beforeStart, length: range.location - beforeStart))
+            let afterStart = NSMaxRange(range)
+            let afterLength = min(120, ns.length - afterStart)
+            let after = afterLength > 0 ? ns.substring(with: NSRange(location: afterStart, length: afterLength)) : ""
+            return (before.trimmingCharacters(in: .whitespacesAndNewlines), after.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return ("", "")
+    }
+
+    private func attemptSaveRule() {
+        if !chapterContent.isEmpty {
+            let currentChapter = chapter ?? BookChapter(url: book.bookUrl, title: book.durChapterTitle ?? book.name, bookUrl: book.bookUrl, index: book.durChapterIndex)
+            var draft = ReplaceRule.quickPurify(selectedText: pattern, book: book, global: global)
+            draft.replacement = replacement
+            draft.isRegex = isRegex
+            let verified = AIPurifyService().verify(
+                rule: draft,
+                reason: aiCandidate?.reason ?? "",
+                book: book,
+                chapter: currentChapter,
+                chapterContent: chapterContent
+            )
+            aiCandidate = verified
+            if let error = verified.validationError {
+                errorMessage = error
+                return
+            }
+            if verified.isHighRisk {
+                highRiskPendingSave = true
+                return
+            }
+        }
+        save()
+    }
+
     private func save() {
         let identity = replaceRules.newRule()
         var rule = ReplaceRule.quickPurify(selectedText: pattern, book: book, global: global)
         rule.id = identity.id
         rule.sortOrder = identity.sortOrder
+        if let ruleName, !ruleName.isEmpty {
+            rule.name = ruleName
+            rule.group = "AI 净化"
+        }
         rule.replacement = replacement
         rule.isRegex = isRegex
         isSaving = true
@@ -275,6 +592,31 @@ struct ReaderQuickPurifySheet: View {
             }
             onSaved()
             dismiss()
+        }
+    }
+
+    private func applyRewrittenSelection() {
+        guard let onRewriteApplied else { return }
+        let revised = rewrittenSelection.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !revised.isEmpty else { return }
+        guard let spliced = AIPurifyService.spliceSelection(
+            in: chapterContent,
+            range: selectionRange ?? NSRange(location: NSNotFound, length: 0),
+            selectedText: selectedText,
+            replacement: revised
+        ) else {
+            errorMessage = "当前章节内容已变化，无法定位该选段。"
+            return
+        }
+        isSaving = true
+        Task {
+            defer { isSaving = false }
+            do {
+                try await onRewriteApplied(spliced)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

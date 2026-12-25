@@ -999,7 +999,13 @@ enum IncomingURLHandler {
             await bookLibrary.importPickedLocalFiles([file])
             let errorMessage = bookLibrary.errorMessage
             if errorMessage != nil { bookLibrary.clearError() }
-            let successTitle = url.pathExtension.lowercased() == "epub" ? "EPUB 已加入书架" : "TXT 已加入书架"
+            let ext = url.pathExtension.lowercased()
+            let successTitle: String
+            switch ext {
+            case "epub": successTitle = "EPUB 已加入书架"
+            case "cbz", "zip": successTitle = "漫画已加入书架"
+            default: successTitle = "TXT 已加入书架"
+            }
             sourceLibrary.notice = .init(
                 kind: errorMessage == nil ? .success : .error,
                 title: errorMessage == nil ? successTitle : "导入失败",

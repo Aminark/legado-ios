@@ -12,6 +12,8 @@ public struct CachedChapterContent: Codable, Equatable, Sendable {
     public var sourceID: String?
     var configuration: String?
     var editedByReader: Bool?
+    public var editedByAI: Bool?
+    public var originalContent: String?
 
     func isReadable(from sourceID: String, configuration: String?) -> Bool {
         (self.sourceID == nil || self.sourceID == sourceID)
@@ -547,6 +549,7 @@ public struct CoordinatedChapterContent: Sendable {
     public var loadedFromCache: Bool
 
     var cacheEntry: CachedChapterContent?
+    public var isEditedByAI: Bool { cacheEntry?.editedByAI == true }
     public var stamp: ChapterContentStamp?
 
     public init(report: ChapterContentReport, loadedFromCache: Bool, stamp: ChapterContentStamp? = nil) {
@@ -644,18 +647,76 @@ public actor ChapterContentCoordinator {
         try await cache.retainForOffline(page, in: files)
     }
 
-    public func saveEditedContent(book: Book, chapter: BookChapter, title: String?, content: String) async throws {
+    public func saveEditedContent(
+        book: Book,
+        chapter: BookChapter,
+        title: String?,
+        content: String,
+        preservingOriginal original: String? = nil,
+        editedByAI: Bool = false
+    ) async throws {
         let value = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { throw ChapterContentCacheError.invalidEntry }
+        let existing = try? await cache.load(bookURL: book.bookUrl, chapterURL: chapter.url)
         var entry = CachedChapterContent(
             bookURL: book.bookUrl,
             chapterURL: chapter.url,
-            title: title,
+            title: title ?? existing?.title,
             content: content,
+            supplementalContent: existing?.supplementalContent,
+            lyric: existing?.lyric,
             sourceID: book.origin
         )
+        entry.configuration = existing?.configuration
         entry.editedByReader = true
+        entry.editedByAI = editedByAI ? true : existing?.editedByAI
+        if let preserved = existing?.originalContent {
+            entry.originalContent = preserved
+        } else if let existing, existing.editedByReader != true, existing.content != content {
+            entry.originalContent = existing.content
+        } else if let original, !original.isEmpty, original != content {
+            entry.originalContent = original
+        }
         try await cache.save(entry)
+    }
+
+    public func cachedEditedOverride(book: Book, chapter: BookChapter) async -> CoordinatedChapterContent? {
+        guard let cached = try? await cache.load(bookURL: book.bookUrl, chapterURL: chapter.url),
+              cached.editedByReader == true,
+              cached.sourceID == nil || cached.sourceID == book.origin else {
+            return nil
+        }
+        var result = CoordinatedChapterContent(
+            report: .init(title: cached.title, content: cached.content),
+            loadedFromCache: true
+        )
+        result.cacheEntry = cached
+        return result
+    }
+
+    /// Restores the pre-edit original chapter content when available.
+    /// Returns the restored cache entry for online chapters with a preserved snapshot,
+    /// or `nil` after deleting the override (local books fall back to disk; online books refetch).
+    @discardableResult
+    public func restoreOriginalContent(book: Book, chapter: BookChapter) async throws -> CachedChapterContent? {
+        guard let existing = try await cache.load(bookURL: book.bookUrl, chapterURL: chapter.url) else {
+            return nil
+        }
+        if book.origin == "local" {
+            try await cache.remove(bookURL: book.bookUrl, chapterURL: chapter.url)
+            return nil
+        }
+        if let original = existing.originalContent, !original.isEmpty {
+            var restored = existing
+            restored.content = original
+            restored.originalContent = nil
+            restored.editedByReader = nil
+            restored.editedByAI = nil
+            try await cache.save(restored)
+            return restored
+        }
+        try await cache.remove(bookURL: book.bookUrl, chapterURL: chapter.url)
+        return nil
     }
 
     @discardableResult

@@ -46,6 +46,12 @@ struct OtherSettingsView: View {
             }
             Section("网络与存储") {
                 NavigationLink {
+                    AISettingsView()
+                } label: { Label("AI 净化设置", systemImage: "sparkles") }
+                NavigationLink {
+                    LocalServerView()
+                } label: { Label("MCP 与局域网服务", systemImage: "antenna.radiowaves.left.and.right") }
+                NavigationLink {
                     NetworkSettingsView()
                 } label: { Label("网络与缓存设置", systemImage: "network") }
                 NavigationLink {

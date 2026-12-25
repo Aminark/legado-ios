@@ -68,6 +68,7 @@ struct FileManagementView: View {
     @State private var query = ""
     @State private var sortBySize = false
     @State private var importsFile = false
+    @State private var pendingImportReview: [LocalBookImportFile] = []
     @State private var confirmsPartialExport = false
     @State private var selecting = false
     @State private var selection = Set<URL>()
@@ -126,7 +127,7 @@ struct FileManagementView: View {
                     Button("完成") { selecting = false; selection.removeAll() }
                 } else {
                     Menu {
-                        Button("导入 TXT / EPUB", systemImage: "square.and.arrow.down") { importsFile = true }
+                        Button("导入本地书 / 漫画", systemImage: "square.and.arrow.down") { importsFile = true }
                         if tab == 0 {
                             Button("选择文件", systemImage: "checkmark.circle") { selecting = true }
                                 .disabled(displayedFiles.isEmpty)
@@ -164,9 +165,27 @@ struct FileManagementView: View {
     private var importAndRenameView: some View {
         fileList
         .readingLocalBookFileImporter(isPresented: $importsFile) { files in
-            Task { await model.importFiles(files, library: library) }
+            if files.count >= 2 && files.allSatisfy({ LocalBookService.isComicArchive($0.url) }) {
+                pendingImportReview = files
+            } else {
+                Task { await model.importFiles(files, library: library) }
+            }
         } onError: { error in
             model.errorMessage = error.localizedDescription
+        }
+        .sheet(isPresented: Binding(
+            get: { !pendingImportReview.isEmpty },
+            set: { if !$0 { pendingImportReview = [] } }
+        )) {
+            LocalBookImportReviewView(files: pendingImportReview) {
+                pendingImportReview = []
+                if let err = library.errorMessage {
+                    model.errorMessage = err
+                    library.clearError()
+                }
+                Task { await model.reload(library) }
+            }
+            .environmentObject(library)
         }
         .readingTextInputAlert(
             "重命名文件",
@@ -242,8 +261,8 @@ struct FileManagementView: View {
         }
         Section("文件") {
             if displayedFiles.isEmpty {
-                ReadingUnavailableView(query.isEmpty ? "还没有本地文件" : "没有匹配的文件", systemImage: "doc.text", description: Text("可从系统“文件”导入 TXT 或 EPUB，文件会复制到应用中。"))
-                Button("导入 TXT / EPUB", systemImage: "plus") { importsFile = true }
+                ReadingUnavailableView(query.isEmpty ? "还没有本地文件" : "没有匹配的文件", systemImage: "doc.text", description: Text("可从系统“文件”导入 TXT、EPUB 或 CBZ / ZIP 漫画包，文件会复制到应用中。"))
+                Button("导入本地书 / 漫画", systemImage: "plus") { importsFile = true }
                     .foregroundStyle(ReadingTheme.accent)
             }
             ForEach(displayedFiles) { file in

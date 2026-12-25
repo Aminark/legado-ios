@@ -190,6 +190,17 @@
 		E91000000000000000000007 /* BackupStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E92000000000000000000007 /* BackupStorage.swift */; };
 		D81000000000000000000008 /* WebDAVBackupModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000008 /* WebDAVBackupModel.swift */; };
 		D81000000000000000000009 /* WebDAVBackupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82000000000000000000009 /* WebDAVBackupView.swift */; };
+		AF1000000000000000000001 /* AIConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000001 /* AIConfiguration.swift */; };
+		AF1000000000000000000002 /* AIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000002 /* AIClient.swift */; };
+		AF1000000000000000000003 /* AIPurifyService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000003 /* AIPurifyService.swift */; };
+		AF1000000000000000000004 /* AISettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000004 /* AISettingsView.swift */; };
+		AF1000000000000000000005 /* ReaderAIPurifySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000005 /* ReaderAIPurifySheet.swift */; };
+		AF1000000000000000000006 /* ComicArchiveBook.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000006 /* ComicArchiveBook.swift */; };
+		AF1000000000000000000007 /* LocalServerConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000007 /* LocalServerConfiguration.swift */; };
+		AF1000000000000000000008 /* LocalHTTPServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000008 /* LocalHTTPServer.swift */; };
+		AF1000000000000000000009 /* MCPHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2000000000000000000009 /* MCPHandler.swift */; };
+		AF100000000000000000000A /* LocalAPIRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF200000000000000000000A /* LocalAPIRouter.swift */; };
+		AF100000000000000000000B /* LocalServerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF200000000000000000000B /* LocalServerView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -374,6 +385,17 @@
 		E92000000000000000000007 /* BackupStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupStorage.swift; sourceTree = "<group>"; };
 		D82000000000000000000008 /* WebDAVBackupModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVBackupModel.swift; sourceTree = "<group>"; };
 		D82000000000000000000009 /* WebDAVBackupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVBackupView.swift; sourceTree = "<group>"; };
+		AF2000000000000000000001 /* AIConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConfiguration.swift; sourceTree = "<group>"; };
+		AF2000000000000000000002 /* AIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIClient.swift; sourceTree = "<group>"; };
+		AF2000000000000000000003 /* AIPurifyService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIPurifyService.swift; sourceTree = "<group>"; };
+		AF2000000000000000000004 /* AISettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AISettingsView.swift; sourceTree = "<group>"; };
+		AF2000000000000000000005 /* ReaderAIPurifySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAIPurifySheet.swift; sourceTree = "<group>"; };
+		AF2000000000000000000006 /* ComicArchiveBook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComicArchiveBook.swift; sourceTree = "<group>"; };
+		AF2000000000000000000007 /* LocalServerConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalServerConfiguration.swift; sourceTree = "<group>"; };
+		AF2000000000000000000008 /* LocalHTTPServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHTTPServer.swift; sourceTree = "<group>"; };
+		AF2000000000000000000009 /* MCPHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPHandler.swift; sourceTree = "<group>"; };
+		AF200000000000000000000A /* LocalAPIRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAPIRouter.swift; sourceTree = "<group>"; };
+		AF200000000000000000000B /* LocalServerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalServerView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -494,6 +516,7 @@
 				A2000000000000000000002A /* ReaderTextView.swift */,
 				D92000000000000000000007 /* ReaderTextSelection.swift */,
 				D92000000000000000000008 /* ReaderSelectionUI.swift */,
+				AF2000000000000000000005 /* ReaderAIPurifySheet.swift */,
 				BA2000000000000000000071 /* ReaderPageTurn.swift */,
 				B20000000000000000000029 /* ReaderScrollView.swift */,
 				A20000000000000000000029 /* ReaderSpeechController.swift */,
@@ -575,6 +598,8 @@
 				C3000000000000000000000C /* RSS */,
 				C3000000000000000000000D /* TTS */,
 				C3000000000000000000000E /* Sync */,
+				AF3000000000000000000001 /* AI */,
+				AF3000000000000000000002 /* Server */,
 			);
 			path = Sources/LegadoCore;
 			sourceTree = "<group>";
@@ -709,6 +734,7 @@
 				F21000000000000000000002 /* LocalFileService.swift */,
 				C20000000000000000000018 /* LocalBookService.swift */,
 				EB2000000000000000000001 /* EPUBBook.swift */,
+				AF2000000000000000000006 /* ComicArchiveBook.swift */,
 			);
 			path = LocalBook;
 			sourceTree = "<group>";
@@ -731,6 +757,27 @@
 				E92000000000000000000007 /* BackupStorage.swift */,
 			);
 			path = Sync;
+			sourceTree = "<group>";
+		};
+		AF3000000000000000000001 /* AI */ = {
+			isa = PBXGroup;
+			children = (
+				AF2000000000000000000001 /* AIConfiguration.swift */,
+				AF2000000000000000000002 /* AIClient.swift */,
+				AF2000000000000000000003 /* AIPurifyService.swift */,
+			);
+			path = AI;
+			sourceTree = "<group>";
+		};
+		AF3000000000000000000002 /* Server */ = {
+			isa = PBXGroup;
+			children = (
+				AF2000000000000000000007 /* LocalServerConfiguration.swift */,
+				AF2000000000000000000008 /* LocalHTTPServer.swift */,
+				AF2000000000000000000009 /* MCPHandler.swift */,
+				AF200000000000000000000A /* LocalAPIRouter.swift */,
+			);
+			path = Server;
 			sourceTree = "<group>";
 		};
 		A30000000000000000000009 /* RSS Feature */ = {
@@ -771,6 +818,8 @@
 			isa = PBXGroup;
 			children = (
 				E20000000000000000000004 /* OtherSettingsView.swift */,
+				AF2000000000000000000004 /* AISettingsView.swift */,
+				AF200000000000000000000B /* LocalServerView.swift */,
 				B3B2125A2F9CCF18E7463BEB /* LibraryTransferViews.swift */,
 				EE84C9A84D096360A9A657E8 /* LocalBackupView.swift */,
 				D82000000000000000000008 /* WebDAVBackupModel.swift */,
@@ -935,6 +984,17 @@
 				910000000000000000000006 /* AboutView.swift in Sources */,
 				910000000000000000000005 /* DiagnosticLogView.swift in Sources */,
 				910000000000000000000004 /* OtherSettingsView.swift in Sources */,
+				AF1000000000000000000004 /* AISettingsView.swift in Sources */,
+				AF1000000000000000000005 /* ReaderAIPurifySheet.swift in Sources */,
+				AF1000000000000000000001 /* AIConfiguration.swift in Sources */,
+				AF1000000000000000000002 /* AIClient.swift in Sources */,
+				AF1000000000000000000003 /* AIPurifyService.swift in Sources */,
+				AF1000000000000000000006 /* ComicArchiveBook.swift in Sources */,
+				AF1000000000000000000007 /* LocalServerConfiguration.swift in Sources */,
+				AF1000000000000000000008 /* LocalHTTPServer.swift in Sources */,
+				AF1000000000000000000009 /* MCPHandler.swift in Sources */,
+				AF100000000000000000000A /* LocalAPIRouter.swift in Sources */,
+				AF100000000000000000000B /* LocalServerView.swift in Sources */,
 				A33CD8A8E6A3506C76480EC1 /* LibraryTransferViews.swift in Sources */,
 				AD2F1902159E3B91DF586775 /* LocalBackupView.swift in Sources */,
 				D81000000000000000000008 /* WebDAVBackupModel.swift in Sources */,
@@ -1154,12 +1214,12 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "$(LEGADO_CLOUD_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 42;
+				CURRENT_PROJECT_VERSION = 43;
 				DEVELOPMENT_ASSET_PATHS = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.1.27;
+				MARKETING_VERSION = 0.1.28;
 				OTHER_LDFLAGS = "$(inherited) -lsqlite3 -lc++ -framework CoreML";
 				PRODUCT_BUNDLE_IDENTIFIER = com.epiboly.legado;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -1176,11 +1236,11 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "$(LEGADO_CLOUD_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 42;
+				CURRENT_PROJECT_VERSION = 43;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.1.27;
+				MARKETING_VERSION = 0.1.28;
 				OTHER_LDFLAGS = "$(inherited) -lsqlite3 -lc++ -framework CoreML";
 				PRODUCT_BUNDLE_IDENTIFIER = com.epiboly.legado;
 				PRODUCT_NAME = "$(TARGET_NAME)";

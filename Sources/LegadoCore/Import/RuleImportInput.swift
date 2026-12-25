@@ -100,7 +100,7 @@ public enum IncomingURLRoute: Sendable, Equatable {
             switch url.pathExtension.lowercased() {
             case "legadobackup":
                 return .libraryBackup
-            case "epub":
+            case "epub", "cbz", "zip":
                 return .localBook
             case "txt":
                 return isBookSourceTextFile(at: url) ? .bookSource : .localBook

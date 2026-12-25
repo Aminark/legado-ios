@@ -58,7 +58,12 @@ struct LocalBookDetailView: View {
                     Text(book.name).font(.title2.bold())
                     if !book.author.isEmpty { Text(book.author).font(.subheadline).foregroundStyle(.secondary) }
                     HStack {
-                        StatusPill(text: "本地 " + (URL(string: book.bookUrl)?.pathExtension.uppercased() ?? "TXT"), systemImage: "doc.text.fill")
+                        let ext = URL(string: book.bookUrl)?.pathExtension.uppercased() ?? "TXT"
+                        let isComic = ["CBZ", "ZIP"].contains(ext) || book.type == 2
+                        StatusPill(
+                            text: isComic ? "本地漫画 \(ext)" : "本地 \(ext)",
+                            systemImage: isComic ? "photo.on.rectangle.angled" : "doc.text.fill"
+                        )
                         if let charset = book.charset { StatusPill(text: charset, color: ReadingTheme.coral, systemImage: "character") }
                     }
                     Text(book.originName).font(.caption).foregroundStyle(.secondary)

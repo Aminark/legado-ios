@@ -89,6 +89,7 @@ struct LegadoApp: App {
                 }
                 .onChange(of: scenePhase) { phase in
                     if phase == .background { AppDiagnostics.shared.flushBeforeSuspension() }
+                    LocalServerController.shared.handleScenePhase(phase)
                 }
                 .onOpenURL { url in
                     Task {

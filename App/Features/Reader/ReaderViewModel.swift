@@ -208,11 +208,13 @@ struct ReaderChapterInput: Sendable, Equatable {
     let title: String
     let content: String
     let diagnostics: [RuleDiagnostic]
+    let editedByAI: Bool
 
-    init(_ report: ChapterContentReport, chapter: BookChapter) {
+    init(_ report: ChapterContentReport, chapter: BookChapter, editedByAI: Bool = false) {
         title = report.title ?? chapter.title
         content = report.content
         diagnostics = report.diagnostics
+        self.editedByAI = editedByAI
     }
 }
 
@@ -302,7 +304,9 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var changePreviews: [RuleChangePreview] = []
     private var previousChanges: [RuleChangePreview] = []
     private var continuationChanges: [RuleChangePreview] = []
-    private var currentOriginal: ReaderChapterInput?
+    private var currentOriginal: ReaderChapterInput? {
+        didSet { hasAIModifiedContent = currentOriginal?.editedByAI == true }
+    }
     private var previousOriginal: ReaderChapterInput?
     private var continuationOriginal: ReaderChapterInput?
     private(set) var hasImageContent = false
@@ -310,7 +314,8 @@ final class ReaderViewModel: ObservableObject {
 
     private func updateImageBlocks() {
         hasImageContent = false
-        let allowBareURLs = source?.bookSourceType == 2 || source?.ruleContent?.imageStyle?.uppercased() == "FULL"
+        let isComicBook = source?.bookSourceType == 2 || book.type == 2
+        let allowBareURLs = isComicBook || source?.ruleContent?.imageStyle?.uppercased() == "FULL"
         guard allowBareURLs || content.range(of: "<img", options: .caseInsensitive) != nil
                 || content.range(of: "<mip-img", options: .caseInsensitive) != nil
                 || content.contains("://") else {
@@ -324,7 +329,7 @@ final class ReaderViewModel: ObservableObject {
         let hasPictures = imageBlocks.contains { if case .image = $0.content { return true }; return false }
         let hasProse = imageBlocks.contains { if case .text = $0.content { return true }; return false }
         let imageStyle = source?.ruleContent?.imageStyle?.uppercased()
-        let mixedText = source?.bookSourceType != 2 && hasProse && hasPictures &&
+        let mixedText = !isComicBook && hasProse && hasPictures &&
             (imageStyle != "FULL" || ChapterInlineMedia(content, baseURL: baseURL).items.contains(where: \.isCard))
         hasImageContent = hasPictures && !mixedText
     }
@@ -364,6 +369,7 @@ final class ReaderViewModel: ObservableObject {
     }
     @Published private(set) var requestedPosition: Int
     @Published private(set) var loadedFromCache = false
+    @Published private(set) var hasAIModifiedContent = false
     @Published private(set) var hasLoadedCurrentChapter = false {
         didSet {
             // A retry or a new visible scroll chapter can replace the content
@@ -659,6 +665,9 @@ final class ReaderViewModel: ObservableObject {
     var hasPreviousWindow: Bool { previousLoadedIndex != nil }
     var hasContinuationWindow: Bool { continuationLoadedIndex != nil }
     var canEditContent: Bool { source != nil }
+    var canAIRefineContent: Bool {
+        !isAudioBook && !hasImageContent && hasLoadedCurrentChapter && !content.isEmpty && currentChapter?.isVolume != true
+    }
     var editableContent: String { chineseConverterMode == .off ? content : currentOriginal?.content ?? content }
     var usesReplaceRules: Bool { book.readConfig?.useReplaceRule ?? true }
     var usesParagraphResegmentation: Bool { book.readConfig?.reSegment ?? false }
@@ -809,7 +818,8 @@ final class ReaderViewModel: ObservableObject {
         guard let cached = await contentCoordinator.cachedContent(book: book, chapter: chapter, source: source),
               generation == chapterLoadGeneration, !Task.isCancelled else { return }
         let rulesAtOpen = readingRules
-        let processed = await Self.process(cached.report, book: book, chapter: chapter, rules: rulesAtOpen, mode: chineseConverterMode)
+        let processed = await Self.process(cached.report, book: book, chapter: chapter, rules: rulesAtOpen,
+                                           mode: chineseConverterMode, editedByAI: cached.isEditedByAI)
         guard !Task.isCancelled, generation == chapterLoadGeneration, rulesAtOpen == readingRules,
               let stamp = cached.stamp, chapterCache.isCurrent(stamp) else { return }
         display(processed, cached: true)
@@ -946,6 +956,7 @@ final class ReaderViewModel: ObservableObject {
         let report: ChapterContentReport
         let fromCache: Bool
         var stamp: ChapterContentStamp?
+        var editedByAI = false
         if sourceCacheNeedsInvalidation {
             await contentCoordinator.invalidate(bookURL: book.bookUrl)
             guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
@@ -981,20 +992,28 @@ final class ReaderViewModel: ObservableObject {
             fromCache = result.loadedFromCache
             stamp = result.stamp
             report = result.report
+            editedByAI = result.isEditedByAI
         } else {
-            fromCache = false
-            do {
-                report = try await Task.detached { [localService, book, chapter] in
-                    try localService.loadContent(book: book, chapter: chapter)
-                }.value
-            } catch {
-                report = .init(diagnostics: [
-                    .init(severity: .error, code: "local.read", message: error.localizedDescription, rule: book.bookUrl)
-                ])
+            if !forceRefresh, let override = await contentCoordinator.cachedEditedOverride(book: book, chapter: chapter) {
+                fromCache = true
+                report = override.report
+                editedByAI = override.isEditedByAI
+            } else {
+                fromCache = false
+                do {
+                    report = try await Task.detached { [localService, book, chapter] in
+                        try localService.loadContent(book: book, chapter: chapter)
+                    }.value
+                } catch {
+                    report = .init(diagnostics: [
+                        .init(severity: .error, code: "local.read", message: error.localizedDescription, rule: book.bookUrl)
+                    ])
+                }
             }
         }
         guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
-        let processed = await Self.process(report, book: book, chapter: chapter, rules: readingRules, mode: chineseConverterMode)
+        let processed = await Self.process(report, book: book, chapter: chapter, rules: readingRules,
+                                           mode: chineseConverterMode, editedByAI: editedByAI)
         guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
         display(processed, cached: fromCache)
         if let stamp, report.diagnostics.isEmpty { rememberPrepared(processed, chapter: chapter, stamp: stamp) }
@@ -1004,8 +1023,9 @@ final class ReaderViewModel: ObservableObject {
     }
 
     private nonisolated static func process(_ report: ChapterContentReport, book: Book, chapter: BookChapter,
-                                            rules: [ReplaceRule], mode: ChineseConverterMode) async -> ProcessedChapter {
-        ProcessedChapter(.init(report, chapter: chapter), book: book, chapter: chapter, rules: rules, mode: mode)
+                                            rules: [ReplaceRule], mode: ChineseConverterMode,
+                                            editedByAI: Bool = false) async -> ProcessedChapter {
+        ProcessedChapter(.init(report, chapter: chapter, editedByAI: editedByAI), book: book, chapter: chapter, rules: rules, mode: mode)
     }
 
     func prepareAdjacentWindows() {
@@ -1075,6 +1095,7 @@ final class ReaderViewModel: ObservableObject {
         }
         let report: ChapterContentReport
         var stamp: ChapterContentStamp?
+        var editedByAI = false
         if let demoChapterContent {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-uiScrollRegression") {
@@ -1087,6 +1108,10 @@ final class ReaderViewModel: ObservableObject {
             let result = await upcomingContent(for: job, source: source, priority: .userInitiated, forceRefresh: forceRefresh)
             report = result.report
             stamp = result.stamp
+            editedByAI = result.isEditedByAI
+        } else if !forceRefresh, let override = await contentCoordinator.cachedEditedOverride(book: book, chapter: chapter) {
+            report = override.report
+            editedByAI = override.isEditedByAI
         } else {
             do {
                 report = try await Task.detached { [localService, book, chapter] in
@@ -1097,7 +1122,7 @@ final class ReaderViewModel: ObservableObject {
             }
         }
         let processed = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : [],
-                                           mode: chineseConverterMode)
+                                           mode: chineseConverterMode, editedByAI: editedByAI)
         let body = processed.body
         let error = (report.diagnostics + body.diagnostics).first(where: { $0.severity == .error })?.message
             ?? (body.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && source != nil && !chapter.isVolume
@@ -1138,6 +1163,59 @@ final class ReaderViewModel: ObservableObject {
             scrollChapters[slot] = .init(id: currentIndex, title: title, content: content,
                                          hasComments: commentsTarget(at: currentIndex) != nil,
                                          changes: changePreviews, original: currentOriginal)
+        }
+    }
+
+    func saveAIRewrittenContent(_ value: String, for chapter: BookChapter) async throws {
+        guard let current = currentChapter, current.id == chapter.id, !isAudioBook, !hasImageContent, !isLoading else {
+            throw ChapterEditError.chapterChanged
+        }
+        let generation = chapterLoadGeneration
+        preparedChapters.removeValue(forKey: chapter)
+        let originalTitle = currentOriginal?.title ?? chapter.title
+        let originalSnapshot = currentOriginal?.content ?? editableContent
+        try await contentCoordinator.saveEditedContent(
+            book: book,
+            chapter: chapter,
+            title: originalTitle,
+            content: value,
+            preservingOriginal: originalSnapshot,
+            editedByAI: true
+        )
+        guard generation == chapterLoadGeneration, currentChapter?.id == chapter.id else { return }
+        resetChapterLookup()
+        let input = ReaderChapterInput(.init(title: originalTitle, content: value), chapter: chapter, editedByAI: true)
+        display(ProcessedChapter(input, book: book, chapter: chapter, rules: [], mode: chineseConverterMode), cached: true)
+        if let slot = scrollChapters.firstIndex(where: { $0.id == currentIndex }) {
+            scrollChapters[slot] = .init(id: currentIndex, title: title, content: content,
+                                         hasComments: commentsTarget(at: currentIndex) != nil,
+                                         changes: changePreviews, original: currentOriginal)
+        }
+    }
+
+    func restoreOriginalChapterContent(for chapter: BookChapter, rules: [ReplaceRule]) async throws {
+        guard let current = currentChapter, current.id == chapter.id, !isLoading else {
+            throw ChapterEditError.chapterChanged
+        }
+        let generation = chapterLoadGeneration
+        preparedChapters.removeValue(forKey: chapter)
+        let restored = try await contentCoordinator.restoreOriginalContent(book: book, chapter: chapter)
+        guard generation == chapterLoadGeneration, currentChapter?.id == chapter.id else { return }
+        resetChapterLookup()
+        if let restored {
+            let report = ChapterContentReport(title: restored.title, content: restored.content,
+                                              supplementalContent: restored.supplementalContent, lyric: restored.lyric)
+            let processed = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : [],
+                                               mode: chineseConverterMode, editedByAI: false)
+            guard generation == chapterLoadGeneration, currentChapter?.id == chapter.id else { return }
+            display(processed, cached: true)
+            if let slot = scrollChapters.firstIndex(where: { $0.id == currentIndex }) {
+                scrollChapters[slot] = .init(id: currentIndex, title: title, content: content,
+                                             hasComments: commentsTarget(at: currentIndex) != nil,
+                                             changes: changePreviews, original: currentOriginal)
+            }
+        } else {
+            await load(rules: rules, forceRefresh: true)
         }
     }
 
@@ -1303,6 +1381,7 @@ final class ReaderViewModel: ObservableObject {
             requestedPosition = min(requestedPosition, max(0, prepared.text.body.content.utf16.count - 1))
             display(prepared.text, cached: true)
         } else {
+            currentOriginal = nil
             title = directory.rows[index].title
             content = ""
             diagnostics = []

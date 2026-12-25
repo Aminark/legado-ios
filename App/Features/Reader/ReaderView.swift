@@ -38,7 +38,7 @@ struct ReaderView: View {
     @State private var castEdit: (offset: Int, resume: Bool, generation: Int)?
     private enum ReaderSheet: String, Identifiable {
         case cast
-        case bookmarks, autoRead, appearance, search, settings, clickActions, editor, purification, cloudProgress
+        case bookmarks, autoRead, appearance, search, settings, clickActions, editor, purification, aiPurify, cloudProgress
         var id: Self { self }
     }
 
@@ -427,6 +427,7 @@ struct ReaderView: View {
         case .appearance: styleControls
         case .cloudProgress: cloudProgressSheet
         case .purification: purificationSheet
+        case .aiPurify: aiPurifySheet
         case .search: contentSearchSheet
         case .settings: readerSettings
         case .cast:
@@ -1309,13 +1310,31 @@ struct ReaderView: View {
                 deleteHighlight(selection)
             }
         case .purify:
-            ReaderQuickPurifySheet(selectedText: selection.text, book: book) {
-                stopSpeechForContentChange()
-                let enabling = !model.usesReplaceRules
-                model.replaceReadingRules(replaceRules.rules, at: readerPosition, enableForBook: true)
-                if enabling { saveReaderSetting(model.book) { $0.useReplaceRule = true } }
-                selectionNotice = "净化规则已保存"
-            }
+            let targetChapter = model.chapters.indices.contains(selection.chapterIndex)
+                ? model.chapters[selection.chapterIndex]
+                : model.currentChapter
+            let canRewrite = targetChapter?.id == model.currentChapter?.id && model.canAIRefineContent
+            ReaderQuickPurifySheet(
+                selectedText: selection.text,
+                book: book,
+                chapter: targetChapter,
+                chapterContent: canRewrite ? model.content : "",
+                selectionRange: canRewrite ? selection.range : nil,
+                onSaved: {
+                    stopSpeechForContentChange()
+                    let enabling = !model.usesReplaceRules
+                    model.replaceReadingRules(replaceRules.rules, at: readerPosition, enableForBook: true)
+                    if enabling { saveReaderSetting(model.book) { $0.useReplaceRule = true } }
+                    selectionNotice = "净化规则已保存"
+                },
+                onRewriteApplied: canRewrite ? { rewritten in
+                    guard let chapter = targetChapter else { return }
+                    stopSpeechForContentChange()
+                    try await model.saveAIRewrittenContent(rewritten, for: chapter)
+                    readerPosition = min(readerPosition, model.content.utf16.count)
+                    selectionNotice = "已应用 AI 改写"
+                } : nil
+            )
         case .quote:
             let chapter = model.visibleScrollChapters.first { $0.id == selection.chapterIndex }
             ReaderQuoteCardSheet(selection: selection, book: book, chapterName: chapter?.title ?? model.title)
@@ -1767,6 +1786,13 @@ struct ReaderView: View {
             Button("本章净化", systemImage: "wand.and.stars") {
                 showsReaderMenu = false
                 activeSheet = .purification
+            }
+            if !model.hasImageContent {
+                Button("AI 净化与改写", systemImage: "sparkles") {
+                    showsReaderMenu = false
+                    activeSheet = .aiPurify
+                }
+                .disabled(!model.canAIRefineContent)
             }
             Button("搜索正文", systemImage: "magnifyingglass") {
                 showsReaderMenu = false
@@ -3816,9 +3842,60 @@ struct ReaderView: View {
         }
     }
 
+    @ViewBuilder
+    private var aiPurifySheet: some View {
+        if let chapter = model.currentChapter {
+            ReaderAIPurifySheet(
+                book: book,
+                chapter: chapter,
+                chapterContent: model.editableContent,
+                hasAIModifiedContent: model.hasAIModifiedContent,
+                onRuleSaved: {
+                    stopSpeechForContentChange()
+                    let enabling = !model.usesReplaceRules
+                    model.replaceReadingRules(replaceRules.rules, at: readerPosition, enableForBook: true)
+                    if enabling { saveReaderSetting(model.book) { $0.useReplaceRule = true } }
+                },
+                onApplyRewrite: { rewritten in
+                    stopSpeechForContentChange()
+                    try await model.saveAIRewrittenContent(rewritten, for: chapter)
+                    readerPosition = min(readerPosition, model.content.utf16.count)
+                    selectionNotice = "已应用 AI 改写"
+                },
+                onRestoreOriginal: {
+                    stopSpeechForContentChange()
+                    try await model.restoreOriginalChapterContent(for: chapter, rules: replaceRules.rules)
+                    readerPosition = min(readerPosition, model.content.utf16.count)
+                    selectionNotice = "已恢复本章原文"
+                }
+            )
+        }
+    }
+
     private var purificationSheet: some View {
         ReadingNavigationStack {
             List {
+                if model.canAIRefineContent {
+                    Section("AI 净化与改写") {
+                        Button {
+                            pendingSheetTransition = .sheet(.aiPurify)
+                            activeSheet = nil
+                        } label: {
+                            Label("打开 AI 净化与改写", systemImage: "sparkles")
+                        }
+                        if model.hasAIModifiedContent, let chapter = model.currentChapter {
+                            Button("恢复本章原文", role: .destructive) {
+                                stopSpeechForContentChange()
+                                Task {
+                                    try? await model.restoreOriginalChapterContent(for: chapter, rules: replaceRules.rules)
+                                    readerPosition = min(readerPosition, model.content.utf16.count)
+                                    selectionNotice = "已恢复本章原文"
+                                    activeSheet = nil
+                                }
+                            }
+                        }
+                    }
+                }
                 let changePreviews = model.changePreviews
                 if !model.hasLoadedCurrentChapter { ProgressView("正在读取章节") }
                 else if changePreviews.isEmpty { Text(model.usesReplaceRules ? "本章没有规则改动文字" : "本书尚未开启净化") }

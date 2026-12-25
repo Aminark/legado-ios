@@ -312,7 +312,7 @@ final class BookLibraryModel: ObservableObject {
                           for: book.bookUrl,
                           supportDirectory: localDirectory.deletingLastPathComponent()
                       ),
-                      url.isFileURL, url.pathExtension.lowercased() == "epub" else { continue }
+                      url.isFileURL, ["epub", "cbz", "zip"].contains(url.pathExtension.lowercased()) else { continue }
                 if let cover = try? await Task.detached(priority: .utility, operation: { [localService] in
                     try localService.loadCover(at: url)
                 }).value {
@@ -1019,6 +1019,40 @@ final class BookLibraryModel: ObservableObject {
             }
         }
         errorMessage = failures.isEmpty ? nil : failures.joined(separator: "\n")
+    }
+
+    func importMergedComicArchives(_ files: [LocalBookImportFile], seriesName: String) async {
+        defer { withExtendedLifetime(files) {} }
+        guard await ensureShelfLoaded() else { return }
+        let urls = files.map(\.url).filter { LocalBookService.isComicArchive($0) }
+        guard !urls.isEmpty else {
+            errorMessage = ComicArchiveError.noImages.localizedDescription
+            return
+        }
+        await waitForSourceSwitch()
+        let directory = localDirectory
+        let reserved = localBookFilenames
+        do {
+            let mergedURL = try await Task.detached(priority: .userInitiated) {
+                try ComicArchiveBook.mergeArchives(
+                    at: urls,
+                    seriesName: seriesName,
+                    into: directory,
+                    reserving: reserved
+                )
+            }.value
+            do {
+                try await addLocalFile(at: mergedURL)
+                errorMessage = nil
+            } catch {
+                if let staged = try? await localFiles.stageRemoval(mergedURL) {
+                    try? await localFiles.finishRemoval(staged)
+                }
+                throw error
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func managedLocalBook(matching url: URL) -> Book? {

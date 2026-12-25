@@ -986,39 +986,93 @@ private struct BookGroupSelectView: View {
     }
 }
 
-private struct LocalBookImportReviewView: View {
+struct LocalBookImportReviewView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var library: BookLibraryModel
     let files: [LocalBookImportFile]
     let onFinish: () -> Void
     @State private var selectedPaths: Set<String>
+    @State private var mergeComicArchives = false
+    @State private var mergedSeriesName: String
     @State private var isImporting = false
 
     private var urls: [URL] { files.map(\.url) }
+    private var selectedFiles: [LocalBookImportFile] {
+        files.filter { selectedPaths.contains($0.url.path) }
+    }
+    private var canMergeComics: Bool {
+        selectedFiles.count >= 2 && selectedFiles.allSatisfy { LocalBookService.isComicArchive($0.url) }
+    }
 
     init(files: [LocalBookImportFile], onFinish: @escaping () -> Void) {
         self.files = files
         self.onFinish = onFinish
         _selectedPaths = State(initialValue: Set(files.map { $0.url.path }))
+        let firstStem = files
+            .map { $0.url.deletingPathExtension().lastPathComponent }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .first ?? "本地漫画"
+        _mergedSeriesName = State(initialValue: Self.suggestedSeriesName(from: files.map(\.url), fallback: firstStem))
     }
 
     var body: some View {
         ReadingNavigationStack {
-            List(urls, id: \.path) { url in
-                Button {
-                    if !selectedPaths.insert(url.path).inserted { selectedPaths.remove(url.path) }
-                } label: {
-                    HStack {
-                        Image(systemName: selectedPaths.contains(url.path) ? "checkmark.square.fill" : "square")
-                            .foregroundStyle(selectedPaths.contains(url.path) ? ReadingTheme.accent : .secondary)
-                        VStack(alignment: .leading) {
-                            Text(url.deletingPathExtension().lastPathComponent).foregroundStyle(.primary)
-                            Text(url.lastPathComponent).font(.caption).foregroundStyle(.secondary)
+            List {
+                if canMergeComics {
+                    Section {
+                        Picker("漫画导入方式", selection: $mergeComicArchives) {
+                            Text("各自成书（\(selectedFiles.count) 本）").tag(false)
+                            Text("合并为一部漫画").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(isImporting)
+                        if mergeComicArchives {
+                            TextField("漫画书名", text: $mergedSeriesName)
+                                .accessibilityLabel("合并漫画书名")
+                        }
+                    } header: {
+                        Text("批量漫画选项")
+                    } footer: {
+                        Text(mergeComicArchives
+                             ? "按文件名自然排序将所选 CBZ / ZIP 合并为一部漫画的连续章节。"
+                             : "每个 CBZ / ZIP 压缩包单独作为一本书加入书架，包内子目录会自动分章。")
+                    }
+                }
+
+                Section("待导入文件（\(selectedPaths.count)/\(urls.count)）") {
+                    ForEach(urls, id: \.path) { url in
+                        Button {
+                            if !selectedPaths.insert(url.path).inserted { selectedPaths.remove(url.path) }
+                        } label: {
+                            HStack {
+                                Image(systemName: selectedPaths.contains(url.path) ? "checkmark.square.fill" : "square")
+                                    .foregroundStyle(selectedPaths.contains(url.path) ? ReadingTheme.accent : .secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(url.deletingPathExtension().lastPathComponent).foregroundStyle(.primary)
+                                    Text(url.lastPathComponent).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if LocalBookService.isComicArchive(url) {
+                                    Text("漫画")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(ReadingTheme.coral.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(ReadingTheme.coral)
+                                }
+                            }
                         }
                     }
                 }
             }
-            .overlay { if isImporting { ProgressView("正在导入…") } }
+            .readingScrollDismissesKeyboard()
+            .overlay {
+                if isImporting {
+                    ProgressView(mergeComicArchives && canMergeComics ? "正在合并并导入漫画…" : "正在导入…")
+                        .padding()
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
             .navigationTitle("导入本地书")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1035,9 +1089,15 @@ private struct LocalBookImportReviewView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("导入") {
                         isImporting = true
-                        let selected = files.filter { selectedPaths.contains($0.url.path) }
+                        let selected = selectedFiles
+                        let shouldMerge = mergeComicArchives && canMergeComics
+                        let seriesTitle = mergedSeriesName
                         Task {
-                            await library.importPickedLocalFiles(selected)
+                            if shouldMerge {
+                                await library.importMergedComicArchives(selected, seriesName: seriesTitle)
+                            } else {
+                                await library.importPickedLocalFiles(selected)
+                            }
                             finish()
                         }
                     }
@@ -1051,6 +1111,16 @@ private struct LocalBookImportReviewView: View {
     private func finish() {
         onFinish()
         dismiss()
+    }
+
+    private static func suggestedSeriesName(from urls: [URL], fallback: String) -> String {
+        let stems = urls.map { $0.deletingPathExtension().lastPathComponent }
+        guard stems.count >= 2, var prefix = stems.first else { return fallback }
+        for stem in stems.dropFirst() {
+            prefix = String(prefix.commonPrefix(with: stem))
+        }
+        let trimmed = prefix.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_·.第卷话章([{【")))
+        return trimmed.count >= 2 ? trimmed : fallback
     }
 }
 
@@ -1844,6 +1914,8 @@ private struct SettingsView: View {
             settingLink("书源管理", icon: "globe") { SourceManagementView() }
             settingLink("规则订阅", icon: "link") { RuleSubscriptionView() }
             settingLink("替换净化", icon: "text.badge.checkmark") { ReplaceRuleManagementView() }
+            settingLink("AI 净化设置", icon: "sparkles") { AISettingsView() }
+            settingLink("MCP 与局域网服务", icon: "antenna.radiowaves.left.and.right") { LocalServerView() }
             settingLink("TXT 目录规则", icon: "list.bullet.rectangle", showsSeparator: false) {
                 TxtTocRuleManagementView()
             }
