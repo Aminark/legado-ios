@@ -166,6 +166,7 @@ public struct PreparedRequest: Sendable {
 
 public struct LegadoURLBuilder: Sendable {
     public static let defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    private static let optionsSeparatorRegex = try? NSRegularExpression(pattern: #",\s*(?=\{)"#)
 
     var rssVariableStore: RSSVariableStore
 
@@ -186,7 +187,7 @@ public struct LegadoURLBuilder: Sendable {
             }
             return raw
         }
-        guard let pattern = try? NSRegularExpression(pattern: #",\s*(?=\{)"#),
+        guard let pattern = Self.optionsSeparatorRegex,
               let match = pattern.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
               let range = Range(match.range, in: value) else {
             return resolveAddress(value)

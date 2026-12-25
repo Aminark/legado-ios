@@ -45,9 +45,20 @@ public struct RulePlan: Codable, Hashable, Sendable {
 }
 
 public struct RuleExpressionParser: Sendable {
+    private struct CacheKey: Hashable, Sendable {
+        let source: String
+        let inputLooksLikeJSON: Bool
+    }
+
+    private static let planCache = BoundedLRUCache<CacheKey, RulePlan>(capacity: 512)
+
     public init() {}
 
     public func parse(_ source: String, inputLooksLikeJSON: Bool = false) throws -> RulePlan {
+        let key = CacheKey(source: source, inputLooksLikeJSON: inputLooksLikeJSON)
+        if let cached = Self.planCache.value(forKey: key) {
+            return cached
+        }
         let normalized = source.trimmingCharacters(in: .newlines)
         guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RuleEngineError.malformedRule(rule: source, detail: "规则不能为空")
@@ -58,7 +69,9 @@ public struct RuleExpressionParser: Sendable {
         let split = try splitAtTopLevel(String(normalized[..<replacementStart]))
         let suffix = String(normalized[replacementStart...])
         let branches = try split.parts.map { try parseBranch($0 + suffix, inputLooksLikeJSON: inputLooksLikeJSON) }
-        return .init(source: source, combination: split.combination, branches: branches)
+        let plan = RulePlan(source: source, combination: split.combination, branches: branches)
+        Self.planCache.insert(plan, forKey: key)
+        return plan
     }
 
     private func parseBranch(_ source: String, inputLooksLikeJSON: Bool) throws -> RuleBranch {

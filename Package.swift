@@ -49,6 +49,7 @@ let package = Package(
                 "Reader/ReaderAppearance.swift", "Reader/ReaderSpeechController.swift", "Reader/OfflineSpeechSynthesizer.swift", "Reader/EdgeSpeechSynthesizer.swift", "Reader/ReaderSupport.swift",
                 "Reader/ReaderInlineMedia.swift", "Reader/ReaderVolumeInput.swift", "Reader/ReaderHardwareInput.swift",
                 "Reader/ReaderAudioController.swift", "Reader/ReaderAudioView.swift",
+                "Reader/ListeningSessionManager.swift",
                 "Reader/ReaderTextSelection.swift", "Reader/ReaderSelectionUI.swift", "Reader/ReaderAIPurifySheet.swift",
                 "Sources/SourceCredentialsForm.swift", "Sources/SourceInteractionSession.swift",
                 "Reader/ReaderComicView.swift", "Reader/EPUBReaderView.swift", "Reader/EPUBIllustrationsView.swift", "Reader/ReaderTextView.swift", "Reader/ReaderPageTurn.swift", "Reader/ReaderScrollView.swift", "Reader/ReaderView.swift", "Reader/ReaderPresentationStages.swift"
@@ -59,7 +60,7 @@ let package = Package(
                 "Rules/RuleSubscriptionModel.swift",
                 "Sources/SourceLibraryModel.swift", "Rules/ReplaceRuleLibraryModel.swift", "Search/SearchViewModel.swift",
                 "Books/BookLibraryModel.swift", "Books/BookDetailViewModel.swift",
-                "Books/BookshelfReadViewModel.swift", "Reader/ReaderViewModel.swift"
+                "Books/BookshelfReadViewModel.swift", "Reader/ReaderViewModel.swift", "Reader/ListeningFollowPolicy.swift"
             ]
         ),
         .testTarget(

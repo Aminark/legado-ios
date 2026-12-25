@@ -155,22 +155,30 @@ public actor HttpTTSService {
         }
     }
 
-    private func prepare(_ segment: Segment) throws -> PreparedRequest {
+    private func prepare(_ segment: Segment) async throws -> PreparedRequest {
         try Task.checkCancellation()
         let source = segment.engine.bookSourceAdapter
-        var context = URLTemplateContext(key: segment.text, variables: segment.variables, source: source)
+        let builder = self.urlBuilder
+        let cancellation = RuleExecutionCancellation()
+        return try await withTaskCancellationHandler {
+            try await RuleExecutionWorker.run {
+                var context = URLTemplateContext(key: segment.text, variables: segment.variables, source: source)
+                context.cancellation = cancellation
+                context.cancellation = cancellation
         context.requestTimeout = Self.timeout
-        context.maximumResponseBytes = Self.maximumSegmentBytes
-        let headers = try BookSourceHeaderResolver().resolve(
-            source, cancellation: nil, requestTimeout: Self.timeout, maximumResponseBytes: Self.maximumSegmentBytes,
-            variables: segment.variables
-        )
-        var prepared = try urlBuilder.prepare(segment.engine.url, context: context, defaultHeaders: headers)
-        // Retrying a synthesis request can bill twice. The playback session
-        // decides whether the current segment is still needed after an outage.
-        prepared.retry = 0
-        prepared.maximumResponseBytes = Self.maximumSegmentBytes
-        return prepared
+                context.maximumResponseBytes = Self.maximumSegmentBytes
+                let headers = try BookSourceHeaderResolver().resolve(
+                    source, cancellation: cancellation, requestTimeout: Self.timeout, maximumResponseBytes: Self.maximumSegmentBytes,
+                    variables: segment.variables
+                )
+                var prepared = try builder.prepare(segment.engine.url, context: context, defaultHeaders: headers)
+                // Retrying a synthesis request can bill twice. The playback session
+                // decides whether the current segment is still needed after an outage.
+                prepared.retry = 0
+                prepared.maximumResponseBytes = Self.maximumSegmentBytes
+                return prepared
+            }
+        } onCancel: { cancellation.cancel() }
     }
 
     public func audio(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") async throws -> HttpTTSAudio {
@@ -180,7 +188,7 @@ public actor HttpTTSService {
             try Task.checkCancellation()
             return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
         }
-        return try await load(segment, request: prepare(segment), key: key)
+        return try await load(segment, request: try await prepare(segment), key: key)
     }
 
     private func load(_ segment: Segment, request: PreparedRequest, key: String) async throws -> HttpTTSAudio {
@@ -196,8 +204,8 @@ public actor HttpTTSService {
         try Task.checkCancellation()
         // A login script may request one fresh synthesis after refreshing the
         // engine's headers. Never run it again on the replacement response.
-        if try evaluateLoginCheckIfNeeded(segment: segment, response: response) {
-            prepared = try prepare(segment)
+        if try await evaluateLoginCheckIfNeeded(segment: segment, response: response) {
+            prepared = try await prepare(segment)
             response = try await networkPolicy.execute(prepared, source: source, transport: transport, timeout: Self.timeout)
         } else if !(200...299).contains(response.statusCode) {
             throw HTTPClientError.statusResponse(response)
@@ -219,7 +227,7 @@ public actor HttpTTSService {
             try Task.checkCancellation()
             return Self.bufferedStream(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
         }
-        let request = try prepare(segment)
+        let request = try await prepare(segment)
         let requiresLogin = engine.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         guard !requiresLogin, let streamingTransport = transport as? any StreamingHTTPTransport,
               request.url.scheme?.lowercased() != "data", !request.useWebView,
@@ -322,9 +330,24 @@ public actor HttpTTSService {
             ?? URL(fileURLWithPath: "/httpTTS-cache")
     }
 
-    private func evaluateLoginCheckIfNeeded(segment: Segment, response: HTTPResponse) throws -> Bool {
+    private func evaluateLoginCheckIfNeeded(segment: Segment, response: HTTPResponse) async throws -> Bool {
         guard let script = segment.engine.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines),
               !script.isEmpty else { return false }
+        let cancellation = RuleExecutionCancellation()
+        return try await withTaskCancellationHandler {
+            try await RuleExecutionWorker.run {
+                try Self.evaluateLoginCheckSynchronously(segment: segment, response: response, script: script, cancellation: cancellation)
+            }
+        } onCancel: { cancellation.cancel() }
+    }
+
+    private nonisolated static func evaluateLoginCheckSynchronously(
+        segment: Segment,
+        response: HTTPResponse,
+        script: String,
+        cancellation: RuleExecutionCancellation
+    ) throws -> Bool {
+        try cancellation.check()
         let headers = response.headers.mapValues(JSONValue.string)
         let input = JSONValue.object([
             "code": .number(Double(response.statusCode)),
@@ -366,6 +389,7 @@ public actor HttpTTSService {
             baseURL: response.finalURL.absoluteString,
             source: segment.engine.bookSourceAdapter
         )
+        context.cancellation = cancellation
         context.requestTimeout = Self.timeout
         context.maximumResponseBytes = Self.maximumSegmentBytes
         let result = try JavaScriptRuleEvaluator().evaluate(script: wrapped, result: input, executionContext: context)

@@ -1,19 +1,21 @@
 import Foundation
 
 public struct JSONPathEvaluator: Sendable {
-    private enum Selector: Equatable {
+    private enum Selector: Equatable, Sendable {
         case key(String)
         case index(Int)
         case wildcard
     }
 
-    private enum Segment: Equatable {
+    private enum Segment: Equatable, Sendable {
         case child(Selector)
         case recursive(Selector)
         case union([Selector])
         case slice(start: Int?, end: Int?, step: Int)
         case filter(String)
     }
+
+    private static let parsedPathCache = BoundedLRUCache<String, [Segment]>(capacity: 512)
 
     public init() {}
 
@@ -88,6 +90,9 @@ public struct JSONPathEvaluator: Sendable {
     }
 
     private func parse(_ path: String) throws -> [Segment] {
+        if let cached = Self.parsedPathCache.value(forKey: path) {
+            return cached
+        }
         let rule = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard rule.first == "$" else {
             throw RuleEngineError.malformedRule(rule: path, detail: "JSONPath 必须以 $ 开始")
@@ -126,6 +131,7 @@ public struct JSONPathEvaluator: Sendable {
                 )
             }
         }
+        Self.parsedPathCache.insert(segments, forKey: path)
         return segments
     }
 

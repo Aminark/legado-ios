@@ -4,11 +4,18 @@ public struct SourceSearchOutcome: Sendable {
     public var sourceID: String
     public var books: [SearchBook]
     public var diagnostics: [RuleDiagnostic]
+    public var elapsedMilliseconds: Int?
 
-    public init(sourceID: String, books: [SearchBook], diagnostics: [RuleDiagnostic]) {
+    public init(
+        sourceID: String,
+        books: [SearchBook],
+        diagnostics: [RuleDiagnostic],
+        elapsedMilliseconds: Int? = nil
+    ) {
         self.sourceID = sourceID
         self.books = books
         self.diagnostics = diagnostics
+        self.elapsedMilliseconds = elapsedMilliseconds
     }
 }
 
@@ -281,7 +288,7 @@ public struct BookSearchService: Sendable {
                         onSourceStarted?(source.id)
                         group.addTask {
                             let start = ProcessInfo.processInfo.systemUptime
-                            let outcome = await search(
+                            var outcome = await search(
                                 keyword: usesSourceTestKeywords ? source.testKeyword(fallback: keyword) : keyword,
                                 page: page,
                                 source: source,
@@ -289,7 +296,9 @@ public struct BookSearchService: Sendable {
                                 maximumItemsPerSource: maximumItemsPerSource,
                                 maximumResponseBytes: maximumResponseBytes
                             )
-                            return (outcome, ProcessInfo.processInfo.systemUptime - start)
+                            let elapsed = ProcessInfo.processInfo.systemUptime - start
+                            outcome.elapsedMilliseconds = max(0, Int((elapsed * 1_000).rounded()))
+                            return (outcome, elapsed)
                         }
                         return true
                     }
@@ -438,7 +447,13 @@ public struct BookSearchService: Sendable {
                     snapshotRecorder: snapshotRecorder,
                     snapshotStage: .search
                 )
-                let detailService = NetworkBookService(engine: engine)
+                let detailService = NetworkBookService(
+                    transport: transport,
+                    urlBuilder: urlBuilder,
+                    engine: engine,
+                    networkPolicy: networkPolicy,
+                    webViewExecutor: webViewExecutor
+                )
                 let detailURL = response.finalURL == prepared.url ? prepared.resolvedRuleURL : response.finalURL.absoluteString
                 func detailOutcome(
                     variables: [String: String],

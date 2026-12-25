@@ -212,7 +212,13 @@ public struct BookExploreService: Sendable {
             if items.isEmpty, source.bookUrlPattern?.isEmpty != false,
                !diagnostics.contains(where: { $0.severity == .error }) {
                 let fallbackURL = response.finalURL == prepared.url ? prepared.resolvedRuleURL : response.finalURL.absoluteString
-                var outcome = await NetworkBookService(engine: engine).analyzeSearchDetail(
+                var outcome = await NetworkBookService(
+                    transport: transport,
+                    urlBuilder: urlBuilder,
+                    engine: engine,
+                    networkPolicy: networkPolicy,
+                    webViewExecutor: webViewExecutor
+                ).analyzeSearchDetail(
                     response: response, bookURL: fallbackURL, source: source, context: context
                 )
                 outcome.diagnostics = diagnostics + outcome.diagnostics

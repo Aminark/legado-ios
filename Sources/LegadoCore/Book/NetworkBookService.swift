@@ -737,7 +737,7 @@ public struct NetworkBookService: Sendable {
         guard let rules = source.ruleReview, rules.supportsChapterComments else {
             throw RuleEngineError.invalidInput(rule: "ruleReview", expected: "书源缺少评论地址或内容规则")
         }
-        var prepared = try prepareCommentsRequest(book: book, chapter: chapter, source: source, destination: .comments)
+        var prepared = try await prepareCommentsRequest(book: book, chapter: chapter, source: source, destination: .comments)
         let firstURL = prepared.url
         if let nextPageURL {
             guard nonempty(rules.nextReviewUrl) != nil, let url = ReviewPageAddress.normalized(nextPageURL),
@@ -856,35 +856,47 @@ public struct NetworkBookService: Sendable {
         guard source.ruleReview?.supportsChapterCommentsPage == true else {
             throw RuleEngineError.invalidInput(rule: "ruleReview", expected: "书源未提供可直接打开的评论网页")
         }
-        let prepared = try prepareCommentsRequest(book: book, chapter: chapter, source: source, destination: .browser)
+        let prepared = try await prepareCommentsRequest(book: book, chapter: chapter, source: source, destination: .browser)
         try Task.checkCancellation()
         return prepared.url
     }
 
     private func prepareCommentsRequest(book: Book, chapter: BookChapter, source: BookSource,
-                                        destination: LegadoURLBuilder.Destination) throws -> PreparedRequest {
+                                        destination: LegadoURLBuilder.Destination) async throws -> PreparedRequest {
         try Task.checkCancellation()
         guard !chapter.isVolume, source.id == book.origin, chapter.bookUrl == book.bookUrl else {
             throw RuleEngineError.invalidInput(rule: chapter.url, expected: "章节与当前书籍或书源不匹配")
         }
-        var variables = decodeVariables(book.variable).merging(decodeVariables(chapter.variable)) { _, local in local }
-        if let official = OfficialCommentChapter.resolve(book: book, chapter: chapter) {
-            variables["reviewChapterId"] = official.chapterID
-            if let bookID = official.bookID { variables["reviewBookId"] = bookID }
-        }
-        // The browser uses its own login session. Source-wide HTTP credentials belong
-        // only to native requests. Explicit per-page headers are checked by the builder.
-        let headers = destination == .browser ? [:] : try BookSourceHeaderResolver().resolve(source)
-        let prepared = try urlBuilder.prepare(source.ruleReview?.reviewUrl ?? "",
-            context: .init(page: 1, variables: variables, source: source, book: book, chapter: chapter),
-            baseURL: URL(string: source.bookSourceUrl), defaultHeaders: headers,
-            destination: destination)
-        let url = prepared.url
-        guard ["http", "https"].contains(url.scheme?.lowercased()), nonempty(url.host) != nil,
-              url.user == nil, url.password == nil else {
-            throw RuleEngineError.invalidInput(rule: "ruleReview.reviewUrl", expected: "评论地址必须是有效的 HTTP 或 HTTPS 网址")
-        }
-        return prepared
+        let cancellation = RuleExecutionCancellation()
+        return try await withTaskCancellationHandler {
+            try await RuleExecutionWorker.run {
+                var variables = decodeVariables(book.variable).merging(decodeVariables(chapter.variable)) { _, local in local }
+                if let official = OfficialCommentChapter.resolve(book: book, chapter: chapter) {
+                    variables["reviewChapterId"] = official.chapterID
+                    if let bookID = official.bookID { variables["reviewBookId"] = bookID }
+                }
+                // The browser uses its own login session. Source-wide HTTP credentials belong
+                // only to native requests. Explicit per-page headers are checked by the builder.
+                let headers = destination == .browser ? [:] : try BookSourceHeaderResolver().resolve(
+                    source,
+                    cancellation: cancellation,
+                    requestTimeout: nil,
+                    variables: variables
+                )
+                var context = URLTemplateContext(page: 1, variables: variables, source: source, book: book, chapter: chapter)
+                context.cancellation = cancellation
+                let prepared = try urlBuilder.prepare(source.ruleReview?.reviewUrl ?? "",
+                    context: context,
+                    baseURL: URL(string: source.bookSourceUrl), defaultHeaders: headers,
+                    destination: destination)
+                let url = prepared.url
+                guard ["http", "https"].contains(url.scheme?.lowercased()), nonempty(url.host) != nil,
+                      url.user == nil, url.password == nil else {
+                    throw RuleEngineError.invalidInput(rule: "ruleReview.reviewUrl", expected: "评论地址必须是有效的 HTTP 或 HTTPS 网址")
+                }
+                return prepared
+            }
+        } onCancel: { cancellation.cancel() }
     }
 
     private func evaluateReviewRule(_ rule: String?, document: PageDocument, listMode: Bool = false,
@@ -906,12 +918,28 @@ public struct NetworkBookService: Sendable {
         context: URLTemplateContext? = nil,
         contentRules: ContentRule? = nil
     ) async throws -> HTTPResponse {
-        var prepared = try urlBuilder.prepare(
-            value,
-            context: context ?? .init(source: source),
-            baseURL: baseURL ?? URL(string: source.bookSourceUrl),
-            defaultHeaders: try BookSourceHeaderResolver().resolve(source)
-        )
+        let cancellation = RuleExecutionCancellation()
+        let timeout = min(max(Double(source.respondTime) / 1_000, 5), 180)
+        var prepared = try await withTaskCancellationHandler {
+            try await RuleExecutionWorker.run {
+                var templateContext = context ?? .init(source: source)
+                templateContext.cancellation = cancellation
+                if templateContext.requestTimeout == nil { templateContext.requestTimeout = timeout }
+                let headers = try BookSourceHeaderResolver().resolve(
+                    source,
+                    cancellation: cancellation,
+                    requestTimeout: templateContext.requestTimeout,
+                    maximumResponseBytes: templateContext.maximumResponseBytes,
+                    variables: templateContext.variables
+                )
+                return try urlBuilder.prepare(
+                    value,
+                    context: templateContext,
+                    baseURL: baseURL ?? URL(string: source.bookSourceUrl),
+                    defaultHeaders: headers
+                )
+            }
+        } onCancel: { cancellation.cancel() }
         if prepared.useWebView {
             if prepared.webJavaScript == nil { prepared.webJavaScript = contentRules?.webJs }
             prepared.sourceRegex = nonempty(contentRules?.sourceRegex)

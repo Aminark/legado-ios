@@ -3,16 +3,28 @@ import Kanna
 import SwiftSoup
 
 public struct HTMLRuleEvaluator: Sendable {
-    private enum IndexItem {
+    private enum IndexItem: Sendable {
         case index(Int)
         case range(Int?, Int?, Int)
     }
 
-    private struct IndexedSelector {
+    private struct IndexedSelector: Sendable {
         var selector: String
         var excludes: Bool
         var items: [IndexItem]
     }
+
+    private struct ParsedCSSExtraction: Sendable {
+        let selectors: [String]
+        let output: String
+    }
+
+    private static let cssExtractionCache = BoundedLRUCache<String, ParsedCSSExtraction>(capacity: 512)
+    private static let indexedSelectorCache = BoundedLRUCache<String, IndexedSelector>(capacity: 512)
+    private static let cssChainCache = BoundedLRUCache<String, [String]>(capacity: 512)
+    private static let identifierOnlyRegex = try? NSRegularExpression(pattern: #"^[\w:-]+$"#)
+    private static let fullDocumentRegex = try? NSRegularExpression(pattern: #"^\s*(?:<!doctype\b|<html\b)"#, options: .caseInsensitive)
+    private static let leadingTagRegex = try? NSRegularExpression(pattern: #"^\s*<([A-Za-z][A-Za-z0-9:-]*)"#)
 
     public init() {}
 
@@ -81,7 +93,7 @@ public struct HTMLRuleEvaluator: Sendable {
     public func selectCSSFragments(_ rule: String, html: String, baseURL: String = "", isFragment: Bool = false) throws -> [String] {
         do {
             let root = try parseRoot(html, baseURL: baseURL, isFragment: isFragment)
-            let stages = splitChain(rule).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let stages = cachedStages(for: rule)
             return try selectElements(stages: stages, from: root).map { try $0.outerHtml() }
         } catch {
             throw RuleEngineError.malformedRule(rule: rule, detail: cssFailureDetail(error))
@@ -94,12 +106,14 @@ public struct HTMLRuleEvaluator: Sendable {
             let root = try parseRoot(html, baseURL: baseURL, isFragment: isFragment)
             let elements = try selectElements(stages: parsed.selectors, from: root)
             if parsed.output == "html" {
-                for element in elements {
-                    try element.select("script").remove()
-                    try element.select("style").remove()
-                }
-                let value = try elements.map { try $0.outerHtml() }.joined(separator: "\n")
-                return value.isEmpty ? [] : [value]
+                let sanitized = try elements.map { element -> String in
+                    // Clone before removing script/style so thread-cached DOM trees stay immutable.
+                    let copy = (element.copy() as? Element) ?? element
+                    try copy.select("script").remove()
+                    try copy.select("style").remove()
+                    return try copy.outerHtml()
+                }.joined(separator: "\n")
+                return sanitized.isEmpty ? [] : [sanitized]
             }
             if parsed.output == "all" {
                 let value = try elements.map { try $0.outerHtml() }.joined(separator: "\n")
@@ -162,31 +176,48 @@ public struct HTMLRuleEvaluator: Sendable {
 
     private func parseKanna(_ html: String, rule: String) throws -> any HTMLDocument {
         do {
-            return try Kanna.HTML(html: html, encoding: .utf8)
+            return try ThreadLocalDOMCache.current.kannaDocument(html: html) {
+                try Kanna.HTML(html: html, encoding: .utf8)
+            }
         } catch {
             throw RuleEngineError.malformedRule(rule: rule, detail: "HTML 解析失败：\(error.localizedDescription)")
         }
     }
 
-    private func parseCSSExtraction(_ rule: String) throws -> (selectors: [String], output: String) {
+    private func cachedStages(for rule: String) -> [String] {
+        Self.cssChainCache.value(forKey: rule) {
+            splitChain(rule).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+    }
+
+    private func parseCSSExtraction(_ rule: String) throws -> ParsedCSSExtraction {
+        if let cached = Self.cssExtractionCache.value(forKey: rule) {
+            return cached
+        }
         let components = splitChain(rule)
-        guard components.count > 1 else {
+        let parsed: ParsedCSSExtraction
+        if components.count <= 1 {
             let selector = rule.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !selector.isEmpty else {
                 throw RuleEngineError.malformedRule(rule: rule, detail: "CSS selector 不能为空")
             }
-            if selector.range(of: #"^[\w:-]+$"#, options: .regularExpression) != nil {
-                return ([], selector)
+            if let regex = Self.identifierOnlyRegex,
+               regex.firstMatch(in: selector, range: NSRange(selector.startIndex..., in: selector)) != nil {
+                parsed = ParsedCSSExtraction(selectors: [], output: selector)
+            } else {
+                parsed = ParsedCSSExtraction(selectors: [selector], output: "text")
             }
-            return ([selector], "text")
+        } else {
+            var selectors = components.dropLast().map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let output = components.last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            while selectors.first?.isEmpty == true { selectors.removeFirst() }
+            guard selectors.allSatisfy({ !$0.isEmpty }), !output.isEmpty else {
+                throw RuleEngineError.malformedRule(rule: rule, detail: "CSS 取值规则必须是 selector@text 或 selector@attribute")
+            }
+            parsed = ParsedCSSExtraction(selectors: selectors, output: output)
         }
-        var selectors = components.dropLast().map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let output = components.last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        while selectors.first?.isEmpty == true { selectors.removeFirst() }
-        guard selectors.allSatisfy({ !$0.isEmpty }), !output.isEmpty else {
-            throw RuleEngineError.malformedRule(rule: rule, detail: "CSS 取值规则必须是 selector@text 或 selector@attribute")
-        }
-        return (selectors, output)
+        Self.cssExtractionCache.insert(parsed, forKey: rule)
+        return parsed
     }
 
     private func cssFailureDetail(_ error: Error) -> String {
@@ -226,28 +257,37 @@ public struct HTMLRuleEvaluator: Sendable {
     }
 
     private func parseRoot(_ html: String, baseURL: String, isFragment: Bool) throws -> Element {
-        guard isFragment else { return try SwiftSoup.parse(html, baseURL) }
-        if html.range(of: #"^\s*(?:<!doctype\b|<html\b)"#, options: [.regularExpression, .caseInsensitive]) != nil {
-            return try SwiftSoup.parse(html, baseURL)
+        try ThreadLocalDOMCache.current.soupElement(html: html, baseURL: baseURL, isFragment: isFragment) {
+            guard isFragment else { return try SwiftSoup.parse(html, baseURL) }
+            let fullRange = NSRange(html.startIndex..., in: html)
+            if let regex = Self.fullDocumentRegex, regex.firstMatch(in: html, range: fullRange) != nil {
+                return try SwiftSoup.parse(html, baseURL)
+            }
+            // Reconstruct the selected element, not a new document. In particular,
+            // parsing a standalone tr/td as a document discards its table structure.
+            let tag: String
+            if let regex = Self.leadingTagRegex,
+               let match = regex.firstMatch(in: html, range: fullRange),
+               let tagRange = Range(match.range(at: 1), in: html) {
+                tag = html[tagRange].lowercased()
+            } else {
+                tag = ""
+            }
+            let parent: String
+            switch tag {
+            case "tr": parent = "tbody"
+            case "td", "th": parent = "tr"
+            case "tbody", "thead", "tfoot", "caption", "colgroup": parent = "table"
+            case "col": parent = "colgroup"
+            case "option", "optgroup": parent = "select"
+            default: parent = "body"
+            }
+            let container = try Element(Tag.valueOf(parent), baseURL)
+            let nodes = try Parser.parseFragment(html, container, Array(baseURL.utf8))
+            let elements = nodes.compactMap { $0 as? Element }
+            if elements.count == 1, let element = elements.first { return element }
+            return try SwiftSoup.parseBodyFragment(html, baseURL)
         }
-        // Reconstruct the selected element, not a new document. In particular,
-        // parsing a standalone tr/td as a document discards its table structure.
-        let tag = html.range(of: #"^\s*<([A-Za-z][A-Za-z0-9:-]*)"#, options: .regularExpression)
-            .map { String(html[$0]).trimmingCharacters(in: .whitespacesAndNewlines).dropFirst().lowercased() } ?? ""
-        let parent: String
-        switch tag {
-        case "tr": parent = "tbody"
-        case "td", "th": parent = "tr"
-        case "tbody", "thead", "tfoot", "caption", "colgroup": parent = "table"
-        case "col": parent = "colgroup"
-        case "option", "optgroup": parent = "select"
-        default: parent = "body"
-        }
-        let container = try Element(Tag.valueOf(parent), baseURL)
-        let nodes = try Parser.parseFragment(html, container, Array(baseURL.utf8))
-        let elements = nodes.compactMap { $0 as? Element }
-        if elements.count == 1, let element = elements.first { return element }
-        return try SwiftSoup.parseBodyFragment(html, baseURL)
     }
 
     private func selectElements(stages: [String], from document: Element) throws -> [Element] {
@@ -293,40 +333,42 @@ public struct HTMLRuleEvaluator: Sendable {
     }
 
     private func parseIndexedSelector(_ source: String) -> IndexedSelector {
-        let value = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.hasSuffix("]"), let open = value.lastIndex(of: "[") {
-            var content = String(value[value.index(after: open)..<value.index(before: value.endIndex)])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let allowed = CharacterSet(charactersIn: "!-0123456789:, ")
-            if !content.isEmpty, content.unicodeScalars.allSatisfy(allowed.contains) {
-                let excludes = content.hasPrefix("!")
-                if excludes { content.removeFirst() }
-                let items = content.split(separator: ",", omittingEmptySubsequences: false).compactMap(parseIndexItem)
-                if !items.isEmpty {
+        Self.indexedSelectorCache.value(forKey: source) {
+            let value = source.trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.hasSuffix("]"), let open = value.lastIndex(of: "[") {
+                var content = String(value[value.index(after: open)..<value.index(before: value.endIndex)])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let allowed = CharacterSet(charactersIn: "!-0123456789:, ")
+                if !content.isEmpty, content.unicodeScalars.allSatisfy(allowed.contains) {
+                    let excludes = content.hasPrefix("!")
+                    if excludes { content.removeFirst() }
+                    let items = content.split(separator: ",", omittingEmptySubsequences: false).compactMap(parseIndexItem)
+                    if !items.isEmpty {
+                        return .init(
+                            selector: String(value[..<open]).trimmingCharacters(in: .whitespacesAndNewlines),
+                            excludes: excludes,
+                            items: items
+                        )
+                    }
+                }
+            }
+
+            for delimiter in ["!", "."] {
+                guard let marker = value.lastIndex(of: Character(delimiter)) else { continue }
+                let suffix = String(value[value.index(after: marker)...])
+                let values = suffix.split(separator: ":", omittingEmptySubsequences: false).compactMap {
+                    Int($0.trimmingCharacters(in: .whitespaces))
+                }
+                if !suffix.isEmpty, values.count == suffix.split(separator: ":", omittingEmptySubsequences: false).count {
                     return .init(
-                        selector: String(value[..<open]).trimmingCharacters(in: .whitespacesAndNewlines),
-                        excludes: excludes,
-                        items: items
+                        selector: String(value[..<marker]),
+                        excludes: delimiter == "!",
+                        items: values.map(IndexItem.index)
                     )
                 }
             }
+            return .init(selector: value, excludes: false, items: [])
         }
-
-        for delimiter in ["!", "."] {
-            guard let marker = value.lastIndex(of: Character(delimiter)) else { continue }
-            let suffix = String(value[value.index(after: marker)...])
-            let values = suffix.split(separator: ":", omittingEmptySubsequences: false).compactMap {
-                Int($0.trimmingCharacters(in: .whitespaces))
-            }
-            if !suffix.isEmpty, values.count == suffix.split(separator: ":", omittingEmptySubsequences: false).count {
-                return .init(
-                    selector: String(value[..<marker]),
-                    excludes: delimiter == "!",
-                    items: values.map(IndexItem.index)
-                )
-            }
-        }
-        return .init(selector: value, excludes: false, items: [])
     }
 
     private func parseIndexItem(_ source: Substring) -> IndexItem? {

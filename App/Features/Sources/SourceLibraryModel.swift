@@ -59,7 +59,9 @@ struct SourceCatalogIndex: Sendable {
         let subtitle: String
         let enabled: Bool
         let enabledExplore: Bool
+        let hasExploreURL: Bool
         let hasSearchURL: Bool
+        let bookSourceType: Int
         let groups: [String]
         let weight: Int
         let lastUpdateTime: Int64
@@ -79,7 +81,9 @@ struct SourceCatalogIndex: Sendable {
                 : parsedGroups.joined(separator: " · ")
             enabled = source.enabled
             enabledExplore = source.enabledExplore
+            hasExploreURL = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             hasSearchURL = source.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            bookSourceType = source.bookSourceType
             groups = parsedGroups
             weight = source.weight
             lastUpdateTime = source.lastUpdateTime
@@ -101,7 +105,41 @@ struct SourceCatalogIndex: Sendable {
         }
     }
 
+    private final class QueryMemo: @unchecked Sendable {
+        struct Key: Hashable {
+            let group: String?
+            let query: String
+            let sort: SourceSortKey
+            let descending: Bool
+        }
+
+        private let lock = NSLock()
+        private var cache: [Key: [Entry]] = [:]
+        private var order: [Key] = []
+        private let limit = 32
+
+        func get(_ key: Key) -> [Entry]? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache[key]
+        }
+
+        func set(_ value: [Entry], for key: Key) {
+            lock.lock()
+            defer { lock.unlock() }
+            if cache[key] == nil {
+                order.append(key)
+                if order.count > limit {
+                    let evicted = order.removeFirst()
+                    cache.removeValue(forKey: evicted)
+                }
+            }
+            cache[key] = value
+        }
+    }
+
     let entries: [Entry]
+    let exploreEntries: [Entry]
     let enabledCount: Int
     let groups: [String]
     let groupCounts: [String: Int]
@@ -109,6 +147,7 @@ struct SourceCatalogIndex: Sendable {
     let entriesByGroup: [String: [Entry]]
     let ungroupedEntries: [Entry]
     let sourcesByID: [String: BookSource]
+    private let queryMemo = QueryMemo()
 
     init(sources: [BookSource] = []) {
         var projected: [Entry] = []
@@ -117,6 +156,7 @@ struct SourceCatalogIndex: Sendable {
         byID.reserveCapacity(sources.count)
         var grouped: [String: [Entry]] = [:]
         var ungrouped: [Entry] = []
+        var explore: [Entry] = []
         var counts: [String: Int] = [:]
         var active = 0
 
@@ -124,7 +164,12 @@ struct SourceCatalogIndex: Sendable {
             let entry = Entry(source: source)
             projected.append(entry)
             byID[source.id] = source
-            if source.enabled { active += 1 }
+            if source.enabled {
+                active += 1
+                if entry.enabledExplore && entry.hasExploreURL {
+                    explore.append(entry)
+                }
+            }
             if entry.groups.isEmpty {
                 ungrouped.append(entry)
             } else {
@@ -135,7 +180,13 @@ struct SourceCatalogIndex: Sendable {
             }
         }
 
+        explore.sort {
+            if $0.customOrder != $1.customOrder { return $0.customOrder < $1.customOrder }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+
         self.entries = projected
+        self.exploreEntries = explore
         self.enabledCount = active
         self.groupCounts = counts
         self.groups = counts.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -156,8 +207,12 @@ struct SourceCatalogIndex: Sendable {
         sort: SourceSortKey,
         descending: Bool
     ) -> [Entry] {
-        let bucket = entries(inGroup: group)
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let memoKey = QueryMemo.Key(group: group, query: trimmed, sort: sort, descending: descending)
+        if let cached = queryMemo.get(memoKey) {
+            return cached
+        }
+        let bucket = entries(inGroup: group)
         let matched: [Entry]
         if trimmed.isEmpty {
             matched = bucket
@@ -165,10 +220,16 @@ struct SourceCatalogIndex: Sendable {
             let folded = Entry.fold(trimmed)
             matched = bucket.filter { $0.matches(foldedQuery: folded) }
         }
-        guard sort != .manual else { return matched }
-        return matched.sorted { lhs, rhs in
-            descending ? Self.isOrdered(rhs, before: lhs, by: sort) : Self.isOrdered(lhs, before: rhs, by: sort)
+        let result: [Entry]
+        if sort == .manual {
+            result = matched
+        } else {
+            result = matched.sorted { lhs, rhs in
+                descending ? Self.isOrdered(rhs, before: lhs, by: sort) : Self.isOrdered(lhs, before: rhs, by: sort)
+            }
         }
+        queryMemo.set(result, for: memoKey)
+        return result
     }
 
     private static func isOrdered(_ lhs: Entry, before rhs: Entry, by sort: SourceSortKey) -> Bool {
@@ -388,6 +449,15 @@ final class SourceLibraryModel: ObservableObject {
         var updated = sources
         guard let index = updated.firstIndex(where: { $0.id == sourceID }) else { return }
         updated[index].enabled = enabled
+        await persist(updated, singleUpdate: updated[index], successTitle: nil)
+    }
+
+    func pinToTop(sourceID: String) async {
+        guard await readyToEdit() else { return }
+        var updated = sources
+        guard let index = updated.firstIndex(where: { $0.id == sourceID }) else { return }
+        let minOrder = updated.map(\.customOrder).min() ?? 0
+        updated[index].customOrder = minOrder - 1
         await persist(updated, singleUpdate: updated[index], successTitle: nil)
     }
 

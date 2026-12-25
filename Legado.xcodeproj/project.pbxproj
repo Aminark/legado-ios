@@ -27,6 +27,8 @@
 		A10000000000000000000008 /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000009 /* ReaderView.swift */; };
 		A10000000000000000000021 /* ReaderAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000028 /* ReaderAppearance.swift */; };
 		A10000000000000000000022 /* ReaderSpeechController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000029 /* ReaderSpeechController.swift */; };
+		AF4000000000000000000002 /* ListeningFollowPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF5000000000000000000002 /* ListeningFollowPolicy.swift */; };
+		AF4000000000000000000003 /* ListeningSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF5000000000000000000003 /* ListeningSessionManager.swift */; };
 		AD1100000000000000000001 /* ReaderAudioController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD1200000000000000000001 /* ReaderAudioController.swift */; };
 		AD1100000000000000000002 /* ReaderAudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD1200000000000000000002 /* ReaderAudioView.swift */; };
 		D91000000000000000000003 /* ReaderSpeechRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000003 /* ReaderSpeechRecovery.swift */; };
@@ -91,6 +93,7 @@
 		C10000000000000000000008 /* RuleDiagnostic.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000008 /* RuleDiagnostic.swift */; };
 		C10000000000000000000009 /* JSONValue.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000009 /* JSONValue.swift */; };
 		C1000000000000000000000A /* RuleExpression.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000000A /* RuleExpression.swift */; };
+		AF4000000000000000000001 /* RulePerformanceCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF5000000000000000000001 /* RulePerformanceCache.swift */; };
 		C1000000000000000000000B /* JSONPathEvaluator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000000B /* JSONPathEvaluator.swift */; };
 		C1000000000000000000000C /* RegexEvaluator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000000C /* RegexEvaluator.swift */; };
 		C1000000000000000000000D /* RuleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000000D /* RuleEngine.swift */; };
@@ -225,6 +228,8 @@
 		A20000000000000000000009 /* ReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderView.swift; sourceTree = "<group>"; };
 		A20000000000000000000028 /* ReaderAppearance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAppearance.swift; sourceTree = "<group>"; };
 		A20000000000000000000029 /* ReaderSpeechController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSpeechController.swift; sourceTree = "<group>"; };
+		AF5000000000000000000002 /* ListeningFollowPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListeningFollowPolicy.swift; sourceTree = "<group>"; };
+		AF5000000000000000000003 /* ListeningSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListeningSessionManager.swift; sourceTree = "<group>"; };
 		AD1200000000000000000001 /* ReaderAudioController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAudioController.swift; sourceTree = "<group>"; };
 		AD1200000000000000000002 /* ReaderAudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAudioView.swift; sourceTree = "<group>"; };
 		D92000000000000000000003 /* ReaderSpeechRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSpeechRecovery.swift; sourceTree = "<group>"; };
@@ -289,6 +294,7 @@
 		C20000000000000000000008 /* RuleDiagnostic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleDiagnostic.swift; sourceTree = "<group>"; };
 		C20000000000000000000009 /* JSONValue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONValue.swift; sourceTree = "<group>"; };
 		C2000000000000000000000A /* RuleExpression.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleExpression.swift; sourceTree = "<group>"; };
+		AF5000000000000000000001 /* RulePerformanceCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RulePerformanceCache.swift; sourceTree = "<group>"; };
 		C2000000000000000000000B /* JSONPathEvaluator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONPathEvaluator.swift; sourceTree = "<group>"; };
 		C2000000000000000000000C /* RegexEvaluator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RegexEvaluator.swift; sourceTree = "<group>"; };
 		C2000000000000000000000D /* RuleEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleEngine.swift; sourceTree = "<group>"; };
@@ -520,6 +526,8 @@
 				BA2000000000000000000071 /* ReaderPageTurn.swift */,
 				B20000000000000000000029 /* ReaderScrollView.swift */,
 				A20000000000000000000029 /* ReaderSpeechController.swift */,
+				AF5000000000000000000002 /* ListeningFollowPolicy.swift */,
+				AF5000000000000000000003 /* ListeningSessionManager.swift */,
 				AD1200000000000000000001 /* ReaderAudioController.swift */,
 				AD1200000000000000000002 /* ReaderAudioView.swift */,
 				D92000000000000000000003 /* ReaderSpeechRecovery.swift */,
@@ -655,6 +663,7 @@
 				C20000000000000000000008 /* RuleDiagnostic.swift */,
 				C20000000000000000000009 /* JSONValue.swift */,
 				C2000000000000000000000A /* RuleExpression.swift */,
+				AF5000000000000000000001 /* RulePerformanceCache.swift */,
 				C2000000000000000000000B /* JSONPathEvaluator.swift */,
 				C2000000000000000000000C /* RegexEvaluator.swift */,
 				C2000000000000000000000D /* RuleEngine.swift */,
@@ -1016,6 +1025,8 @@
                 ED1000000000000000000001 /* EPUBReaderView.swift in Sources */,
 				A10000000000000000000021 /* ReaderAppearance.swift in Sources */,
 				A10000000000000000000022 /* ReaderSpeechController.swift in Sources */,
+				AF4000000000000000000002 /* ListeningFollowPolicy.swift in Sources */,
+				AF4000000000000000000003 /* ListeningSessionManager.swift in Sources */,
 				AD1100000000000000000001 /* ReaderAudioController.swift in Sources */,
 				AD1100000000000000000002 /* ReaderAudioView.swift in Sources */,
 				D91000000000000000000003 /* ReaderSpeechRecovery.swift in Sources */,
@@ -1083,6 +1094,7 @@
 				C10000000000000000000008 /* RuleDiagnostic.swift in Sources */,
 				C10000000000000000000009 /* JSONValue.swift in Sources */,
 				C1000000000000000000000A /* RuleExpression.swift in Sources */,
+				AF4000000000000000000001 /* RulePerformanceCache.swift in Sources */,
 				C1000000000000000000000B /* JSONPathEvaluator.swift in Sources */,
 				C1000000000000000000000C /* RegexEvaluator.swift in Sources */,
 				C1000000000000000000000D /* RuleEngine.swift in Sources */,

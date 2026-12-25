@@ -22,6 +22,7 @@ struct RootTabView: View {
     @AppStorage("autoDetectImportShibboleth") private var autoDetectImportShibboleth = false
     @StateObject private var clipboard = ShibbolethClipboard()
     @StateObject private var tts = HttpTTSLibraryModel()
+    @ObservedObject private var listeningManager = ListeningSessionManager.shared
     @State private var wasInBackground = false
 
     init(incomingBackupURL: Binding<URL?> = .constant(nil)) {
@@ -118,6 +119,32 @@ struct RootTabView: View {
                 .tag(Tab.my)
         }
         .readingTabBarBackground()
+        .overlay(alignment: .bottom) {
+            if listeningManager.showsFloatingDock {
+                FloatingListeningDockView(manager: listeningManager)
+                    .padding(.bottom, 58)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: listeningManager.showsFloatingDock)
+        .fullScreenCover(item: $listeningManager.reopenRequest) { session in
+            ReadingNavigationStack {
+                if let source = session.source, session.book.origin != "local" {
+                    ReaderView(
+                        book: session.book,
+                        chapters: session.chapters,
+                        initialIndex: session.chapterIndex,
+                        source: source
+                    )
+                } else {
+                    ReaderView(
+                        book: session.book,
+                        chapters: session.chapters,
+                        initialIndex: session.chapterIndex
+                    )
+                }
+            }
+        }
         .environmentObject(clipboard)
         .environmentObject(tts)
         .onAppear {
@@ -1187,9 +1214,13 @@ struct BookshelfReadView: View {
     let source: BookSource?
     let warmedReader: ReaderViewModel?
     @EnvironmentObject private var library: BookLibraryModel
+    @EnvironmentObject private var sourceLibrary: SourceLibraryModel
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
     @StateObject private var model: BookshelfReadViewModel
     @State private var reader: ReaderViewModel?
+    @State private var recoveryStatus: String?
+    @State private var showsManualSwitch = false
+    @AppStorage("readerAutoRecoverSource") private var autoRecoverSource = true
 
     init(book: Book, source: BookSource?, coordinator: BookUpdateCoordinator, warmedReader: ReaderViewModel? = nil) {
         self.book = book
@@ -1202,23 +1233,113 @@ struct BookshelfReadView: View {
         ZStack {
             if let reader {
                 ReaderView(prepared: reader)
+            } else if let recoveryStatus {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text(recoveryStatus)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+                .readingTabBarHidden()
             } else if let errorMessage = model.errorMessage {
-                ReadingUnavailableView("无法打开书籍", systemImage: "book.closed", description: Text(errorMessage))
+                VStack(spacing: 16) {
+                    ReadingUnavailableView("无法打开书籍", systemImage: "book.closed", description: Text(errorMessage))
+                    if book.origin != "local", !sourceLibrary.sources.isEmpty {
+                        Button {
+                            showsManualSwitch = true
+                        } label: {
+                            Label("手动换源", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 10)
+                                .foregroundStyle(ReadingTheme.onAccent)
+                                .background(ReadingTheme.accentFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .readingTabBarHidden()
             } else {
                 ProgressView("正在打开…")
                     .readingTabBarHidden()
             }
         }
+        .sheet(isPresented: $showsManualSwitch) {
+            ReadingNavigationStack {
+                SourceSwitchView(book: book, sources: sourceLibrary.sources) { report, replacement in
+                    guard await library.commitSourceSwitch(oldBookURL: book.bookUrl, report: report) else {
+                        return false
+                    }
+                    let opening = await ReaderViewModel.cachedOpening(
+                        book: report.book,
+                        chapters: report.chapters,
+                        source: replacement,
+                        rules: replaceRules.rules
+                    )
+                    opening.autoSwitchNotice = "已切换至「\(replacement.bookSourceName)」"
+                    reader = opening
+                    return true
+                }
+            }
+        }
         .task {
             guard reader == nil else { return }
+            let isOnlineRecoverable = book.origin != "local" && [0, 2].contains(book.type)
+            let sourceUnavailable = isOnlineRecoverable && (source == nil || source?.enabled == false)
+
             await model.load(book: book, source: source) { report in
                 await library.commitPreparedUpdate(requestedBook: book, report: report)
             }
-            guard !Task.isCancelled, let resolved = model.resolvedBook, !model.chapters.isEmpty else { return }
+            guard !Task.isCancelled else { return }
+
+            if autoRecoverSource, isOnlineRecoverable, (sourceUnavailable || model.errorMessage != nil || model.chapters.isEmpty) {
+                if let recovered = await attemptAutomaticSourceRecovery() {
+                    guard !Task.isCancelled else { return }
+                    let opening = await ReaderViewModel.cachedOpening(
+                        book: recovered.report.book,
+                        chapters: recovered.report.chapters,
+                        source: recovered.source,
+                        rules: replaceRules.rules
+                    )
+                    let alignment = recovered.report.exactChapterMatch ? " · 已对齐进度" : ""
+                    opening.autoSwitchNotice = "原书源不可用，已自动切至「\(recovered.source.bookSourceName)」\(alignment)"
+                    if !Task.isCancelled { reader = opening }
+                    return
+                }
+                guard !Task.isCancelled else { return }
+            }
+
+            guard let resolved = model.resolvedBook, !model.chapters.isEmpty else { return }
             let opening = await ReaderViewModel.cachedOpening(book: resolved, chapters: model.chapters, source: source,
                                                               rules: replaceRules.rules, reusing: warmedReader)
             if !Task.isCancelled { reader = opening }
         }
+    }
+
+    private func attemptAutomaticSourceRecovery() async -> AvailableBookSource? {
+        guard !sourceLibrary.sources.isEmpty else { return nil }
+        recoveryStatus = "当前书源不可用，正在自动匹配可用书源…"
+        defer { recoveryStatus = nil }
+        let service = BookSourceSwitchService()
+        let shelfURLs = Set(library.books.map(\.bookUrl))
+        let found = await service.recoverUnavailableSource(
+            for: book,
+            sources: sourceLibrary.sources,
+            shelfURLs: shelfURLs
+        ) { checked, total in
+            await MainActor.run {
+                if total > 0 {
+                    recoveryStatus = "当前书源不可用，正在探测可用书源（\(checked)/\(total)）…"
+                }
+            }
+        }
+        guard !Task.isCancelled, let found else { return nil }
+        guard await library.commitSourceSwitch(oldBookURL: book.bookUrl, report: found.report) else {
+            return nil
+        }
+        return found
     }
 }
 

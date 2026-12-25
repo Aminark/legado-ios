@@ -32,8 +32,15 @@ struct ReaderView: View {
     }
     @State private var sourceSwitchBook: SourceSwitchRequest?
     @AppStorage("readerFindReadableChapter") private var findsReadableChapter = true
-    @StateObject private var speech = ReaderSpeechController()
+    @AppStorage("readerAutoRecoverSource") private var autoRecoverSource = true
+    @ObservedObject private var speech = ListeningSessionManager.shared.speech
+    @ObservedObject private var listeningManager = ListeningSessionManager.shared
+    @State private var followTracker = ListeningFollowTracker()
     @StateObject private var cast = ReaderCast()
+
+    private var isListeningCurrentBook: Bool {
+        speech.hasActivePlayback && listeningManager.isTracking(bookURL: book.bookUrl)
+    }
     @State private var castLoad: Task<Void, Never>?
     @State private var castEdit: (offset: Int, resume: Bool, generation: Int)?
     private enum ReaderSheet: String, Identifiable {
@@ -499,10 +506,15 @@ struct ReaderView: View {
         model.updateChineseConverterMode(chineseConverterType, position: model.requestedPosition)
         cast.open(model.book)
         if enableReadRecord, scenePhase == .active { activity.beginReading(book) }
-        speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
-        speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
-        speech.onRemoteStop = stopSpeechIfNeeded
-        speech.onSleepTimerExpired = stopSpeechIfNeeded
+        if let resumed = listeningManager.attachReader(bookURL: book.bookUrl) {
+            installForegroundSpeechHandlers()
+            if resumed.chapterIndex != model.currentIndex, model.chapters.indices.contains(resumed.chapterIndex) {
+                model.select(index: resumed.chapterIndex, position: resumed.spokenOffset)
+            }
+            followTracker.beginSession(chapterIndex: resumed.chapterIndex, offset: resumed.spokenOffset)
+        } else if !speech.hasActivePlayback {
+            installForegroundSpeechHandlers()
+        }
         UIDevice.current.isBatteryMonitoringEnabled = true
         brightnessBeforeReading = Double(UIScreen.main.brightness)
         if storedReaderBrightness >= 0.05 {
@@ -535,7 +547,17 @@ struct ReaderView: View {
         textSelection = nil
         checkCloudOnExit()
         readerSessionActive = false
-        stopSpeechIfNeeded()
+        let keepBackgroundListening = isListeningCurrentBook && !model.hasImageContent
+        if keepBackgroundListening {
+            listeningManager.updateSpokenOffset(
+                followTracker.spokenOffset,
+                chapterIndex: model.currentIndex,
+                chapterTitle: model.title
+            )
+            listeningManager.detachReader(config: makeBackgroundContinuationConfig())
+        } else if isListeningCurrentBook || (!speech.hasActivePlayback && listeningManager.isTracking(bookURL: book.bookUrl)) {
+            stopSpeechIfNeeded()
+        }
         speechChapterLoad?.task.cancel()
         speechChapterLoad = nil
         model.stopBackgroundReading()
@@ -556,10 +578,12 @@ struct ReaderView: View {
         if !followsSystemBrightness {
             UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
         }
-        speech.onNextChapter = nil
-        speech.onPreviousChapter = nil
-        speech.onRemoteStop = nil
-        speech.onSleepTimerExpired = nil
+        if !keepBackgroundListening && !listeningManager.showsFloatingDock {
+            speech.onNextChapter = nil
+            speech.onPreviousChapter = nil
+            speech.onRemoteStop = nil
+            speech.onSleepTimerExpired = nil
+        }
     }
 
     private func finishReadingActivity() {
@@ -797,24 +821,44 @@ struct ReaderView: View {
             .onChange(of: speech.isSpeaking) { _ in updateIdleTimer() }
             .onChange(of: readAloudWakeLock) { _ in updateIdleTimer() }
             .onChange(of: readerViewport) { _ in resumePageSpeechAfterLayout() }
+            .onChange(of: readerPosition) { newPos in
+                guard isListeningCurrentBook, !readAloudByPage else { return }
+                let pageRange: NSRange? = pageAnimation == 3
+                    ? nil
+                    : (readerPageRanges.indices.contains(currentPage - 1) ? readerPageRanges[currentPage - 1] : nil)
+                followTracker.viewportDidMove(
+                    chapterIndex: model.currentIndex,
+                    offset: newPos,
+                    visiblePageRange: pageRange,
+                    now: ProcessInfo.processInfo.systemUptime
+                )
+            }
             .onChange(of: speech.castPosition) { offset in
-                guard let offset, !readAloudByPage, speech.hasActivePlayback else { return }
+                guard let offset, !readAloudByPage, isListeningCurrentBook else { return }
+                followTracker.updateSpokenLocation(chapterIndex: model.currentIndex, offset: offset)
+                listeningManager.updateSpokenOffset(offset, chapterIndex: model.currentIndex, chapterTitle: model.title)
+                guard followTracker.isFollowing else { return }
                 let chapter = model.chapterLoadGeneration
+                followTracker.recordProgrammaticJump(chapterIndex: model.currentIndex, offset: offset, now: ProcessInfo.processInfo.systemUptime)
                 readerJumpPosition = nil
                 DispatchQueue.main.async {
-                    guard chapter == model.chapterLoadGeneration, speech.castPosition == offset else { return }
+                    guard chapter == model.chapterLoadGeneration, speech.castPosition == offset, followTracker.isFollowing else { return }
                     readerJumpPosition = offset
                 }
             }
             .onChange(of: speech.currentSegmentIndex) { index in
-                guard speech.hasActivePlayback, speech.castPosition == nil, model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+                guard isListeningCurrentBook, speech.castPosition == nil, model.paragraphs.indices.contains(index), !readAloudByPage else { return }
                 let generation = speechStartGeneration
                 let chapter = model.currentIndex
                 let position = speechStartPoint.flatMap { $0.segment == index ? $0.position : nil } ?? model.paragraphs[index].id
+                followTracker.updateSpokenLocation(chapterIndex: chapter, offset: position)
+                listeningManager.updateSpokenOffset(position, chapterIndex: chapter, chapterTitle: model.title)
+                guard followTracker.isFollowing else { return }
+                followTracker.recordProgrammaticJump(chapterIndex: chapter, offset: position, now: ProcessInfo.processInfo.systemUptime)
                 readerJumpPosition = nil
                 DispatchQueue.main.async {
-                    guard speech.hasActivePlayback, speech.castPosition == nil, generation == speechStartGeneration,
-                          chapter == model.currentIndex, index == speech.currentSegmentIndex else { return }
+                    guard isListeningCurrentBook, speech.castPosition == nil, generation == speechStartGeneration,
+                          chapter == model.currentIndex, index == speech.currentSegmentIndex, followTracker.isFollowing else { return }
                     readerJumpPosition = position
                 }
             }
@@ -822,11 +866,11 @@ struct ReaderView: View {
                 restartSpeechAfterReaderLayoutChange()
             }
             .onChange(of: ttsTimer) { minutes in
-                guard speech.hasActivePlayback || pendingPageSpeechPosition != nil else { return }
+                guard isListeningCurrentBook || pendingPageSpeechPosition != nil else { return }
                 speech.setSleepTimer(minutes: minutes)
             }
             .onChange(of: ttsChapterTimer) { chapters in
-                guard speech.hasActivePlayback || pendingPageSpeechPosition != nil else { return }
+                guard isListeningCurrentBook || pendingPageSpeechPosition != nil else { return }
                 speechChaptersRemaining = chapters
             }
     }
@@ -936,6 +980,55 @@ struct ReaderView: View {
                         .onTapGesture { showsReaderMenu.toggle() }
                 }
             }
+            .overlay(alignment: .top) {
+                if let notice = model.autoSwitchNotice, !showsReaderMenu {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isEInkChrome ? foregroundColor : ReadingTheme.accent)
+                        Text(notice)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(foregroundColor)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        if model.canEditContent {
+                            Button("另选") {
+                                model.autoSwitchNotice = nil
+                                openSourceSwitch()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isEInkChrome ? foregroundColor : ReadingTheme.accent)
+                        }
+                        Button {
+                            model.autoSwitchNotice = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(foregroundColor.opacity(0.65))
+                                .padding(4)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(isEInkChrome ? Color.white : (isNightChrome ? Color(white: 0.16) : ReadingTheme.surface).opacity(0.96))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(foregroundColor.opacity(isEInkChrome ? 0.35 : 0.12), lineWidth: 0.75)
+                            )
+                            .shadow(color: isEInkChrome ? .clear : .black.opacity(0.12), radius: 8, y: 3)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .task(id: notice) {
+                        do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+                        if model.autoSwitchNotice == notice { model.autoSwitchNotice = nil }
+                    }
+                    .accessibilityIdentifier("reader.autoSwitchBanner")
+                }
+            }
             .overlay(alignment: .bottom) {
                 if let error = model.currentChapterError, !showsReaderMenu {
                     VStack(spacing: 10) {
@@ -949,6 +1042,34 @@ struct ReaderView: View {
                     .frame(maxWidth: .infinity)
                     .foregroundStyle(foregroundColor)
                     .background(backgroundColor)
+                } else if isListeningCurrentBook, !readAloudByPage, !followTracker.isFollowing,
+                          !showsReaderMenu, textSelection == nil {
+                    FloatingSpeechFollowBar(
+                        direction: followTracker.anchorDirection(fromChapter: model.currentIndex, offset: readerPosition),
+                        isNight: isNightChrome,
+                        isEInk: isEInkChrome,
+                        onReturnToSpeech: {
+                            let target = followTracker.snapBackToSpeech(now: ProcessInfo.processInfo.systemUptime)
+                            if target.chapterIndex != model.currentIndex, model.chapters.indices.contains(target.chapterIndex) {
+                                model.select(index: target.chapterIndex, position: target.offset)
+                            }
+                            readerJumpPosition = nil
+                            DispatchQueue.main.async {
+                                readerJumpPosition = target.offset
+                            }
+                        },
+                        onResumeFromHere: {
+                            let position = readerPosition
+                            followTracker.resumeSpeechAtViewport(chapterIndex: model.currentIndex, offset: position)
+                            speechStartGeneration &+= 1
+                            speech.restartWhenReady {
+                                configureSpeech()
+                                startConfiguredSpeech(from: position)
+                            }
+                        }
+                    )
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
         }
@@ -2009,7 +2130,7 @@ struct ReaderView: View {
 
     private var readerBottomChrome: some View {
         VStack(spacing: 0) {
-            if speech.hasActivePlayback {
+            if isListeningCurrentBook {
                 speechControls
                 ReaderStyleDivider(isEInk: isEInkChrome, inset: 16)
             }
@@ -2052,10 +2173,10 @@ struct ReaderView: View {
                                        isActive: comicAutoPaging, action: toggleComicAutoPaging)
                 } else {
                     readerChromeAction(
-                        speech.hasActivePlayback ? "stop.fill" : "headphones",
-                        speech.hasActivePlayback ? "停止" : "朗读",
-                        isActive: speech.hasActivePlayback,
-                        action: speech.hasActivePlayback ? stopSpeechIfNeeded : toggleSpeech
+                        isListeningCurrentBook ? "stop.fill" : "headphones",
+                        isListeningCurrentBook ? "停止" : "朗读",
+                        isActive: isListeningCurrentBook,
+                        action: isListeningCurrentBook ? stopSpeechIfNeeded : toggleSpeech
                     )
                 }
                 readerChromeAction("textformat.size", "外观") {
@@ -3522,6 +3643,8 @@ struct ReaderView: View {
                     if model.canEditContent {
                         Toggle("本章加载失败时自动查找其他书源", isOn: $findsReadableChapter)
                             .accessibilityIdentifier("reader.automaticChapterLookup")
+                        Toggle("书源失效时自动切换可用源", isOn: $autoRecoverSource)
+                            .accessibilityIdentifier("reader.autoRecoverSource")
                     }
                 } header: {
                     Text("正文")
@@ -4142,6 +4265,50 @@ struct ReaderView: View {
         if edit.resume && speech.isPaused { speech.togglePlaybackPause() }
     }
 
+    private func installForegroundSpeechHandlers() {
+        speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
+        speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
+        speech.onRemoteStop = stopSpeechIfNeeded
+        speech.onSleepTimerExpired = stopSpeechIfNeeded
+    }
+
+    private func makeBackgroundContinuationConfig() -> ListeningSessionManager.BackgroundContinuationConfig {
+        let engineKind: ListeningSessionManager.BackgroundContinuationConfig.EngineKind
+        if let synth = selectedSynthesisEngine {
+            switch synth {
+            case .offline: engineKind = .offline
+            case .edge(let voice): engineKind = .edge(voice)
+            }
+        } else if let http = selectedHTTPEngine {
+            engineKind = .http(http)
+        } else {
+            engineKind = .system
+        }
+        return .init(
+            engineKind: engineKind,
+            replaceRules: replaceRules.rules,
+            usesReplaceRules: model.usesReplaceRules,
+            chineseConverterMode: model.chineseConverterMode,
+            followsSystemRate: ttsFollowSystem,
+            speechRate: ttsSpeechRate,
+            streamsHTTPAudio: streamReadAloudAudio,
+            voiceIdentifier: systemTTSVoice,
+            ignoresAudioFocus: ignoreAudioFocus,
+            pausesForPhoneCalls: pauseReadAloudWhilePhoneCalls,
+            resumeTransientInterruptions: ttsResumeAfterInterruption,
+            mediaButtonPerNext: mediaButtonPerNext,
+            remainingChapters: speechChaptersRemaining,
+            library: library
+        )
+    }
+
+    private var activeSpeechEngineDisplayLabel: String {
+        if cast.profile.enabled { return "多人朗读" }
+        if let synth = selectedSynthesisEngine { return synth.name }
+        if let http = selectedHTTPEngine { return http.name }
+        return "系统语音"
+    }
+
     private func stopSpeechIfNeeded() {
         castLoad?.cancel()
         castLoad = nil
@@ -4150,8 +4317,14 @@ struct ReaderView: View {
         speechStartPoint = nil
         startsSpeechFromEPUB = false
         pendingPageSpeechPosition = nil
-        speech.onPlaybackUnitFinished = nil
-        speech.stop()
+        followTracker.reset()
+        if isListeningCurrentBook || !speech.hasActivePlayback {
+            speech.onPlaybackUnitFinished = nil
+            speech.stop()
+            if listeningManager.isTracking(bookURL: book.bookUrl) {
+                listeningManager.clearSession()
+            }
+        }
         speechChaptersRemaining = 0
     }
 
@@ -4162,7 +4335,7 @@ struct ReaderView: View {
 
     private func restartSpeechAfterReaderLayoutChange() {
         readerPageRanges = []
-        guard model.hasLoadedCurrentChapter, speech.isSpeaking || speech.isPaused || pendingPageSpeechPosition != nil else { return }
+        guard model.hasLoadedCurrentChapter, isListeningCurrentBook || pendingPageSpeechPosition != nil else { return }
         speechStartGeneration &+= 1
         speech.restartWhenReady {
             configureSpeech()
@@ -4172,15 +4345,21 @@ struct ReaderView: View {
 
     private func toggleSpeech() {
         isAutoReading = false
-        if speech.isPaused {
-            speech.togglePlaybackPause()
-            return
+        if isListeningCurrentBook {
+            if speech.isPaused {
+                speech.togglePlaybackPause()
+                return
+            }
+            if speech.isSpeaking || pendingPageSpeechPosition != nil {
+                stopSpeechIfNeeded()
+                return
+            }
+        } else if speech.hasActivePlayback {
+            // Handing off from a different book's background listening session.
+            listeningManager.stopSession()
         }
+        installForegroundSpeechHandlers()
         configureSpeech()
-        if speech.isSpeaking || pendingPageSpeechPosition != nil {
-            stopSpeechIfNeeded()
-            return
-        }
         startSpeechTimers()
         startConfiguredSpeech()
     }
@@ -4205,6 +4384,17 @@ struct ReaderView: View {
         let chapter = model.currentIndex
         let byPage = readAloudByPage
         let content = model.content
+        installForegroundSpeechHandlers()
+        followTracker.beginSession(chapterIndex: chapter, offset: startPosition)
+        listeningManager.updateForegroundSession(
+            book: model.book,
+            source: model.onlineSourceID.flatMap { sourceLibrary.source(id: $0) },
+            chapters: model.chapters,
+            chapterIndex: chapter,
+            chapterTitle: model.title,
+            spokenOffset: startPosition,
+            engineLabel: activeSpeechEngineDisplayLabel
+        )
         cast.open(model.book)
         if cast.profile.enabled && !cast.isPrepared(content: content, chapter: castChapter) {
             speech.beginContinuation()

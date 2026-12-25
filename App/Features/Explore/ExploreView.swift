@@ -3,40 +3,38 @@ import SwiftUI
 struct ExploreView: View {
     @EnvironmentObject private var sourceLibrary: SourceLibraryModel
     @Environment(\.colorScheme) private var colorScheme
+    @State private var presentedExploreSource: BookSource?
 
-    private var sources: [BookSource] {
-        sourceLibrary.sources
-            .filter { $0.enabled && $0.enabledExplore && !($0.exploreUrl?.isEmpty ?? true) }
-            .sorted {
-                if $0.customOrder != $1.customOrder { return $0.customOrder < $1.customOrder }
-                return $0.bookSourceName.localizedStandardCompare($1.bookSourceName) == .orderedAscending
-            }
+    private var exploreEntries: [SourceCatalogIndex.Entry] {
+        sourceLibrary.catalogIndex.exploreEntries
     }
 
     var body: some View {
-        let exploreSources = sources
+        let entries = exploreEntries
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 header
                 VStack(spacing: 0) {
-                    introduction(isEmpty: exploreSources.isEmpty)
-                    sectionHeading(count: exploreSources.count)
+                    introduction(isEmpty: entries.isEmpty)
+                    sectionHeading(count: entries.count)
                         .padding(.top, 24)
-                        .padding(.bottom, exploreSources.isEmpty ? 0 : 10)
-                    if exploreSources.isEmpty {
+                        .padding(.bottom, entries.isEmpty ? 0 : 10)
+                    if entries.isEmpty {
                         emptyState
                     } else {
                         LazyVStack(spacing: 8) {
-                            ForEach(Array(exploreSources.enumerated()), id: \.element.id) { index, source in
-                                NavigationLink { ExploreSourceView(source: source) } label: {
-                                    ExploreSourceRow(source: source, position: index)
+                            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                                Button {
+                                    presentedExploreSource = sourceLibrary.source(id: entry.id)
+                                } label: {
+                                    ExploreSourceRow(entry: entry, position: index)
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
                     }
                 }
-                .padding(.horizontal, exploreSources.isEmpty ? 24 : 20)
+                .padding(.horizontal, entries.isEmpty ? 24 : 20)
                 .padding(.bottom, 28)
             }
             .frame(maxWidth: 620)
@@ -46,7 +44,7 @@ struct ExploreView: View {
         .background {
             ReadingTheme.canvas.ignoresSafeArea()
                 .overlay(alignment: .top) {
-                    if !exploreSources.isEmpty {
+                    if !entries.isEmpty {
                         ExploreHeaderWave()
                             .fill(ReadingTheme.groupedCanvas.opacity(0.6))
                             .frame(height: 160)
@@ -54,6 +52,14 @@ struct ExploreView: View {
                             .accessibilityHidden(true)
                     }
                 }
+        }
+        .readingNavigationDestination(isPresented: Binding(
+            get: { presentedExploreSource != nil },
+            set: { if !$0 { presentedExploreSource = nil } }
+        )) {
+            if let source = presentedExploreSource {
+                ExploreSourceView(source: source)
+            }
         }
         .navigationBarHidden(true)
     }
@@ -220,13 +226,13 @@ struct ExploreView: View {
 }
 
 private struct ExploreSourceRow: View {
-    let source: BookSource
+    let entry: SourceCatalogIndex.Entry
     let position: Int
     @ScaledMetric(relativeTo: .body) private var nameSize: CGFloat = 16
 
     var body: some View {
         HStack(spacing: 16) {
-            ExploreSourceIcon(source: source, position: position)
+            ExploreSourceIcon(bookSourceType: entry.bookSourceType, position: position)
                 .frame(width: 26, height: 26)
                 .frame(width: 44, height: 44)
                 .background {
@@ -236,11 +242,11 @@ private struct ExploreSourceRow: View {
                 }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(source.bookSourceName)
+                Text(entry.name)
                     .font(.system(size: nameSize, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
-                Text(source.groups.isEmpty ? (URL(string: source.bookSourceUrl)?.host ?? source.bookSourceUrl) : source.groups.joined(separator: " · "))
+                Text(entry.subtitle)
                     .font(.caption)
                     .foregroundStyle(ReadingTheme.ink.opacity(0.55))
                     .lineLimit(1)
@@ -264,12 +270,12 @@ private struct ExploreSourceRow: View {
 }
 
 private struct ExploreSourceIcon: View {
-    let source: BookSource
+    let bookSourceType: Int
     let position: Int
 
     var body: some View {
         Group {
-            if source.bookSourceType == 1 {
+            if bookSourceType == 1 {
                 Image(systemName: "headphones")
             } else {
                 switch position % 7 {

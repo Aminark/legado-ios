@@ -36,11 +36,39 @@ extension NetworkBookService: BookDetailLoading {}
 public struct BookSourceCandidate: Identifiable, Sendable, Equatable {
     public var book: SearchBook
     public var score: Int
+    public var responseMilliseconds: Int?
+    public var authorMatched: Bool
     public var id: String { book.origin + "|" + book.bookURL }
 
-    public init(book: SearchBook, score: Int) {
+    public init(
+        book: SearchBook,
+        score: Int,
+        responseMilliseconds: Int? = nil,
+        authorMatched: Bool = false
+    ) {
         self.book = book
         self.score = score
+        self.responseMilliseconds = responseMilliseconds
+        self.authorMatched = authorMatched
+    }
+}
+
+public struct SourceSwitchScanSnapshot: Sendable, Equatable {
+    public var candidates: [BookSourceCandidate]
+    public var completedSources: Int
+    public var totalSources: Int
+    public var isFinished: Bool
+
+    public init(
+        candidates: [BookSourceCandidate],
+        completedSources: Int,
+        totalSources: Int,
+        isFinished: Bool
+    ) {
+        self.candidates = candidates
+        self.completedSources = completedSources
+        self.totalSources = totalSources
+        self.isFinished = isFinished
     }
 }
 
@@ -301,28 +329,14 @@ public actor BookSourceSwitchService {
     }
 
     public func candidateUpdates(for book: Book, sources: [BookSource]) -> AsyncStream<[BookSourceCandidate]> {
-        // Text offsets and audio milliseconds cannot be transferred between editions.
-        let audio = book.type == 1 || sources.contains { $0.id == book.origin && $0.bookSourceType == 1 }
-        let eligible = sources.enumerated()
-            .filter { ($0.element.bookSourceType == 1) == audio }
-            .filter { $0.element.enabled && $0.element.bookSourceUrl != book.origin && $0.element.searchUrl?.isEmpty == false }
-            .sorted {
-                if $0.element.customOrder != $1.element.customOrder { return $0.element.customOrder < $1.element.customOrder }
-                return $0.offset < $1.offset
-            }
-            .map(\.element)
-        guard !eligible.isEmpty else { return AsyncStream { $0.finish() } }
-        let eligibleIDs = Set(eligible.map(\.id))
-        let searcher = self.searcher
+        let stream = scanCandidates(for: book, sources: sources)
         return AsyncStream { continuation in
             let task = Task {
-                var found: [String: SearchBook] = [:]
-                for await outcome in searcher.searchStream(keyword: book.name, sources: eligible) {
+                for await snapshot in stream {
                     guard !Task.isCancelled else { break }
-                    for candidate in outcome.books where eligibleIDs.contains(candidate.origin) {
-                        found[BookSourceCandidate(book: candidate, score: 0).id] = candidate
+                    if !snapshot.isFinished, snapshot.completedSources > 0 {
+                        continuation.yield(snapshot.candidates)
                     }
-                    continuation.yield(Self.ranked(Array(found.values), for: book))
                 }
                 continuation.finish()
             }
@@ -330,22 +344,107 @@ public actor BookSourceSwitchService {
         }
     }
 
-    private nonisolated static func ranked(_ books: [SearchBook], for book: Book) -> [BookSourceCandidate] {
+    public func scanCandidates(
+        for book: Book,
+        sources: [BookSource],
+        group: String? = nil,
+        strictAuthor: Bool = false
+    ) -> AsyncStream<SourceSwitchScanSnapshot> {
+        // Text offsets and audio milliseconds cannot be transferred between editions.
+        let audio = book.type == 1 || sources.contains { $0.id == book.origin && $0.bookSourceType == 1 }
+        let eligible = sources.enumerated()
+            .filter { ($0.element.bookSourceType == 1) == audio }
+            .filter { $0.element.enabled && $0.element.bookSourceUrl != book.origin && $0.element.searchUrl?.isEmpty == false }
+            .filter { item in
+                guard let group else { return true }
+                if group.isEmpty { return item.element.groups.isEmpty }
+                return item.element.groups.contains(group)
+            }
+            .sorted {
+                if $0.element.customOrder != $1.element.customOrder { return $0.element.customOrder < $1.element.customOrder }
+                return $0.offset < $1.offset
+            }
+            .map(\.element)
+        guard !eligible.isEmpty else {
+            return AsyncStream { continuation in
+                continuation.yield(.init(candidates: [], completedSources: 0, totalSources: 0, isFinished: true))
+                continuation.finish()
+            }
+        }
+        let eligibleIDs = Set(eligible.map(\.id))
+        let totalCount = eligible.count
+        let searcher = self.searcher
+        return AsyncStream { continuation in
+            let task = Task {
+                var found: [String: (book: SearchBook, latencyMs: Int?)] = [:]
+                var completed = 0
+                continuation.yield(.init(candidates: [], completedSources: 0, totalSources: totalCount, isFinished: false))
+                for await outcome in searcher.searchStream(keyword: book.name, sources: eligible) {
+                    guard !Task.isCancelled else { break }
+                    completed += 1
+                    for candidate in outcome.books where eligibleIDs.contains(candidate.origin) {
+                        let key = candidate.origin + "|" + candidate.bookURL
+                        found[key] = (candidate, outcome.elapsedMilliseconds)
+                    }
+                    let ranked = Self.ranked(Array(found.values), for: book, strictAuthor: strictAuthor)
+                    continuation.yield(.init(
+                        candidates: ranked,
+                        completedSources: min(completed, totalCount),
+                        totalSources: totalCount,
+                        isFinished: false
+                    ))
+                }
+                if !Task.isCancelled {
+                    let finalRanked = Self.ranked(Array(found.values), for: book, strictAuthor: strictAuthor)
+                    continuation.yield(.init(
+                        candidates: finalRanked,
+                        completedSources: totalCount,
+                        totalSources: totalCount,
+                        isFinished: true
+                    ))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private nonisolated static func ranked(
+        _ entries: [(book: SearchBook, latencyMs: Int?)],
+        for book: Book,
+        strictAuthor: Bool = false
+    ) -> [BookSourceCandidate] {
         let normalizedName = normalize(book.name)
         let normalizedAuthor = normalizeAuthor(book.author)
-        return books.compactMap { candidate in
+        let expectedKnownAuthor = knownAuthor(book.author)
+        return entries.compactMap { item in
+            let candidate = item.book
             guard normalize(candidate.name) == normalizedName else { return nil }
             let author = normalizeAuthor(candidate.author)
+            let isAuthorMatch = !normalizedAuthor.isEmpty && author == normalizedAuthor
+            if strictAuthor, let expectedKnownAuthor {
+                let candidateKnown = knownAuthor(candidate.author)
+                if candidateKnown != expectedKnownAuthor { return nil }
+            }
             var score = 100
-            if !normalizedAuthor.isEmpty && author == normalizedAuthor { score += 80 }
+            if isAuthorMatch { score += 80 }
             if candidate.latestChapterTitle?.isEmpty == false { score += 10 }
             score -= max(candidate.originOrder, 0)
-            return BookSourceCandidate(book: candidate, score: score)
+            return BookSourceCandidate(
+                book: candidate,
+                score: score,
+                responseMilliseconds: item.latencyMs,
+                authorMatched: isAuthorMatch
+            )
         }
         .sorted {
             if $0.score != $1.score { return $0.score > $1.score }
             return $0.book.originName.localizedStandardCompare($1.book.originName) == .orderedAscending
         }
+    }
+
+    private nonisolated static func ranked(_ books: [SearchBook], for book: Book) -> [BookSourceCandidate] {
+        ranked(books.map { ($0, nil) }, for: book, strictAuthor: false)
     }
 
     public func prepareSwitch(
@@ -518,6 +617,99 @@ public actor BookSourceSwitchService {
             }
             return nil
         }
+    }
+
+    /// Automatically locates a healthy replacement source when a shelf book's
+    /// original source was deleted, disabled, or its directory became unreadable.
+    /// Respects author identity and avoids colliding with existing shelf URLs.
+    public func recoverUnavailableSource(
+        for book: Book,
+        sources: [BookSource],
+        shelfURLs: Set<String> = [],
+        progress: (@Sendable (_ checked: Int, _ total: Int) async -> Void)? = nil
+    ) async -> AvailableBookSource? {
+        guard !Task.isCancelled, book.origin != "local", [0, 2].contains(book.type),
+              !Self.normalize(book.name).isEmpty else { return nil }
+        var seen = Set<String>()
+        let eligible = sources.filter {
+            $0.enabled && $0.id != book.origin && $0.bookSourceType == book.type &&
+            $0.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false && seen.insert($0.id).inserted
+        }
+        guard !eligible.isEmpty else { return nil }
+        let ordered = await BookSearchHistory.shared.ordered(eligible, preferred: [])
+        let occupied = shelfURLs.subtracting([book.bookUrl])
+        let limit = min(4, max(1, ApplicationSettingsStore.shared.settings.concurrentSources), ordered.count)
+        let hasNamedChapter = !Self.normalize(book.durChapterTitle ?? "").isEmpty
+        await progress?(0, ordered.count)
+        return await withTaskGroup(of: AvailableBookSource?.self) { group in
+            var finished = 0
+            var remaining = ordered.makeIterator()
+            func enqueue() {
+                guard !Task.isCancelled, let source = remaining.next() else { return }
+                group.addTask {
+                    await self.probeRecoverySource(
+                        for: book,
+                        source: source,
+                        occupied: occupied,
+                        preferExactChapter: hasNamedChapter
+                    )
+                }
+            }
+            for _ in 0..<limit { enqueue() }
+            while let outcome = await group.next() {
+                guard !Task.isCancelled else { break }
+                finished += 1
+                await progress?(finished, ordered.count)
+                if let available = outcome {
+                    group.cancelAll()
+                    return available
+                }
+                enqueue()
+            }
+            return nil
+        }
+    }
+
+    private func probeRecoverySource(
+        for book: Book,
+        source: BookSource,
+        occupied: Set<String>,
+        preferExactChapter: Bool
+    ) async -> AvailableBookSource? {
+        guard !Task.isCancelled else { return nil }
+        let search = await searcher.search(keyword: book.name, page: 1, sources: [source])
+        guard !Task.isCancelled else { return nil }
+        let hits = search.outcomes.filter { $0.sourceID == source.id }.flatMap(\.books)
+        var seen = Set<String>()
+        let expectedAuthor = Self.knownAuthor(book.author)
+        for candidate in Self.ranked(hits, for: book)
+        where candidate.book.origin == source.id && !occupied.contains(candidate.book.bookURL) && seen.insert(candidate.id).inserted {
+            guard !Task.isCancelled else { return nil }
+            if preferExactChapter,
+               let exact = try? await preview(
+                   current: book,
+                   candidate: candidate.book,
+                   source: source,
+                   now: nil,
+                   expectedAuthor: expectedAuthor,
+                   sameChapter: true
+               ),
+               !occupied.contains(exact.book.bookUrl) {
+                return .init(report: exact, source: source)
+            }
+            if let aligned = try? await preview(
+                current: book,
+                candidate: candidate.book,
+                source: source,
+                now: nil,
+                expectedAuthor: expectedAuthor,
+                sameChapter: false
+            ),
+            !occupied.contains(aligned.book.bookUrl) {
+                return .init(report: aligned, source: source)
+            }
+        }
+        return nil
     }
 
     private func checkChapter(for book: Book, source: BookSource, occupied: Set<String>) async -> AvailableBookSource? {

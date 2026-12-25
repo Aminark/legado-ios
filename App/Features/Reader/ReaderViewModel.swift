@@ -693,12 +693,15 @@ final class ReaderViewModel: ObservableObject {
     }
 
     @Published private(set) var chapterLookup: ChapterLookup = .idle
+    @Published var autoSwitchNotice: String?
     private var lookupRevision = 0
     private var lookupTask: Task<Void, Never>?
 
     var failedChapterRequest: Int? {
-        guard let source, source.id == book.origin, book.origin != "local",
-              source.bookSourceType == 0 || source.bookSourceType == 2,
+        guard book.origin != "local" else { return nil }
+        let sourceType = source?.bookSourceType ?? book.type
+        if let source, source.id != book.origin { return nil }
+        guard sourceType == 0 || sourceType == 2,
               let chapter = currentChapter, !chapter.isVolume, !chapter.title.isEmpty,
               !scrollRetries.contains(currentIndex), currentChapterError != nil else { return nil }
         return lookupRevision
@@ -723,7 +726,8 @@ final class ReaderViewModel: ObservableObject {
         request: Int, sources: [BookSource], shelfURLs: Set<String> = [], service: BookSourceSwitchService = .init(),
         timeoutNanoseconds: UInt64 = 25_000_000_000
     ) -> Task<Void, Never>? {
-        guard request == failedChapterRequest, case .idle = chapterLookup, let source else { return nil }
+        guard request == failedChapterRequest, case .idle = chapterLookup else { return nil }
+        let sourceType = source?.bookSourceType ?? book.type
         let target = bookForSourceSwitch(position: requestedPosition)
         chapterLookup = .checking(completed: 0, total: 0)
         let task = Task { [weak self] in
@@ -736,7 +740,7 @@ final class ReaderViewModel: ObservableObject {
             }
             defer { timeout.cancel() }
             let result = await service.findReadableChapter(
-                for: target, sourceType: source.bookSourceType, sources: sources, shelfURLs: shelfURLs
+                for: target, sourceType: sourceType, sources: sources, shelfURLs: shelfURLs
             ) {
                 [weak self] checked, total in
                 await self?.updateChapterLookup(request: request, checked: checked, total: total)
