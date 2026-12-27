@@ -2,6 +2,98 @@ import CryptoKit
 import Foundation
 import SherpaOnnxC
 
+/// A model revision and a speaker number are independent of a role's name.
+enum VoiceBank: String, CaseIterable, Codable, Identifiable, Sendable {
+    case ll = "sherpa-onnx-vits-zh-ll"
+    case fanchen = "vits-zh-hf-fanchen-C"
+    case theresa = "vits-zh-hf-theresa"
+
+    var id: String { rawValue }
+    var tag: String { "builtin:vits:" + rawValue }
+    var count: Int {
+        switch self {
+        case .ll: 5
+        case .fanchen: 187
+        case .theresa: 804
+        }
+    }
+    var title: String {
+        switch self {
+        case .ll: "LL"
+        case .fanchen: "Fanchen C"
+        case .theresa: "Theresa"
+        }
+    }
+    var revision: String {
+        switch self {
+        case .ll: "7ddf37bcacf05ed56afee360d96835be633a5265"
+        case .fanchen: "a2beb33fb9dd3f20861a7ee09823b2fe0cee7a6d"
+        case .theresa: "8eb892ec7526421845a543c53459a3afd6579728"
+        }
+    }
+
+    var mirrors: [URL] {
+        ["huggingface.co", "hf-mirror.com"].compactMap {
+            URL(string: "https://\($0)/csukuangfj/\(rawValue)/resolve/\(revision)/")
+        }
+    }
+
+    var files: [OfflineSpeechSynthesizer.ModelFile] {
+        let core: [OfflineSpeechSynthesizer.ModelFile]
+        switch self {
+        case .ll:
+            core = [
+                .init(path: "model.onnx", bytes: 121_100_803, checksum: "6c349bdd73dc928234dd7bc86929748bba32cd5264d32d915bf7b7aa0595965b"),
+                .init(path: "tokens.txt", bytes: 331, checksum: "34b035b9aeb070df6188b022f29c00e0e142c7ade9f25611ced65db5e9cc8402"),
+                .init(path: "lexicon.txt", bytes: 376_868, checksum: "b3a82f16b286c424953dea3686039e7ab465fa8e15d87ef8abd0ec69175beb21"),
+            ]
+        case .fanchen:
+            core = [
+                .init(path: "vits-zh-hf-fanchen-C.onnx", bytes: 121_266_652, checksum: "77c4bf60602d7d83f0e320063d15655e3bfc51d25b728d727203cd13e77521ab"),
+                .init(path: "tokens.txt", bytes: 331, checksum: "34b035b9aeb070df6188b022f29c00e0e142c7ade9f25611ced65db5e9cc8402"),
+                .init(path: "lexicon.txt", bytes: 2_457_843, checksum: "9af2824e49e731bf615927c768fdc36bbbe894cac57d8e0088d9c94331b07320"),
+            ]
+        case .theresa:
+            core = [
+                .init(path: "theresa.onnx", bytes: 121_913_906, checksum: "fc5dec60bff656f529096cb8fe18cfece8acb2802cbd8afc88c1a3fb0677c098"),
+                .init(path: "tokens.txt", bytes: 268, checksum: "ca85bcef54e1cb549875df82f2e9f23259abf1c52a34e79c2bccba2511ef47d1"),
+                .init(path: "lexicon.txt", bytes: 2_764_076, checksum: "735e35d1a79eb8152624488b264d5e784b3d73c79892c2d299087fe9198f0099"),
+            ]
+        }
+        // All three pinned repositories use the same normalization rules and Jieba dictionary.
+        return core + OfflineSpeechSynthesizer.defaultFiles.filter {
+            $0.path.hasSuffix(".fst") || $0.path.hasPrefix("dict/")
+        }
+    }
+
+    var engine: OfflineSpeechSynthesizer { Self.engines[self]! }
+    private static let engines = Dictionary(uniqueKeysWithValues: allCases.map {
+        ($0, OfflineSpeechSynthesizer(bank: $0))
+    })
+
+    static func named(_ tag: String) -> Self? { allCases.first { $0.tag == tag } }
+
+    var preferred: OfflineVoice {
+        OfflineVoice(bank: self, speaker: UserDefaults.standard.integer(forKey: tag + ".speaker"))
+    }
+}
+
+struct OfflineVoice: Codable, Hashable, Sendable {
+    let bank: VoiceBank
+    private let index: Int
+    var speaker: Int { min(max(index, 0), bank.count - 1) }
+    var name: String { "\(bank.title) · 音色 \(speaker + 1)" }
+
+    init(bank: VoiceBank, speaker: Int) {
+        self.bank = bank
+        self.index = min(max(speaker, 0), bank.count - 1)
+    }
+
+    func audio(text: String, rate: Int, followsSystemRate: Bool) async throws -> Data {
+        try await bank.engine.audio(text: text, rate: rate, followsSystemRate: followsSystemRate, speaker: speaker)
+    }
+}
+
 actor OfflineSpeechSynthesizer {
     static let shared = OfflineSpeechSynthesizer()
     static let engineTag = "builtin:melo"
@@ -53,18 +145,22 @@ actor OfflineSpeechSynthesizer {
     private var installation: Task<Void, Error>?
     private var installationState: InstallationState = .unavailable
     private var installationObservers: [UUID: AsyncStream<InstallationState>.Continuation] = [:]
-    private var synthesizer: Model?
+    private let bank: VoiceBank?
+    private static let renderer = Renderer()
 
     init(
         directory: URL? = nil,
         mirrors: [URL] = OfflineSpeechSynthesizer.defaultMirrors,
         files: [ModelFile] = OfflineSpeechSynthesizer.defaultFiles,
-        sessionConfiguration: URLSessionConfiguration? = nil
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        bank: VoiceBank? = nil
     ) {
+        self.bank = bank
+        let folder = bank.map { "\($0.rawValue)-\($0.revision.prefix(8))" } ?? "MeloTTS-a0d5c6a"
         self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MeloTTS-a0d5c6a", isDirectory: true)
-        self.mirrors = mirrors.isEmpty ? Self.defaultMirrors : mirrors
-        self.files = files
+            .appendingPathComponent(folder, isDirectory: true)
+        self.mirrors = bank?.mirrors ?? (mirrors.isEmpty ? Self.defaultMirrors : mirrors)
+        self.files = bank?.files ?? files
         self.sessionConfiguration = sessionConfiguration
     }
 
@@ -132,7 +228,6 @@ actor OfflineSpeechSynthesizer {
             updateInstallationState(.installed)
             return
         }
-        synthesizer = nil
         updateInstallationState(.downloading(0))
         let targetDirectory = directory
         let configuredMirrors = mirrors
@@ -419,33 +514,68 @@ actor OfflineSpeechSynthesizer {
         return Double(attempt + 1) * 0.5
     }
 
-    func audio(text: String, rate: Int, followsSystemRate: Bool) throws -> Data {
+    static func releaseIdleModel() async {
+        await renderer.release()
+    }
+
+    func uninstall() async {
+        guard bank != nil, installation == nil else { return }
+        do {
+            if FileManager.default.fileExists(atPath: directory.path) {
+                try FileManager.default.removeItem(at: directory)
+            }
+            updateInstallationState(.unavailable)
+            await Self.renderer.release(directory)
+        } catch {
+            updateInstallationState(.failed(error.localizedDescription))
+        }
+    }
+
+    func audio(text: String, rate: Int, followsSystemRate: Bool, speaker: Int = 0) async throws -> Data {
         try Task.checkCancellation()
         guard isInstalled else {
             if installationState.isInstalled { updateInstallationState(.unavailable) }
             throw Failure.needsDownload
         }
-        let engine = try synthesisEngine()
-        let speed: Float = followsSystemRate ? 1 : min(max(Float(rate + 5) / 10, 0.5), 2.5)
-        var pcm = Data()
-        var start = text.startIndex
-        while start < text.endIndex {
-            try Task.checkCancellation()
-            let limit = text.index(start, offsetBy: 240, limitedBy: text.endIndex) ?? text.endIndex
-            let end = limit == text.endIndex ? limit : text[start..<limit].lastIndex(where: { "。！？；.!?\n".contains($0) })
-                .map { text.index(after: $0) } ?? limit
-            pcm.append(engine.pcm(text: String(text[start..<end]), speed: speed))
-            start = end
-        }
-        guard !pcm.isEmpty else { throw Failure.emptyAudio }
-        return Self.wave(pcm, sampleRate: engine.sampleRate)
+        return try await Self.renderer.render(directory: directory, bank: bank, speaker: speaker,
+                                              text: text, rate: rate, followsSystemRate: followsSystemRate)
     }
 
-    private func synthesisEngine() throws -> Model {
-        if let synthesizer { return synthesizer }
-        let engine = try Model(directory: directory, modelFile: Self.modelFile, rules: Self.rules)
-        synthesizer = engine
-        return engine
+    // Serialize native calls and release the previous model before loading another bank.
+    private actor Renderer {
+        private var cached: (directory: URL, model: Model)?
+
+        func release(_ directory: URL? = nil) {
+            if directory == nil || cached?.directory == directory { cached = nil }
+        }
+
+        func render(directory: URL, bank: VoiceBank?, speaker: Int, text: String,
+                    rate: Int, followsSystemRate: Bool) throws -> Data {
+            try Task.checkCancellation()
+            if cached?.directory != directory {
+                cached = nil
+                let weights = bank?.files.first(where: { $0.path.hasSuffix(".onnx") })?.path ?? OfflineSpeechSynthesizer.modelFile
+                let model = try Model(directory: directory, modelFile: weights, rules: OfflineSpeechSynthesizer.rules)
+                cached = (directory, model)
+            }
+            guard let engine = cached?.model, speaker >= 0, speaker < (bank?.count ?? 1),
+                  bank == nil || speaker < Int(SherpaOnnxOfflineTtsNumSpeakers(engine.handle)) else {
+                throw Failure.initialization
+            }
+            let speed: Float = followsSystemRate ? 1 : min(max(Float(rate + 5) / 10, 0.5), 2.5)
+            var pcm = Data()
+            var start = text.startIndex
+            while start < text.endIndex {
+                try Task.checkCancellation()
+                let limit = text.index(start, offsetBy: 240, limitedBy: text.endIndex) ?? text.endIndex
+                let end = limit == text.endIndex ? limit : text[start..<limit].lastIndex(where: { "。！？；.!?\n".contains($0) })
+                    .map { text.index(after: $0) } ?? limit
+                pcm.append(engine.pcm(text: String(text[start..<end]), speed: speed, speaker: speaker))
+                start = end
+            }
+            guard !pcm.isEmpty else { throw Failure.emptyAudio }
+            return OfflineSpeechSynthesizer.wave(pcm, sampleRate: engine.sampleRate)
+        }
     }
 
     private final class Model {
@@ -488,8 +618,9 @@ actor OfflineSpeechSynthesizer {
 
         deinit { SherpaOnnxDestroyOfflineTts(handle) }
 
-        func pcm(text: String, speed: Float) -> Data {
+        func pcm(text: String, speed: Float, speaker: Int) -> Data {
             var config = SherpaOnnxGenerationConfig()
+            config.sid = Int32(speaker)
             config.speed = speed
             config.silence_scale = 0.2
             guard let audio = SherpaOnnxOfflineTtsGenerateWithConfig(handle, text, &config, nil, nil) else { return Data() }

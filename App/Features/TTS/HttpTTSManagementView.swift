@@ -144,6 +144,9 @@ struct HttpTTSManagementView: View {
             } footer: {
                 Text("下载一次即可离线朗读，书籍正文留在设备上。")
             }
+            Section("离线多音色语音包") {
+                VoiceBankControls()
+            }
             Section("自定义 HTTP TTS 引擎") {
                 let engines = model.engines
                 ForEach(engines) { engine in
@@ -444,5 +447,115 @@ private struct HttpTTSJSONDocument: FileDocument {
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
+    }
+}
+
+@MainActor
+final class VoiceBankLibrary: ObservableObject {
+    static let shared = VoiceBankLibrary()
+    @Published private(set) var states: [VoiceBank: OfflineSpeechSynthesizer.InstallationState] = [:]
+    var installed: [VoiceBank] { VoiceBank.allCases.filter { states[$0] == .installed } }
+
+    private init() {
+        for bank in VoiceBank.allCases {
+            Task {
+                for await state in await bank.engine.installationUpdates() {
+                    states[bank] = state
+                }
+            }
+        }
+    }
+
+    func refresh() async {
+        for bank in VoiceBank.allCases where states[bank] == nil {
+            let state = await bank.engine.currentInstallationState()
+            if states[bank] == nil { states[bank] = state }
+        }
+    }
+
+    func choose(_ speaker: Int, in bank: VoiceBank) {
+        objectWillChange.send()
+        UserDefaults.standard.set(speaker, forKey: bank.tag + ".speaker")
+    }
+}
+
+struct VoiceNumberPicker: View {
+    let bank: VoiceBank
+    @Binding var speaker: Int
+    var body: some View {
+        VStack {
+            Stepper("音色 \(speaker + 1) / \(bank.count)", value: $speaker, in: 0...(bank.count - 1))
+                .monospacedDigit()
+            Slider(value: Binding(get: { Double(speaker) }, set: { speaker = Int($0.rounded()) }),
+                   in: 0...Double(bank.count - 1), step: 1)
+                .accessibilityLabel("音色编号").accessibilityValue("\(speaker + 1)")
+        }
+    }
+}
+
+struct VoiceBankControls: View {
+    @ObservedObject private var library = VoiceBankLibrary.shared
+    @StateObject private var preview = ReaderSpeechController()
+    @AppStorage("appTtsEngine") private var global = ""
+    @State private var removing: VoiceBank?
+    @State private var audition: OfflineVoice?
+
+    var body: some View {
+        ForEach(VoiceBank.allCases) { bank in
+            VStack(alignment: .leading, spacing: 10) {
+                Text("\(bank.title) · \(bank.count) 种音色").font(.headline)
+                controls(bank, library.states[bank] ?? .checking)
+            }
+            .padding(.vertical, 6)
+            .buttonStyle(.borderless)
+        }
+        Text("按需下载，离线合成。多人朗读可为每个角色单独选音色。不同语音包之间切换需要重新加载模型。")
+            .font(.footnote).foregroundStyle(.secondary)
+            .onDisappear { preview.stop() }
+            .alert(item: $removing) { bank in
+                Alert(title: Text("删除 \(bank.title) 语音包？"), message: Text("再次使用这个语音包的角色前需要重新下载。"),
+                      primaryButton: .destructive(Text("删除")) {
+                          preview.stop()
+                          if global == bank.tag { global = "" }
+                          Task { await bank.engine.uninstall() }
+                      }, secondaryButton: .cancel(Text("取消")))
+            }
+    }
+
+    @ViewBuilder
+    private func controls(_ bank: VoiceBank, _ state: OfflineSpeechSynthesizer.InstallationState) -> some View {
+        let bytes = bank.files.reduce(Int64(0)) { $0 + $1.bytes }
+        switch state {
+        case .checking: ProgressView("正在检查…")
+        case .verifying: ProgressView("校验中…")
+        case .downloading(let received):
+            ProgressView(value: Double(received), total: Double(bytes))
+            Button("取消下载") { Task { await bank.engine.cancelInstallation() } }
+        case .failed, .unavailable:
+            if case .failed(let reason) = state { Text(reason).font(.caption).foregroundStyle(.red) }
+            Button("下载（\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))）", systemImage: "arrow.down.circle") {
+                Task { try? await bank.engine.install() }
+            }
+        case .installed:
+            let voice = bank.preferred
+            VoiceNumberPicker(bank: bank, speaker: Binding(get: { voice.speaker }, set: {
+                preview.stop()
+                library.choose($0, in: bank)
+            }))
+            HStack {
+                Button(audition == voice && preview.hasActivePlayback ? "停止" : "试听") {
+                    if audition != voice { preview.stop() }
+                    audition = voice
+                    preview.toggleSynthesized(.bank(voice), text: "晨光透过窗帘，照亮了书桌上摊开的书。")
+                }
+                Spacer()
+                Button(global == bank.tag ? "全局使用中" : "设为全局") { global = bank.tag }.disabled(global == bank.tag)
+                Spacer()
+                Button("删除", role: .destructive) { removing = bank }
+            }
+            if audition == voice, let error = preview.errorMessage {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
     }
 }

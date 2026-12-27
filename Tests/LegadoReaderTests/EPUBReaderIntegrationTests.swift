@@ -255,6 +255,42 @@ final class EPUBReaderIntegrationTests: XCTestCase {
         XCTAssertFalse(model.showsControls)
     }
 
+    func testTextQuoteReturnsToVisibleParagraphWithinSplitSpine() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".epub")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try makeEPUB(at: url, paragraphsBeforeNote: 120)
+        let report = try LocalBookService().openFile(at: url)
+        let body = try XCTUnwrap(report.chapters.first { $0.startFragmentId == "body" })
+        let anchor = EPUBTextAnchor(after: "图文正文。第73段还有内容。", progression: 0.1)
+        let model = EPUBReaderModel(book: report.book, chapters: report.chapters, initialIndex: body.index,
+                                    restoresSavedLocation: false, returnAnchor: anchor)
+        await model.open(preferences: .init(fontSize: 1.25))
+        let navigator = try XCTUnwrap(model.navigator)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = navigator
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        try await waitForLocation("Text/chapter.xhtml", in: model)
+        try await waitForJavaScript("""
+            (() => {
+                const r = document.getElementById("para73")?.getBoundingClientRect();
+                return !!r && r.right > 0 && r.left < innerWidth && r.top < innerHeight && r.bottom > 0;
+            })()
+            """, in: navigator)
+        let position = await model.textReaderPosition()
+        XCTAssertEqual(position.index, body.index)
+        let quote = try XCTUnwrap(position.anchor)
+        XCTAssertGreaterThan(quote.progression, 0.25)
+        XCTAssertTrue(quote.after.contains("段还有内容"))
+        let chapter = (0..<120).map { "图文正文。第\($0)段还有内容。" }.joined(separator: "\n")
+        let mapped = quote.resolve(in: chapter)
+        XCTAssertGreaterThan(mapped, chapter.utf16.count / 4)
+        XCTAssertLessThanOrEqual(mapped, (chapter as NSString).range(of: "第73段").location)
+    }
+
     private func waitForLocation(_ path: String, in model: EPUBReaderModel) async throws {
         // Readium reports locations after the spread has finished laying out.
         for _ in 0..<100 {
@@ -273,7 +309,9 @@ final class EPUBReaderIntegrationTests: XCTestCase {
     }
 
     private func makeEPUB(at url: URL, paragraphsBeforeNote: Int = 0) throws {
-        let paragraphs = String(repeating: "<p>图文正文。上一节还有内容。</p>", count: paragraphsBeforeNote)
+        let paragraphs = (0..<paragraphsBeforeNote).map {
+            "<p id=\"para\($0)\">图文正文。第\($0)段还有内容。</p>"
+        }.joined()
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABgCAIAAAAip+O/AAABxklEQVR4nNXCA3YjAABF0becsW12bNdIGptt7Nq2bXeMjc06/j2XI8UG6RwtMUrnWGmtdI6XmaRzotwsnZMVFumcqrRK53SVTTpnqu3SOVvjkM45g1M6540u6VyodUvnoskjnUtmr3QuW3zSuWL1S+eqLSCda/agdK47QtK54QxL56arTjq33PXSue2JSOeONyqdu76YdO7549K5H0hI50EwKZ2HoZR0isJp6Tyqy0jncX1WOk8iOek8jeal8yxWkM7zeIN0XiQapfMy2SSdV6lm6bxOt0jnTaZVOm+zbdJ5l2uXzvt8h3Q+FDql87GhSzqfGrul87mpRzpfmnulU9zSJ52S1n7plLYNSKesfVA65R1D0qnoHJZOZdeIdKq6R6VT3TMmnZrecekY+iakY+yflE7twJR0TIPT0jEPzUjHMjwrHevInHRso/PSsY8tSMcxvigd58SSdFyTy9JxT61IxzO9Kh3vzJp0fLPr0vHPbUgnML8pneDClnRCi9vSCS/tSKdueVc69St70oms7ksnunYgndj6oXTiG1+lk9j8Jp3k1nfppLZ/SCe981M6md1f0snu/ZZObv+PdPIHf6VTOPwn/T/zbe3/96qaXAAAAABJRU5ErkJggg==")!
         let files: [(String, Data)] = [
             ("mimetype", Data("application/epub+zip".utf8)),

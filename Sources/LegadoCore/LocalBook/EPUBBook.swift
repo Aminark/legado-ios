@@ -473,3 +473,91 @@ private final class EPUBXMLNode: NSObject, XMLParserDelegate {
         _ = stack.popLast()
     }
 }
+
+/// A short quote around a UTF-16 boundary survives reflow, whitespace changes,
+/// punctuation cleanup and inserted illustration markup. Only the fraction is
+/// used when the quote was removed by a replacement rule.
+public struct EPUBTextAnchor: Sendable {
+    public let before: String
+    public let after: String
+    public let progression: Double
+
+    public init(before: String = "", after: String = "", progression: Double) {
+        self.before = String(before.suffix(64))
+        self.after = String(after.prefix(64))
+        self.progression = progression.isFinite ? min(max(progression, 0), 1) : 0
+    }
+
+    public init(text: String, offset: Int) {
+        let body = text as NSString
+        let point = Self.boundary(offset, in: body)
+        let left = max(0, point - 96)
+        let right = min(body.length, point + 96)
+        self.init(before: body.substring(with: NSRange(location: left, length: point - left)),
+                  after: body.substring(with: NSRange(location: point, length: right - point)),
+                  progression: Double(point) / Double(max(body.length, 1)))
+    }
+
+    private static func boundary(_ offset: Int, in text: NSString) -> Int {
+        guard text.length > 0 else { return 0 }
+        return text.rangeOfComposedCharacterSequence(at: min(max(0, offset), text.length - 1)).location
+    }
+
+    public func resolve(in text: String) -> Int {
+        let body = text as NSString
+        let estimate = Int((progression * Double(body.length)).rounded())
+        guard body.length > 0, !after.isEmpty else { return Self.boundary(estimate, in: body) }
+        let right = Self.clean(after).value as NSString
+        let left = Self.clean(before).value as NSString
+        let normalized = Self.clean(text)
+        let haystack = normalized.value as NSString
+        // Search progressively shorter prefixes. Prefer agreement on the
+        // preceding words, then the nearest occurrence in reading order.
+        var length = min(right.length, 32)
+        while length >= min(4, right.length), length > 0 {
+            let needle = right.substring(to: length)
+            var best: (point: Int, context: Int, distance: Int)?
+            var start = 0
+            while start + length <= haystack.length {
+                let found = haystack.range(of: needle, options: .literal,
+                                           range: NSRange(location: start, length: haystack.length - start))
+                guard found.location != NSNotFound, found.location < normalized.offsets.count else { break }
+                let point = normalized.offsets[found.location]
+                var common = 0
+                while common < min(left.length, found.location, 24),
+                      left.character(at: left.length - common - 1) == haystack.character(at: found.location - common - 1) {
+                    common += 1
+                }
+                let distance = abs(point - estimate)
+                if common > (best?.context ?? -1) || (common == best?.context && distance < (best?.distance ?? .max)) {
+                    best = (point, common, distance)
+                }
+                start = found.location + 1
+            }
+            if let best { return Self.boundary(best.point, in: body) }
+            if length <= 4 { break }
+            length = max(4, length / 2)
+        }
+        return Self.boundary(estimate, in: body)
+    }
+
+    private static func clean(_ input: String) -> (value: String, offsets: [Int]) {
+        var offsets: [Int] = []
+        var text = ""
+        var position = 0
+        let ignored = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.controlCharacters)
+        var images = ChapterImageMarkup.ranges(in: input).map { NSRange($0, in: input) }.makeIterator()
+        var image = images.next()
+        for scalar in input.unicodeScalars {
+            defer { position += scalar.utf16.count }
+            if let range = image, position >= NSMaxRange(range) { image = images.next() }
+            if let range = image, NSLocationInRange(position, range) { continue }
+            guard !ignored.contains(scalar) else { continue }
+            text.unicodeScalars.append(scalar)
+            offsets.append(position)
+            if scalar.utf16.count == 2 { offsets.append(position) }
+        }
+        let simplified = ChineseScriptConverter().convert(text, mode: .simplified)
+        return (simplified.utf16.count == offsets.count ? simplified : text, offsets)
+    }
+}

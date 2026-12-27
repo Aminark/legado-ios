@@ -631,13 +631,14 @@ private struct CastVoiceEditor: View {
             switch voice {
             case .system: self = .system
             case .edge: self = .edge
-            case .offline: self = .offline
+            case .offline, .bank: self = .offline
             case .http: self = .http
             }
         }
     }
 
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var banks = VoiceBankLibrary.shared
     @State private var source = Source.system
     @State private var voices: [AVSpeechSynthesisVoice] = []
     @State private var audition: CastVoice?
@@ -647,7 +648,7 @@ private struct CastVoiceEditor: View {
     private var selection: CastVoice { cast.profile.voice(for: role) }
     private var sources: [Source] {
         var result: [Source] = [.system, .edge]
-        if offlineInstalled { result.append(.offline) }
+        if offlineInstalled || !banks.installed.isEmpty { result.append(.offline) }
         if !engines.isEmpty { result.append(.http) }
         return result
     }
@@ -770,7 +771,17 @@ private struct CastVoiceEditor: View {
                     row(.edge(voice.rawValue), voice.name)
                 }
             case .offline:
-                row(.offline, OfflineSpeechSynthesizer.engineName)
+                if offlineInstalled { row(.offline, OfflineSpeechSynthesizer.engineName) }
+                ForEach(banks.installed) { bank in
+                    let current = roleVoice(in: bank)
+                    row(.bank(current), current.name)
+                    if selection == .bank(current) {
+                        VoiceNumberPicker(bank: bank, speaker: Binding(get: { current.speaker }, set: {
+                            sample.stop()
+                            select(.bank(OfflineVoice(bank: bank, speaker: $0)))
+                        })).padding(.horizontal, 12)
+                    }
+                }
             case .http:
                 ForEach(engines) { engine in
                     if case .http(let id, let token) = selection, id == engine.id {
@@ -786,6 +797,11 @@ private struct CastVoiceEditor: View {
         }
         .padding(6)
         .background(ReadingTheme.groupedCanvas, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func roleVoice(in bank: VoiceBank) -> OfflineVoice {
+        if case .bank(let voice) = selection, voice.bank == bank { return voice }
+        return bank.preferred
     }
 
     private func localeName(_ locale: String) -> String {

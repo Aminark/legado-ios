@@ -12,6 +12,7 @@
 
 - [sherpa-onnx 2.0.3](https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.3)（Apache-2.0）和 [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）用于设备上的语音合成。
 - [MeloTTS 中文模型](https://huggingface.co/csukuangfj/vits-melo-tts-zh_en)（MIT，Copyright 2024 MyShell.ai）由用户在 App 内下载，模型许可证随模型一并保存。
+- 多音色模型可由用户按需下载，应用及源码不包含模型权重。参见 [sherpa-onnx VITS 模型说明](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/vits.html) 和各自的模型仓库 [LL](https://huggingface.co/csukuangfj/sherpa-onnx-vits-zh-ll)、[Fanchen C](https://huggingface.co/csukuangfj/vits-zh-hf-fanchen-C)、[Theresa](https://huggingface.co/csukuangfj/vits-zh-hf-theresa)。使用模型时请遵守对应发布者的使用条件。
 - 许可文本见 [OfflineTTS-LICENSE.txt](App/Resources/OfflineTTS-LICENSE.txt)。
 
 ## MsEdgeTTS

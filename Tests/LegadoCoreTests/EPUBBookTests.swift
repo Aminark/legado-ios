@@ -255,3 +255,18 @@ struct EPUBBookTests {
         #expect(try service.loadContent(book: report.book, chapter: report.chapters[1]).content == "第二章\n先读")
     }
 }
+
+extension EPUBBookTests {
+    @Test func resolvesEPUBQuotesAcrossIllustrationsAndRepeatedLines() {
+        let text = "🌤️第一段\n窗外的风吹过。\n第二段<img src=\"cover.jpg\" />\n窗外的风，吹过。"
+        let anchor = EPUBTextAnchor(before: "第二段", after: "窗外的風吹過。", progression: 0.05)
+        #expect(anchor.resolve(in: text) == (text as NSString).range(of: "窗外", options: .backwards).location)
+        let htmlText = "第一段窗外的風吹過。第二段窗外的風吹過。"
+        let point = (text as NSString).range(of: "风", options: .backwards).location
+        let back = EPUBTextAnchor(text: text, offset: point)
+        #expect(back.resolve(in: htmlText) == (htmlText as NSString).range(of: "風", options: .backwards).location)
+        #expect(EPUBTextAnchor(after: "没有匹配", progression: 0.5).resolve(in: "甲😀乙") == 1)
+        #expect(EPUBTextAnchor(progression: .nan).resolve(in: "") == 0)
+        #expect(EPUBTextAnchor(progression: 3).resolve(in: "正文") == 1)
+    }
+}

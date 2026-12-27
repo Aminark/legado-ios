@@ -845,3 +845,50 @@ private actor InterruptedVoiceTransport: StreamingHTTPTransport {
         return bytes
     }
 }
+
+extension ReaderSpeechControllerTests {
+    func testBankIdentitySurvivesCastStorageAndBounds() throws {
+        XCTAssertEqual(VoiceBank.allCases.map(\.count), [5, 187, 804])
+        for bank in VoiceBank.allCases {
+            XCTAssertEqual(VoiceBank.named(bank.tag), bank)
+            XCTAssertEqual(OfflineVoice(bank: bank, speaker: -1).speaker, 0)
+            let voice = OfflineVoice(bank: bank, speaker: Int.max)
+            XCTAssertEqual(voice.speaker, bank.count - 1)
+            let cast = CastVoice.bank(voice)
+            XCTAssertEqual(try JSONDecoder().decode(CastVoice.self, from: JSONEncoder().encode(cast)), cast)
+            XCTAssertEqual(bank.files.count, Set(bank.files.map(\.path)).count)
+            XCTAssertTrue(bank.files.allSatisfy { $0.bytes > 0 && $0.checksum.count == 64 })
+        }
+    }
+
+    /// Optional local integration test. Place the three pinned repositories under Documents/TestVoices.
+    func testDownloadedBanksProduceAudioAtBothEnds() async throws {
+        let root = try XCTUnwrap(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first)
+            .appendingPathComponent("TestVoices")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "需要下载离线语音测试数据")
+        for bank in VoiceBank.allCases {
+            let directory = root.appendingPathComponent(bank.rawValue)
+            for file in bank.files {
+                let data = try Data(contentsOf: directory.appendingPathComponent(file.path), options: .mappedIfSafe)
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard digest == file.checksum else { return XCTFail("Unexpected file: \(file.path)") }
+            }
+            let engine = OfflineSpeechSynthesizer(directory: directory, bank: bank)
+            var previous = Data()
+            for speaker in [0, bank.count - 1] {
+                let start = Date()
+                let audio = try await engine.audio(text: "清晨，窗外传来一阵清脆的鸟鸣。", rate: 5,
+                                                   followsSystemRate: true, speaker: speaker)
+                let elapsed = Date().timeIntervalSince(start)
+                XCTAssertEqual(audio.prefix(4), Data("RIFF".utf8))
+                XCTAssertGreaterThan(audio.count, 8044)
+                XCTAssertTrue(audio.dropFirst(44).contains { $0 != 0 })
+                XCTAssertNotEqual(audio, previous)
+                previous = audio
+                let rate = audio.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self)) }
+                print("BankCheck \(bank.title) #\(speaker + 1) \(elapsed)s for \(Double(audio.count - 44) / Double(rate * 2))s")
+            }
+        }
+        await OfflineSpeechSynthesizer.releaseIdleModel()
+    }
+}

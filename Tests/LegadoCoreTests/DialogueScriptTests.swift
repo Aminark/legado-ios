@@ -275,4 +275,22 @@ struct DialogueScriptTests {
         let trailing = first + "。”"
         #expect(DialogueScript(text: trailing).lines().map(\.text).joined() == trailing)
     }
+
+    @Test func gesturesUseKnownSubjectsAndPreserveUncertainTurns() {
+        #expect(roles("顾平打开房门。“快进来！”") == [.named("顾平")])
+        #expect(roles("“快走。”林青山拿起背包。") == [.named("林青山")])
+        #expect(roles("叶青放下手里的书：“天亮了。”") == [.named("叶青")])
+        let people: Set<String> = ["沈岚", "顾平"]
+        for snippet in ["沈岚放下手中的茶杯。“明天再来。”", "“休息吧。”沈岚擦了擦额头的汗。",
+                        "沈岚推开门，朝顾平招手。“还不进来？”"] {
+            #expect(roles(snippet, names: people) == [.named("沈岚")])
+        }
+        #expect(roles("“车来了。”小顾收起雨伞。", aliases: ["小顾": "顾平"]) == [.named("顾平")])
+        for snippet in ["“顾平，慢点！”顾平闻声回头。", "“欢迎光临。”沈岚听见身后有人说话。",
+                        "“很快就好。”顾平听到这句话，立即站起来。", "沈岚放下笔。“怎么了？”顾平推开门。",
+                        "“顾平，等等！”顾平停下脚步。", "沈岚走到大厅。广播里响起：“请进站。”"] {
+            #expect(roles(snippet, names: people) == [.dialogue])
+        }
+        #expect(roles("顾平说：“别动！”沈岚抬起头。", names: people) == [.named("顾平")])
+    }
 }

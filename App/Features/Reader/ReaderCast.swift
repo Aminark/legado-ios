@@ -8,6 +8,7 @@ enum CastVoice: Codable, Hashable, Sendable {
     case edge(String)
     case http(Int64, String)
     case offline
+    case bank(OfflineVoice)
 
     static let standard = Self.system("", 100)
 
@@ -42,6 +43,7 @@ enum CastVoice: Codable, Hashable, Sendable {
             let name = engines.first { $0.id == id }?.name ?? "引擎已移除"
             return voice.isEmpty ? name : "\(name) · \(voice)"
         case .offline: return OfflineSpeechSynthesizer.engineName
+        case .bank(let voice): return voice.name
         }
     }
 }

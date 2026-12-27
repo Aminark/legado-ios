@@ -328,10 +328,31 @@ private struct SpeakerReader {
         var person = speaker(in: last)
         // A reporting verb may have its subject in the preceding action clause.
         if person == "", previous.count > 1 { person = actor(in: previous[previous.count - 2]) ?? "" }
-        if person == nil, colon { person = labelSubject(last) }
+        if person == nil, colon { person = actionName(in: last) ?? labelSubject(last) }
         if let candidate = person ?? carried ?? speaker(in: tail) {
             let attribution = person != nil ? last : (carried == nil ? tail : "")
             return identify(candidate, line: line, attribution: attribution) ?? .dialogue
+        }
+        // An action can frame a full utterance. Keep inline quotations and
+        // people reacting to the line out of the attribution path.
+        let terminal = end >= start + 3 && UnicodeScalar(text.character(at: end - 2))
+            .map { "。！？?!…".unicodeScalars.contains($0) } == true
+        if terminal && !colon {
+            let opening = text.substring(with: NSRange(location: start + 1, length: min(25, end - start - 2)))
+            let reply = Self.listenerCues.contains { tail.contains($0) }
+            if reply { return .dialogue }
+            if let subject = actor(in: tail), Self.isVocative(subject, opening) { return .dialogue }
+            let separators = CharacterSet(charactersIn: "。！？!?；;”」』’\"＂")
+            let precedingSentence = before.trimmingCharacters(in: separators)
+                .components(separatedBy: separators).last ?? ""
+            let leftAction = before.last.map { "。，,！？!?；;".contains($0) } == true
+                ? actionName(in: precedingSentence) : nil
+            let rightAction = actionName(in: tail)
+            if let leftAction, let rightAction, leftAction != rightAction { return .dialogue }
+            if let name = rightAction ?? leftAction {
+                guard !Self.isVocative(name, opening) else { return .dialogue }
+                if let role = identify(name, line: line) { return role }
+            }
         }
         if !colon, let preceding = before.last, !"。！？!?".contains(preceding) {
             if "”」』’\"＂".contains(preceding), lastLine == line, let name = recent.last { return .named(name) }
@@ -348,6 +369,53 @@ private struct SpeakerReader {
             return identify(prior, line: line) ?? .dialogue
         }
         return .dialogue
+    }
+
+    private static let listenerCues = ["闻声", "聞聲", "闻言", "听到", "听见", "听罢", "聽見",
+                                       "聽到", "听着", "被叫", "吓了", "吓得", "这句话", "这番话", "这话"]
+    // Before a role has been introduced, only accept a conventional short
+    // personal name with a strong physical cue. Registered aliases always win.
+    private static let surnames = Set("赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜谢邹苏潘葛范彭郎鲁韦马方唐罗薛伍余米贝姚孟顾尹江钟徐林叶萧白宋夏洛陆温刘程黄邓高梁杜段任柳傅莫胡郭肖郝卢熊武丁贺乔穆楚欧宁尉商简黎冉贾鄭劉陳張趙蘇顧葉陸蕭")
+    private static let movement = try! NSRegularExpression(pattern:
+        #"^(?:正好|连忙|轻轻|慢慢|顺手|随手|忙|又|便|也)?(?:放下|搁下|端起|举起|拿起|收起|拉开|推开|打开|关上|抬起|扬起|弯下|转过|转身|伸出|伸手|指着|拍了|拍着|摆手|招了|招手|挥手|握住|递给|将手|摸了|揉了|擦了|掏出|抽出|从.{1,10}(?:取出|掏出|拿出)|撇了|皱起|眨了|挑眉|挑了|耸了|咧嘴|抿了|咬了|笑着|笑了|叹了|站起|起身|坐下|走到|停下|俯身|摇头|点头|愣了|抬头|低头|放開|揮手|舉起|點頭|搖頭)"#)
+
+    private static func isVocative(_ name: String, _ words: String) -> Bool {
+        let words = words.trimmingCharacters(in: padding)
+        return !name.isEmpty && words.hasPrefix(name) && words.dropFirst(name.count).first.map {
+            "，、！! ,：:？?".contains($0)
+        } == true
+    }
+
+    private func actionName(in sentence: String) -> String? {
+        let clauses = sentence.components(separatedBy: Self.stops).filter { !$0.isEmpty }
+        guard !clauses.isEmpty, clauses.count <= 3,
+              !Self.listenerCues.contains(where: sentence.contains),
+              !["广播", "声音", "有人", "传来", "傳來", "响起"].contains(where: sentence.contains) else { return nil }
+        var found: String?
+        for clause in clauses {
+            let value = clause.trimmingCharacters(in: Self.padding)
+            // Only a subject at the start of the clause is eligible. A name
+            // after an action or a preposition is frequently its object.
+            let maxLength = min(16, max(1, value.count - 1))
+            for length in (1...maxLength).reversed() {
+                let name = String(value.prefix(length))
+                let known = names.contains(name)
+                let plausible = (2...3).contains(length) && name.first.map(Self.surnames.contains) == true
+                    && valid(name) && !["白天", "叶子", "夏天", "林中", "周围", "门口"].contains(name)
+                guard known || plausible else { continue }
+                let predicate = String(value.dropFirst(length))
+                guard Self.movement.firstMatch(in: predicate, range: NSRange(predicate.startIndex..., in: predicate)) != nil else {
+                    if known { return nil }
+                    continue
+                }
+                // Avoid absorbing an adverb into a new character's name.
+                if !known && length == 3 && name.last.map({ "又也便忙才正".contains($0) }) == true { continue }
+                if let found, found != name { return nil }
+                found = name
+                break
+            }
+        }
+        return found
     }
 
     private func labelSubject(_ label: String) -> String? {

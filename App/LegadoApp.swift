@@ -99,6 +99,9 @@ struct LegadoApp: App {
                 .onChange(of: wifiOnly) { value in
                     Task { await OfflineEditions.shared.configureAutomaticCaching(enabled: cacheUpdates, wifiOnly: value) }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    Task { await OfflineSpeechSynthesizer.releaseIdleModel() }
+                }
                 .onReceive(bookLibrary.bookURLChanges) { change in
                     ReaderCast.transfer(from: change.from, to: change.to)
                 }

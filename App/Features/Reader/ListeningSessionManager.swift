@@ -46,6 +46,7 @@ final class ListeningSessionManager: ObservableObject {
         enum EngineKind {
             case system
             case offline
+            case bank(OfflineVoice)
             case edge(EdgeSpeechVoice)
             case http(HttpTTS)
         }
@@ -295,6 +296,8 @@ final class ListeningSessionManager: ObservableObject {
                     author: active.book.author
                 )
                 switch config.engineKind {
+                case .bank(let voice):
+                    self.speech.speakSynthesized(.bank(voice), text: prose, continuesAcrossChapters: true, startSegment: 0)
                 case .offline:
                     self.speech.speakSynthesized(.offline, text: prose, continuesAcrossChapters: true, startSegment: 0)
                 case .edge(let voice):

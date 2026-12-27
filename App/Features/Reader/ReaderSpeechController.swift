@@ -111,11 +111,13 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
 final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency AVSpeechSynthesizerDelegate, @preconcurrency AVAudioPlayerDelegate {
     enum SynthesisEngine {
         case offline
+        case bank(OfflineVoice)
         case edge(EdgeSpeechVoice)
 
         var name: String {
             switch self {
             case .offline: OfflineSpeechSynthesizer.engineName
+            case .bank(let voice): voice.name
             case .edge: EdgeSpeechSynthesizer.engineName
             }
         }
@@ -124,6 +126,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             switch self {
             case .offline:
                 try await OfflineSpeechSynthesizer.shared.audio(text: text, rate: rate, followsSystemRate: followsSystemRate)
+            case .bank(let voice):
+                try await voice.audio(text: text, rate: rate, followsSystemRate: followsSystemRate)
             case .edge(let voice):
                 try await EdgeSpeechSynthesizer.shared.audio(text: text, voice: voice, rate: rate, followsSystemRate: followsSystemRate)
             }
@@ -1276,6 +1280,10 @@ extension ReaderSpeechController {
         case .offline:
             return Task {
                 try await OfflineSpeechSynthesizer.shared.audio(text: part.line.text, rate: rate, followsSystemRate: follows)
+            }
+        case let .bank(voice):
+            return Task {
+                try await voice.audio(text: part.line.text, rate: rate, followsSystemRate: follows)
             }
         case let .edge(raw):
             guard let voice = EdgeSpeechVoice(rawValue: raw) else { return nil }

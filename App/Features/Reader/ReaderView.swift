@@ -120,10 +120,12 @@ struct ReaderView: View {
     @State private var isWaitingForPreviousChapter = false
     @State private var httpTTSEngines: [HttpTTS] = []
     @State private var hasLoadedSpeechEngines = false
+    @ObservedObject private var voiceBanks = VoiceBankLibrary.shared
     @State private var offlineInstallation = OfflineSpeechSynthesizer.InstallationState.checking
     @State private var startsSpeechFromEPUB = false
     @State private var speechChapterLoad: (generation: Int, task: Task<Void, Never>)?
-    @State private var pendingEPUBProgression: Double?
+    @State private var pendingEPUBAnchor: EPUBTextAnchor?
+    @State private var originalLayoutAnchor: EPUBTextAnchor?
     @State private var progressSaveTask: Task<Void, Never>?
     @State private var progressSaveGeneration = 0
     @State private var speechStartGeneration = 0
@@ -316,8 +318,9 @@ struct ReaderView: View {
             ReaderAudioView(model: model, library: library, activity: activity, onFinish: onFinish)
         } else if isLocalEPUB, (sessionEPUBMode ?? defaultEPUBMode) == .original {
             EPUBReaderView(book: book, chapters: model.chapters, initialIndex: model.currentIndex,
-                           restoresSavedLocation: sessionEPUBMode == nil) { chapterIndex, progression, autoStartSpeech in
-                pendingEPUBProgression = progression
+                           restoresSavedLocation: sessionEPUBMode == nil, returnAnchor: originalLayoutAnchor) { chapterIndex, anchor, autoStartSpeech in
+                originalLayoutAnchor = nil
+                pendingEPUBAnchor = anchor
                 startsSpeechFromEPUB = autoStartSpeech
                 if autoStartSpeech { speechChaptersRemaining = ttsChapterTimer }
                 model.select(index: chapterIndex)
@@ -680,10 +683,13 @@ struct ReaderView: View {
         if needsInitialPosition { readerPosition = model.requestedPosition }
         await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [])
         guard !Task.isCancelled, generation == model.chapterLoadGeneration else { return }
-        if let progression = pendingEPUBProgression {
-            pendingEPUBProgression = nil
-            let clamped = min(max(progression, 0), 1)
-            let mapped = Int((Double(max(model.content.utf16.count - 1, 0)) * clamped).rounded())
+        var preciseSpeechStart: Int?
+        if let anchor = pendingEPUBAnchor {
+            let content = model.content
+            let mapped = await Task.detached(priority: .userInitiated) { anchor.resolve(in: content) }.value
+            guard !Task.isCancelled, generation == model.chapterLoadGeneration else { return }
+            pendingEPUBAnchor = nil
+            preciseSpeechStart = mapped
             readerPosition = pageAnimation == 3
                 ? continuousPosition(mapped, content: model.content)
                 : min(mapped, max(model.content.utf16.count - 1, 0))
@@ -717,7 +723,7 @@ struct ReaderView: View {
             startsSpeechFromEPUB = false
             configureSpeech()
             startSpeechTimers()
-            startConfiguredSpeech()
+            startConfiguredSpeech(from: preciseSpeechStart)
         }
         // Keep progress writes ordered without holding up playback.
         await pending?.value
@@ -1929,6 +1935,8 @@ struct ReaderView: View {
                 Button(EPUBReadingMode.original.title, systemImage: "book") {
                     showsReaderMenu = false
                     checkpointReadingActivity()
+                    let point = isListeningCurrentBook ? followTracker.spokenOffset : readerPosition
+                    originalLayoutAnchor = EPUBTextAnchor(text: model.content, offset: point)
                     sessionEPUBMode = .original
                 }
                 Button("本章插图", systemImage: "photo.on.rectangle") {
@@ -3709,6 +3717,9 @@ struct ReaderView: View {
                         if offlineInstallation.isInstalled {
                             Text(OfflineSpeechSynthesizer.engineName).tag(OfflineSpeechSynthesizer.engineTag)
                         }
+                        ForEach(voiceBanks.installed) { bank in
+                            Text(bank.preferred.name).tag(bank.tag)
+                        }
                         ForEach(httpTTSEngines) { engine in
                             Text(engine.name).tag(String(engine.id))
                         }
@@ -3720,6 +3731,9 @@ struct ReaderView: View {
                         if offlineInstallation.isInstalled {
                             Text(OfflineSpeechSynthesizer.engineName).tag(OfflineSpeechSynthesizer.engineTag)
                         }
+                        ForEach(voiceBanks.installed) { bank in
+                            Text(bank.preferred.name).tag(bank.tag)
+                        }
                         ForEach(httpTTSEngines) { engine in
                             Text(engine.name).tag(String(engine.id))
                         }
@@ -3729,6 +3743,9 @@ struct ReaderView: View {
                     }
                     if !offlineInstallation.isInstalled {
                         OfflineSpeechModelControls(installation: offlineInstallation)
+                    }
+                    DisclosureGroup("离线多音色语音包") {
+                        VoiceBankControls()
                     }
                     Picker("系统声音", selection: $systemTTSVoice) {
                         Text("系统默认中文声音").tag("")
@@ -4286,6 +4303,7 @@ struct ReaderView: View {
         if let synth = selectedSynthesisEngine {
             switch synth {
             case .offline: engineKind = .offline
+            case .bank(let voice): engineKind = .bank(voice)
             case .edge(let voice): engineKind = .edge(voice)
             }
         } else if let http = selectedHTTPEngine {
@@ -4487,6 +4505,7 @@ struct ReaderView: View {
             continueSpeechToNextPage()
             return
         }
+        followTracker.updateSpokenLocation(chapterIndex: model.currentIndex, offset: start)
         if cast.profile.enabled {
             let parts = cast.parts(range: pageRange, engines: httpTTSEngines)
             if parts.isEmpty { continueSpeechToNextPage(); return }
@@ -4640,17 +4659,21 @@ struct ReaderView: View {
         switch activeTTSEngineTag {
         case EdgeSpeechSynthesizer.engineTag: .edge(edgeSpeechVoice)
         case OfflineSpeechSynthesizer.engineTag: .offline
-        default: nil
+        default: VoiceBank.named(activeTTSEngineTag).map { .bank($0.preferred) }
         }
     }
 
     private var bookTTSEngineTag: String? {
-        guard let tag = model.book.readConfig?.ttsEngine, supportsTTSEngine(tag) else { return nil }
-        return tag
+        guard let tag = model.book.readConfig?.ttsEngine else { return nil }
+        // An unavailable offline voice must not hand a book's text to a
+        // network engine selected as the global default.
+        if VoiceBank.named(tag) != nil, !supportsTTSEngine(tag) { return "" }
+        return supportsTTSEngine(tag) ? tag : nil
     }
 
     private func supportsTTSEngine(_ tag: String) -> Bool {
         if tag == OfflineSpeechSynthesizer.engineTag { return offlineInstallation.isInstalled }
+        if let bank = VoiceBank.named(tag) { return voiceBanks.installed.contains(bank) }
         return tag.isEmpty || tag == EdgeSpeechSynthesizer.engineTag
             || httpTTSEngines.contains { String($0.id) == tag }
     }
@@ -4696,11 +4719,12 @@ struct ReaderView: View {
             let snapshot = await OfflineSpeechSynthesizer.shared.currentInstallationState()
             if !Task.isCancelled, offlineInstallation == .checking { offlineInstallation = snapshot }
         }
+        await voiceBanks.refresh()
         let values = try? await HttpTTSLibraryModel.loadStoredEngines()
         guard !Task.isCancelled, let values else { return }
         httpTTSEngines = values
         hasLoadedSpeechEngines = true
-        if appTTSEngine != OfflineSpeechSynthesizer.engineTag, !supportsTTSEngine(appTTSEngine) {
+        if appTTSEngine != OfflineSpeechSynthesizer.engineTag, VoiceBank.named(appTTSEngine) == nil, !supportsTTSEngine(appTTSEngine) {
             appTTSEngine = ""
         }
     }

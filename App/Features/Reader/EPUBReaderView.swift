@@ -65,51 +65,122 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
     let chapters: [BookChapter]
     let initialIndex: Int
     private let restoresSavedLocation: Bool
+    private var returnAnchor: EPUBTextAnchor?
     private let httpClient = DefaultHTTPClient()
     private var tapObserverToken: InputObservableToken?
 
-    init(book: Book, chapters: [BookChapter], initialIndex: Int, restoresSavedLocation: Bool = true) {
+    init(book: Book, chapters: [BookChapter], initialIndex: Int, restoresSavedLocation: Bool = true,
+         returnAnchor: EPUBTextAnchor? = nil) {
         self.book = book
         self.chapters = chapters
         self.initialIndex = initialIndex
         self.restoresSavedLocation = restoresSavedLocation
+        self.returnAnchor = returnAnchor
         currentChapter = chapters.first { $0.index == initialIndex } ?? chapters.first
     }
 
     var progress: Double { location?.locations.totalProgression ?? 0 }
 
-    func textReaderPosition() async -> (index: Int, progression: Double?) {
-        await visibleChapterTask?.value
-        guard let chapter = currentChapter else { return (initialIndex, nil) }
-        guard let path = chapter.resourceUrl, chapters.contains(where: { $0.index != chapter.index && $0.resourceUrl == path }) else {
-            return (chapter.index, location?.locations.progression)
-        }
-        // Readium measures progression across the entire spine item. The text
-        // reader splits that same document at TOC anchors.
-        guard let navigator, let visible = await navigator.firstVisibleElementLocator(),
-              Self.path(visible.href.string) == path, let selector = visible.locations.cssSelector else {
-            return (chapter.index, 0)
-        }
-        let arguments = [chapter.startFragmentId, chapter.endFragmentId, selector]
-        guard let json = try? JSONEncoder().encode(arguments) else { return (chapter.index, 0) }
-        let script = """
-        (([startID, endID, selector]) => {
-            const anchor = id => id && (document.getElementById(id) || document.getElementsByName(id)[0]);
-            const start = anchor(startID), end = anchor(endID), first = document.querySelector(selector);
-            if (!first || !document.body.contains(first)) return 0;
-            const chapter = document.createRange();
-            chapter.selectNodeContents(document.body);
-            if (start) chapter.setStartBefore(start);
-            if (end) chapter.setEndBefore(end);
-            const length = chapter.toString().trim().length;
-            if (!length || chapter.comparePoint(first, 0) < 0) return 0;
-            if (chapter.comparePoint(first, 0) > 0) return 1;
-            chapter.setEnd(first, 0);
-            return chapter.toString().trim().length / length;
-        })(\(String(decoding: json, as: UTF8.self)))
+    /// Restrict both directions to the same TOC slice, including books
+    /// which put several chapters in one spine item. IDs are JSON data.
+    private func script(for chapter: BookChapter, body: String) -> String {
+        let ids = (try? JSONEncoder().encode([chapter.startFragmentId, chapter.endFragmentId])) ?? Data("[]".utf8)
+        return """
+        (([from, until]) => {
+            const element = id => id && (document.getElementById(id) || document.getElementsByName(id)[0]);
+            const start = element(from), end = element(until);
+            const section = document.createRange();
+            section.selectNodeContents(document.body);
+            if (start) section.setStartBefore(start);
+            if (end) section.setEndBefore(end);
+            const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+                acceptNode(node) {
+                    return section.intersectsNode(node) && !node.parentElement.closest("script,style,rt,rp,[hidden]")
+                        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+                }
+            });
+            \(body)
+        })(\(String(decoding: ids, as: UTF8.self)))
         """
-        let fraction = try? await navigator.evaluateJavaScript(script).get() as? Double
-        return (chapter.index, fraction ?? 0)
+    }
+
+    func textReaderPosition() async -> (index: Int, progression: Double?, anchor: EPUBTextAnchor?) {
+        await visibleChapterTask?.value
+        guard let chapter = currentChapter else { return (initialIndex, nil, nil) }
+        let isSplit = chapters.contains { $0.index != chapter.index && $0.resourceUrl == chapter.resourceUrl }
+        let fallback = isSplit ? 0 : location?.locations.progression
+        guard let navigator else { return (chapter.index, fallback, nil) }
+        // A large paragraph can straddle multiple columns. Find its first
+        // visible character by bisecting ranges instead of using its start.
+        let capture = script(for: chapter, body: """
+            const visible = range => Array.from(range.getClientRects()).some(r =>
+                r.width > 0 && r.height > 0 && r.bottom > 1 && r.top < innerHeight - 1 &&
+                r.right > 1 && r.left < innerWidth - 1);
+            let node, offset = -1, text = "";
+            const probe = document.createRange();
+            while ((node = nodes.nextNode())) {
+                if (offset < 0 && node.data.trim()) {
+                    probe.selectNodeContents(node);
+                    if (visible(probe)) {
+                        let lo = 0, hi = node.length;
+                        while (lo + 1 < hi) {
+                            const mid = (lo + hi) >>> 1;
+                            probe.setStart(node, lo);
+                            probe.setEnd(node, mid);
+                            if (visible(probe)) hi = mid;
+                            else lo = mid;
+                        }
+                        offset = text.length + lo;
+                    }
+                }
+                text += node.data;
+            }
+            if (offset < 0 || !text.length) return null;
+            return {prefix: text.slice(Math.max(0, offset - 80), offset), suffix: text.slice(offset, offset + 80),
+                    progress: text.slice(0, offset).trim().length / text.length};
+            """)
+        guard let data = try? await navigator.evaluateJavaScript(capture).get() as? [String: Any],
+              let before = data["prefix"] as? String, let after = data["suffix"] as? String,
+              let fraction = data["progress"] as? Double else { return (chapter.index, fallback, nil) }
+        return (chapter.index, fraction, EPUBTextAnchor(before: before, after: after, progression: fraction))
+    }
+
+    private func restoreTextPosition(_ anchor: EPUBTextAnchor, chapter: BookChapter) async {
+        guard let navigator else { return }
+        let collect = script(for: chapter, body: """
+            let text = "", node;
+            while ((node = nodes.nextNode())) text += node.data;
+            return text;
+            """)
+        guard let text = try? await navigator.evaluateJavaScript(collect).get() as? String, !text.isEmpty else { return }
+        let offset = await Task.detached(priority: .userInitiated) { anchor.resolve(in: text) }.value
+        guard !Task.isCancelled, currentChapter?.resourceUrl == chapter.resourceUrl else { return }
+        // Scope Readium's text-quote lookup to the exact containing element.
+        // Repeated paragraphs in the same document can otherwise jump to page one.
+        let scroll = script(for: chapter, body: """
+            let point = \(offset), node;
+            while ((node = nodes.nextNode())) {
+                if (point >= node.length) { point -= node.length; continue; }
+                const root = node.parentElement;
+                const path = [];
+                for (let el = root; el && el !== document.body; el = el.parentElement) {
+                    const slot = Array.prototype.indexOf.call(el.parentElement.children, el) + 1;
+                    path.unshift("*:nth-child(" + slot + ")");
+                }
+                const prefix = document.createRange();
+                prefix.selectNodeContents(root);
+                prefix.setEnd(node, point);
+                const index = prefix.toString().length;
+                const full = root.textContent;
+                return readium.scrollToLocator({
+                    locations: {cssSelector: ["body", ...path].join(" > ")},
+                    text: {before: full.slice(Math.max(index - 32, 0), index),
+                           highlight: full.slice(index, index + 8), after: full.slice(index + 8, index + 40)}
+                }, false);
+            }
+            return false;
+            """)
+        _ = try? await navigator.evaluateJavaScript(scroll).get()
     }
 
     func open(preferences: EPUBPreferences) async {
@@ -128,7 +199,7 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
             let publication = try await opener.open(asset: asset, allowUserInteraction: false).get()
             try Task.checkCancellation()
             var initialLocation: Locator?
-            if restoresSavedLocation, initialIndex == book.durChapterIndex, let saved = book.readConfig?.epubLocation {
+            if returnAnchor == nil, restoresSavedLocation, initialIndex == book.durChapterIndex, let saved = book.readConfig?.epubLocation {
                 initialLocation = try? Locator(jsonString: saved)
             }
             if initialLocation == nil, (initialIndex > 0 || !restoresSavedLocation),
@@ -238,6 +309,10 @@ final class EPUBReaderModel: ObservableObject, EPUBNavigatorDelegate {
         guard let chapter else { return }
         currentChapter = chapter
         onLocationChanged?(locator, chapter)
+        if let anchor = returnAnchor, let requested = matches.first(where: { $0.index == initialIndex }) {
+            returnAnchor = nil
+            Task { [weak self] in await self?.restoreTextPosition(anchor, chapter: requested) }
+        }
 
         // Readium's regular page updates carry the spine resource and progression.
         // Multiple text chapters can share that resource. Resolve the visible section
@@ -373,7 +448,7 @@ struct EPUBReaderView: View {
     @State private var showsTOC = false
     @State private var showsSettings = false
     @State private var showsBookmarks = false
-    let onReadText: (Int, Double?, Bool) -> Void
+    let onReadText: (Int, EPUBTextAnchor?, Bool) -> Void
     @State private var switchingToText = false
     @State private var textPositionTask: Task<Void, Never>?
     @State private var collapsedTOCEntries: Set<Int> = []
@@ -404,10 +479,10 @@ struct EPUBReaderView: View {
     }
 
     init(book: Book, chapters: [BookChapter], initialIndex: Int, restoresSavedLocation: Bool,
-         onReadText: @escaping (Int, Double?, Bool) -> Void) {
+         returnAnchor: EPUBTextAnchor? = nil, onReadText: @escaping (Int, EPUBTextAnchor?, Bool) -> Void) {
         self.onReadText = onReadText
         _model = StateObject(wrappedValue: EPUBReaderModel(book: book, chapters: chapters, initialIndex: initialIndex,
-                                                         restoresSavedLocation: restoresSavedLocation))
+                                                         restoresSavedLocation: restoresSavedLocation, returnAnchor: returnAnchor))
     }
 
     private var resolvedReadiumTheme: ReadiumNavigator.Theme {
@@ -659,7 +734,7 @@ struct EPUBReaderView: View {
             model.onChapterWillChange = nil
             model.onLocationChanged = nil
             saveTask?.cancel()
-            onReadText(position.index, position.progression, autoStartSpeech)
+            onReadText(position.index, position.anchor ?? position.progression.map { EPUBTextAnchor(progression: $0) }, autoStartSpeech)
         }
     }
 
