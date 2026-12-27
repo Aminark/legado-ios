@@ -8,7 +8,6 @@ private final class FileManagementModel: ObservableObject {
     @Published var isWorking = false
     @Published var errorMessage: String?
     @Published var readyExport: BookFileExport?
-    @Published var partialExport: BookFileExport?
     private var activeExport: BookFileExport?
     private let exporter = BookFileExporter()
 
@@ -42,21 +41,10 @@ private final class FileManagementModel: ObservableObject {
         }
     }
 
-    func exportCached(_ book: Book, library: BookLibraryModel) async {
-        await run(library) {
-            let chapters = try await AppBookChapterRepository.live().load(bookURL: book.bookUrl)
-            let file = try await exporter.cachedBook(book, chapters: chapters)
-            activeExport = file
-            if file.isPartial { partialExport = file }
-            else { readyExport = file }
-        }
-    }
-
     func finishExport() {
         guard let file = activeExport else { return }
         activeExport = nil
         readyExport = nil
-        partialExport = nil
         Task { try? await exporter.discard(file) }
     }
 }
@@ -69,7 +57,7 @@ struct FileManagementView: View {
     @State private var sortBySize = false
     @State private var importsFile = false
     @State private var pendingImportReview: [LocalBookImportFile] = []
-    @State private var confirmsPartialExport = false
+    @State private var editionBook: Book?
     @State private var selecting = false
     @State private var selection = Set<URL>()
     @State private var renameURL: URL?
@@ -78,7 +66,7 @@ struct FileManagementView: View {
 
     private var localBooks: [Book] { library.books.filter { $0.origin == "local" } }
     private var networkBooks: [Book] {
-        library.books.filter { $0.origin != "local" && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
+        library.books.filter { $0.origin != "local" && $0.type == 0 && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
     }
     private func book(for url: URL) -> Book? { library.managedLocalBook(matching: url) }
     private func filename(for url: URL) -> String {
@@ -228,23 +216,8 @@ struct FileManagementView: View {
 
     var body: some View {
         deletionView
-        .onChange(of: model.partialExport?.id) { value in confirmsPartialExport = value != nil }
-        .onChange(of: confirmsPartialExport) { isPresented in
-            if !isPresented {
-                Task { @MainActor in
-                    await Task.yield()
-                    if !confirmsPartialExport, model.readyExport == nil { model.finishExport() }
-                }
-            }
-        }
-        .confirmationDialog("缓存正文不完整", isPresented: $confirmsPartialExport, titleVisibility: .visible, presenting: model.partialExport) { file in
-            Button("导出已缓存内容") {
-                model.readyExport = file
-                model.partialExport = nil
-            }
-            Button("取消", role: .cancel) { model.finishExport() }
-        } message: { file in
-            Text("已缓存 \(file.cachedChapters)/\(file.totalChapters) 章。导出文件会标记未缓存章节，可先返回详情缓存完整后再导出。")
+        .sheet(item: $editionBook) { book in
+            ReadingCopySheet(book: book)
         }
         .sheet(item: $model.readyExport, onDismiss: { model.finishExport() }) { file in
             FileExportPicker(url: file.url) { model.readyExport = nil }
@@ -276,13 +249,20 @@ struct FileManagementView: View {
                 }
                 .tag(file.url)
                 .contextMenu {
-                    Button("导出文件", systemImage: "square.and.arrow.up") { export(file) }
+                    if let book = book(for: file.url), !LocalBookService.isComicArchive(file.url) {
+                        Button("导出 TXT / EPUB", systemImage: "book.closed") { editionBook = book }
+                    }
+                    Button("导出原文件", systemImage: "square.and.arrow.up") { export(file) }
                     Button("重命名", systemImage: "pencil") { renameURL = file.url; newName = filename(for: file.url) }
                     Button("删除文件", systemImage: "trash", role: .destructive) { pendingDeletion = [file.url] }
                 }
                 .swipeActions {
                     Button("删除", role: .destructive) { pendingDeletion = [file.url] }
-                    Button("导出", systemImage: "square.and.arrow.up") { export(file) }.tint(.blue)
+                    if let book = book(for: file.url), !LocalBookService.isComicArchive(file.url) {
+                        Button("选章导出", systemImage: "book.closed") { editionBook = book }.tint(.blue)
+                    } else {
+                        Button("导出", systemImage: "square.and.arrow.up") { export(file) }.tint(.blue)
+                    }
                 }
             }
         }
@@ -303,14 +283,14 @@ struct FileManagementView: View {
 
     private var cachedBooksSection: some View {
         Section {
-            Text("将书架中已缓存的网络正文导出为 TXT，按目录顺序排列。导出过程不下载新章节。")
+            Text("点选网络文字书，按目录导出 TXT 或 EPUB。只读取本机已有的正文和插图。")
                 .font(.footnote).foregroundStyle(.secondary)
             if networkBooks.isEmpty {
                 ReadingUnavailableView("没有可导出的书籍", systemImage: "books.vertical", description: Text("将网络书加入书架并缓存章节后，可在这里导出。"))
             }
             ForEach(networkBooks) { book in
                 Button {
-                    Task { await model.exportCached(book, library: library) }
+                    editionBook = book
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
@@ -346,7 +326,7 @@ struct FileManagementView: View {
     }
 }
 
-private struct FileExportPicker: UIViewControllerRepresentable {
+struct FileExportPicker: UIViewControllerRepresentable {
     let url: URL
     let onCompletion: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(onCompletion) }

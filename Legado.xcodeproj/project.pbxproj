@@ -160,7 +160,10 @@
 		910000000000000000000009 /* SwiftSoup-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000009 /* SwiftSoup-LICENSE.txt */; };
 		91000000000000000000000A /* Kanna-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = E2000000000000000000000A /* Kanna-LICENSE.txt */; };
 		F11000000000000000000001 /* FileManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21000000000000000000001 /* FileManagementView.swift */; };
+		B81000000000000000000001 /* ReadingCopySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B82000000000000000000001 /* ReadingCopySheet.swift */; };
 		F11000000000000000000002 /* LocalFileService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21000000000000000000002 /* LocalFileService.swift */; };
+		B81000000000000000000003 /* EditionPublication.swift in Sources */ = {isa = PBXBuildFile; fileRef = B82000000000000000000003 /* EditionPublication.swift */; };
+		B81000000000000000000002 /* EditionComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B82000000000000000000002 /* EditionComposer.swift */; };
 		F11000000000000000000003 /* BookSourceEditorDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21000000000000000000003 /* BookSourceEditorDocument.swift */; };
 		F11000000000000000000004 /* RuleImportInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = F21000000000000000000004 /* RuleImportInput.swift */; };
 		A61000000000000000000002 /* LegadoShibboleth.swift in Sources */ = {isa = PBXBuildFile; fileRef = A62000000000000000000002 /* LegadoShibboleth.swift */; };
@@ -364,7 +367,10 @@
 		E20000000000000000000009 /* SwiftSoup-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = SwiftSoup-LICENSE.txt; sourceTree = "<group>"; };
 		E2000000000000000000000A /* Kanna-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = Kanna-LICENSE.txt; sourceTree = "<group>"; };
 		F21000000000000000000001 /* FileManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileManagementView.swift; sourceTree = "<group>"; };
+		B82000000000000000000001 /* ReadingCopySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingCopySheet.swift; sourceTree = "<group>"; };
 		F21000000000000000000002 /* LocalFileService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFileService.swift; sourceTree = "<group>"; };
+		B82000000000000000000003 /* EditionPublication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditionPublication.swift; sourceTree = "<group>"; };
+		B82000000000000000000002 /* EditionComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditionComposer.swift; sourceTree = "<group>"; };
 		F21000000000000000000003 /* BookSourceEditorDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookSourceEditorDocument.swift; sourceTree = "<group>"; };
 		F21000000000000000000004 /* RuleImportInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleImportInput.swift; sourceTree = "<group>"; };
 		A62000000000000000000002 /* LegadoShibboleth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegadoShibboleth.swift; sourceTree = "<group>"; };
@@ -579,6 +585,7 @@
 			isa = PBXGroup;
 			children = (
 				F21000000000000000000001 /* FileManagementView.swift */,
+				B82000000000000000000001 /* ReadingCopySheet.swift */,
 				A20000000000000000000012 /* ReadingActivityModel.swift */,
 				A20000000000000000000013 /* ReadingHistoryView.swift */,
 				A20000000000000000000014 /* CacheManagementView.swift */,
@@ -747,6 +754,8 @@
 			isa = PBXGroup;
 			children = (
 				F21000000000000000000002 /* LocalFileService.swift */,
+				B82000000000000000000003 /* EditionPublication.swift */,
+				B82000000000000000000002 /* EditionComposer.swift */,
 				C20000000000000000000018 /* LocalBookService.swift */,
 				EB2000000000000000000001 /* EPUBBook.swift */,
 				AF2000000000000000000006 /* ComicArchiveBook.swift */,
@@ -1070,7 +1079,10 @@
 				A10000000000000000000011 /* ReadingActivityModel.swift in Sources */,
 				A10000000000000000000012 /* ReadingHistoryView.swift in Sources */,
 				F11000000000000000000001 /* FileManagementView.swift in Sources */,
+				B81000000000000000000001 /* ReadingCopySheet.swift in Sources */,
 				F11000000000000000000002 /* LocalFileService.swift in Sources */,
+				B81000000000000000000003 /* EditionPublication.swift in Sources */,
+				B81000000000000000000002 /* EditionComposer.swift in Sources */,
 				F11000000000000000000003 /* BookSourceEditorDocument.swift in Sources */,
 				F11000000000000000000004 /* RuleImportInput.swift in Sources */,
 				A61000000000000000000002 /* LegadoShibboleth.swift in Sources */,
