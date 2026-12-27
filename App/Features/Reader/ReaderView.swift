@@ -364,6 +364,7 @@ struct ReaderView: View {
             .background { readerHardwareOverlay }
             .sourceInteraction(interaction, source: model.imageSource)
             .task(id: MediaWindow(source: model.imageSource.id, book: book.id, chapters: mediaChapters)) {
+                guard !model.isOfflineCopy else { return }
                 await inlineImages.prepare(mediaChapters, directory: model.chapters, book: model.book, source: model.imageSource)
             }
             .onDisappear { cardAction?.cancel() }
@@ -983,7 +984,7 @@ struct ReaderView: View {
             .overlay(alignment: .top) {
                 if let notice = model.autoSwitchNotice, !showsReaderMenu {
                     HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
+                        Image(systemName: model.isOfflineCopy ? "externaldrive" : "arrow.triangle.2.circlepath")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(isEInkChrome ? foregroundColor : ReadingTheme.accent)
                         Text(notice)
@@ -1131,7 +1132,9 @@ struct ReaderView: View {
             }
             .disabled(model.isLoading || model.scrollRetries.contains(model.currentIndex))
             .accessibilityIdentifier("reader.retryChapter")
-            if model.canEditContent {
+            if model.isOfflineCopy {
+                Button("选择其他章节") { showsTableOfContents = true }
+            } else if model.canEditContent {
                 Button(action: openSourceSwitch) {
                     Label("换源", systemImage: "arrow.triangle.2.circlepath")
                 }
@@ -1827,6 +1830,9 @@ struct ReaderView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 HStack(spacing: 5) {
+                    if model.isOfflineCopy {
+                        Text("离线副本").font(.caption2).foregroundStyle(.secondary)
+                    }
                     Text(model.title)
                         .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(.secondary)
@@ -3649,7 +3655,9 @@ struct ReaderView: View {
                 } header: {
                     Text("正文")
                 } footer: {
-                    if !model.canEditContent {
+                    if model.isOfflineCopy {
+                        Text("离线副本只读本机保存的文字。书架和云端的阅读位置保持不变。")
+                    } else if !model.canEditContent {
                         Text("本地 TXT / EPUB 直接读取原文件。本章编辑与网络刷新仅对网络书籍开放。")
                     } else if findsReadableChapter {
                         Text("加载失败时会用书名搜索已启用的同类书源。找到本章后可先预览，确认后才换源。")
@@ -3898,7 +3906,7 @@ struct ReaderView: View {
     private var tableOfContents: some View {
         ReaderTableOfContents(
             directory: model.directory, hierarchy: model.epubHierarchy, currentIndex: model.currentIndex, bookTitle: book.name,
-            bookURL: model.book.bookUrl, sourceID: model.onlineSourceID, configuration: model.chapterConfiguration,
+            bookURL: model.book.bookUrl, sourceID: model.offlineCopy?.origin ?? model.onlineSourceID, configuration: model.chapterConfiguration,
             cache: model.chapterCache, descending: $tocDescending, collapsed: $collapsedEPUBEntries
         ) { index in
             if index != model.currentIndex { navigate(to: index) }
@@ -4065,7 +4073,8 @@ struct ReaderView: View {
             }
         }
         let target = LibraryPassageView.Target(book: book, chapters: model.chapters,
-                                               displayed: displayed, converterMode: model.chineseConverterMode)
+                                               displayed: displayed, converterMode: model.chineseConverterMode,
+                                               offlineCopy: model.offlineCopy)
         return LibraryPassageView(current: target, initialQuery: query) { index, position in
             navigate(to: index, position: position)
             selectionSheet = nil

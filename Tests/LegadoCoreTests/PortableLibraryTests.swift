@@ -151,6 +151,88 @@ struct PortableLibraryTests {
         #expect(results.first?.excerpt == "🌙輕風吹來。")
     }
 
+    @Test func offlineCopyRequiresBookOriginAndLoginIdentity() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = ChapterContentCache(directory: root)
+        let source = BookSource(bookSourceUrl: UUID().uuidString, bookSourceName: "测试库")
+        let book = Book(bookUrl: "novel", name: "秋日", origin: source.id)
+        let row = BookChapter(url: "page", title: "序章", bookUrl: book.id, index: 0)
+        let copy = try #require(OfflineTextCopy(book: book, source: nil))
+        let runtime = BookSourceRuntimeStore.shared
+        defer { runtime.put(sourceID: source.id, key: "loginInfo", value: "") }
+        runtime.put(sourceID: source.id, key: "loginInfo", value: "first")
+        let entry = CachedChapterContent(bookURL: book.id, chapterURL: row.url, content: "原页", sourceID: source.id)
+        var unrelated = entry
+        unrelated.sourceID = "another"
+        try await cache.save(unrelated)
+        #expect(await cache.offlineText(copy, chapter: row).content.isEmpty)
+        try await cache.save(entry)
+        #expect(await cache.offlineText(copy, chapter: row).content == "原页")
+        let outline = try EditionOutline(book: book, chapters: [row])
+        let composer = EditionComposer(cache: cache, images: OfflineEditionFiles(root: root))
+        let allowed = try await composer.review(outline, numbers: 1...1, options: .init(), source: source)
+        #expect(allowed.missing.isEmpty)
+        var unexpected = row
+        unexpected.bookUrl = "different"
+        #expect(await cache.offlineText(copy, chapter: unexpected).content.isEmpty)
+        runtime.put(sourceID: source.id, key: "loginInfo", value: "second")
+        #expect(await cache.offlineEntry(copy, chapter: row) == nil)
+        await #expect(throws: EditionError.noBody) {
+            try await composer.review(outline, numbers: 1...1, options: .init(), source: source)
+        }
+        #expect(await cache.offlineText(copy, chapter: row).content.isEmpty)
+        let search = try LibraryPassageSearch(cache: cache)
+        try await search.collect(book: book, chapters: [row], rules: [], offlineCopy: copy)
+        #expect(try await search.matches("原页").isEmpty)
+    }
+
+    @Test func automaticPlanRequiresAStableAppendAndSkipsVolumeRows() {
+        let book = Book(bookUrl: "test", name: "正文", origin: "site")
+        var rows = (0...3).map { BookChapter(url: "u\($0)", title: "第\($0)章", bookUrl: book.id, index: $0) }
+        rows[2].isVolume = true
+        let old = Array(rows.prefix(2))
+        #expect(NewChapterPlan.appended(to: [], in: rows, book: book).isEmpty)
+        #expect(NewChapterPlan.appended(to: old, in: rows, book: book) == [rows[3]])
+        rows.swapAt(1, 2)
+        #expect(NewChapterPlan.appended(to: old, in: rows, book: book).isEmpty)
+        rows.swapAt(1, 2)
+        rows[3].url = rows[0].url
+        #expect(NewChapterPlan.appended(to: old, in: rows, book: book).isEmpty)
+    }
+
+    @Test func automaticDownloadOnlyAddsNewChaptersAndHonorsManualPause() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = OfflineEditionFiles(root: root.appendingPathComponent("books"))
+        let cache = ChapterContentCache(directory: root.appendingPathComponent("cache"), offlineFiles: files)
+        let loader = OfflineTestLoader()
+        let queue = OfflineEditions(files: files, coordinator: .init(loader: loader, cache: cache))
+        let source = BookSource(bookSourceUrl: "read", bookSourceName: "测试库")
+        let book = Book(bookUrl: "test", name: "正文", origin: source.id)
+        let rows = (0...4).map { BookChapter(url: "u\($0)", title: "第\($0)章", bookUrl: book.id, index: $0) }
+        let first = Array(rows.prefix(2))
+        let next = Array(rows.prefix(4))
+        #expect(try await !queue.cacheUpdate(previous: book, oldChapters: first, updated: book,
+                                              chapters: next, source: source))
+        await queue.updateAccess(enabled: true, wifiOnly: true, onWiFi: false)
+        #expect(try await queue.cacheUpdate(previous: book, oldChapters: first, updated: book,
+                                             chapters: next, source: source))
+        #expect(await queue.progress.first?.message == "等待 Wi-Fi 连接")
+        #expect(await loader.calls.isEmpty)
+        await queue.updateAccess(enabled: true, wifiOnly: true, onWiFi: true)
+        let status = try await completion(queue)
+        #expect(status.saved == 2 && status.total == 2)
+        #expect(await loader.calls == ["u2", "u3"])
+        try await cache.removeAll()
+        #expect(try await cache.load(bookURL: book.id, chapterURL: "u3")?.content == "正文 u3")
+        try await queue.pause(book.id)
+        #expect(try await !queue.cacheUpdate(previous: book, oldChapters: next, updated: book,
+                                              chapters: rows, source: source))
+        #expect(await queue.progress.first?.state == .paused)
+        #expect(await loader.calls == ["u2", "u3"])
+    }
+
     @Test func resumesAfterRestartAndRetriesOnlyFailedPages() async throws {
         let root = try folder()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -186,6 +186,7 @@ actor EditionComposer {
             }
         }
         let matchingSource = source?.id == book.origin ? source : nil
+        let copy = OfflineTextCopy(book: book, source: matchingSource)
         let activeRules = options.activeRules(rules, book: book)
         var review = EditionReview(folder: try EditionDirectory(), book: book, options: options)
         var recurring = RecurringParagraphs()
@@ -204,8 +205,7 @@ actor EditionComposer {
                 body = try text.loadContent(chapter: chapter).content
             } else if let epub {
                 body = try epub.content(chapter: chapter).content
-            } else if let stored = try await cache.searchContent(bookURL: book.id, chapterURL: chapter.url),
-                      stored.isReadable(from: book.origin, configuration: nil) {
+            } else if let copy, let stored = await cache.offlineEntry(copy, chapter: chapter) {
                 if let title = stored.title, !title.isEmpty { chapter.title = title }
                 body = [stored.content, stored.supplementalContent].compactMap { $0 }.joined(separator: "\n")
             }

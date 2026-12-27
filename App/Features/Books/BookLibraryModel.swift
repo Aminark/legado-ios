@@ -190,6 +190,7 @@ final class BookLibraryModel: ObservableObject {
     let updateCoordinator: BookUpdateCoordinator
     private let chapterRepository: any BookChapterRepository
     private let chapterCache: ChapterContentCache
+    private let offlineEditions: OfflineEditions
     private let groupRepository: any BookGroupRepository
     private let pendingProgressKey = "pendingBookReadingProgress"
     private let progressDefaults: UserDefaults
@@ -213,6 +214,7 @@ final class BookLibraryModel: ObservableObject {
         chapterRepository: any BookChapterRepository = FileBookChapterRepository.live(),
         groupRepository: any BookGroupRepository = InMemoryBookGroupRepository(),
         chapterCache: ChapterContentCache = .live(),
+        offlineEditions: OfflineEditions = .shared,
         progressDefaults: UserDefaults = .standard,
         txtTocRuleRepository: SQLiteConfigurationRepository? = nil
     ) {
@@ -222,6 +224,7 @@ final class BookLibraryModel: ObservableObject {
         self.updateCoordinator = updateCoordinator
         self.chapterRepository = chapterRepository
         self.chapterCache = chapterCache
+        self.offlineEditions = offlineEditions
         self.groupRepository = groupRepository
         self.progressDefaults = progressDefaults
         self.txtTocRuleRepository = txtTocRuleRepository
@@ -718,7 +721,7 @@ final class BookLibraryModel: ObservableObject {
                    updateIsCurrent(book, source: source, sourceLibrary: sourceLibrary) {
                     if !report.refreshed {
                         progress.failed += 1
-                    } else if await commitPreparedUpdate(requestedBook: book, report: report, stillCurrent: {
+                    } else if await commitPreparedUpdate(requestedBook: book, report: report, cacheUsing: source, stillCurrent: {
                         self.updateIsCurrent(book, source: source, sourceLibrary: sourceLibrary)
                     }) {
                         progress.added += report.addedChapterCount
@@ -749,7 +752,8 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func commitPreparedUpdate(
-        requestedBook: Book, report: BookUpdateReport, stillCurrent: (@MainActor () -> Bool)? = nil
+        requestedBook: Book, report: BookUpdateReport, cacheUsing source: BookSource? = nil,
+        stillCurrent: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
         await waitForSourceSwitch()
         guard !Task.isCancelled else { return false }
@@ -783,6 +787,14 @@ final class BookLibraryModel: ObservableObject {
                 }
                 try await Self.writeBooksAndChapters(snapshot, chapters: report.chapters, bookURL: replacement.bookUrl,
                                                      repository: repository, chapterRepository: chapterRepository)
+            }
+            if succeeded, !Task.isCancelled, report.refreshed, report.addedChapterCount > 0, let source {
+                do {
+                    try await offlineEditions.cacheUpdate(previous: requestedBook, oldChapters: oldChapters,
+                                                          updated: replacement, chapters: report.chapters, source: source)
+                } catch {
+                    DiagnosticLog.shared.record(.warning, category: "追更缓存", message: error.localizedDescription)
+                }
             }
             if succeeded, requestedBook.bookUrl != replacement.bookUrl {
                 bookURLChanges.send((requestedBook.bookUrl, replacement.bookUrl))
@@ -978,6 +990,7 @@ final class BookLibraryModel: ObservableObject {
         if isCheckingUpdates { discardedUpdateURLs.formUnion(urls) }
         for url in urls where !books.contains(where: { $0.bookUrl == url }) {
             pendingProgress[url] = nil
+            await offlineEditions.stopAutomaticCaching(for: url)
             try? await chapterRepository.remove(bookURL: url)
         }
         persistPendingProgress()

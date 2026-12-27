@@ -1,6 +1,26 @@
 import CryptoKit
 import Foundation
 import ImageIO
+import Network
+
+/// A directory refresh is only proof of new chapters if the previous directory
+/// is still its prefix. Redirects, an initial fetch, inserted chapters and
+/// reordered URLs must not turn into unrequested downloads.
+enum NewChapterPlan {
+    static func appended(to previous: [BookChapter], in current: [BookChapter], book: Book) -> [BookChapter] {
+        guard !previous.isEmpty, previous.count < current.count,
+              previous.contains(where: { !$0.isVolume }),
+              zip(previous, current).allSatisfy({ before, after in
+                  before.url == after.url && before.isVolume == after.isVolume &&
+                  before.bookUrl == book.id && before.title == after.title
+              }) else { return [] }
+        var seen = Set<String>()
+        for row in current where !row.isVolume {
+            guard row.bookUrl == book.id, !row.url.isEmpty, seen.insert(row.url).inserted else { return [] }
+        }
+        return current.dropFirst(previous.count).filter { !$0.isVolume }
+    }
+}
 
 /// Each edition has an immutable chapter list, a small checkpoint, and independently replaceable chapters.
 /// Writing a chapter before advancing its checkpoint makes interrupted batches safe to replay.
@@ -59,9 +79,12 @@ public actor OfflineEditions {
         let book: Book
         let chapters: [BookChapter]
         var nextURLs: [String: String]?
+        var startedAutomatically: Bool?
     }
     private struct Checkpoint: Codable {
         var configuration: String?
+        // Nil in existing downloads and for all manually started jobs.
+        var automatic: Bool?
         var cursor = 0
         var failures: [Int: String] = [:]
         var retry: [Int] = []
@@ -87,7 +110,14 @@ public actor OfflineEditions {
     private var entries: [String: Edition] = [:]
     private var sources: [String: BookSource] = [:]
     private var opened = false
+    private var activated = false
     private var worker: Task<Void, Never>?
+    private var automaticEnabled = false
+    private var wifiOnly = true
+    private var onWiFi = false
+    private var networkMonitor: NWPathMonitor?
+    private var activeAutomaticID: String?
+    @TaskLocal static var restrictToWiFi = false
     private var listeners: [UUID: AsyncStream<[OfflineEditionProgress]>.Continuation] = [:]
 
     public init(files: OfflineEditionFiles, coordinator: ChapterContentCoordinator = .init(), imageLoader: ChapterImageLoader = .init()) {
@@ -110,8 +140,14 @@ public actor OfflineEditions {
             guard manager.fileExists(atPath: manifest.path) else { continue }
             let catalogue = try JSONDecoder().decode(Catalogue.self, from: Data(contentsOf: manifest))
             let checkpointURL = url.appendingPathComponent("checkpoint.json")
-            var checkpoint = manager.fileExists(atPath: checkpointURL.path)
+            let hasCheckpoint = manager.fileExists(atPath: checkpointURL.path)
+            var checkpoint = hasCheckpoint
                 ? try JSONDecoder().decode(Checkpoint.self, from: Data(contentsOf: checkpointURL)) : Checkpoint()
+            // The catalogue can reach disk first. Never interpret an interrupted
+            // automatic append as an unrestricted manual download on relaunch.
+            if !hasCheckpoint || (checkpoint.state == .finished && checkpoint.cursor < catalogue.chapters.count) {
+                checkpoint.automatic = catalogue.startedAutomatically
+            }
             guard files.folder(catalogue.book.id).lastPathComponent == url.lastPathComponent,
                   (0...catalogue.chapters.count).contains(checkpoint.cursor),
                   checkpoint.retry.allSatisfy(catalogue.chapters.indices.contains) else { throw CocoaError(.fileReadCorruptFile) }
@@ -128,17 +164,97 @@ public actor OfflineEditions {
         opened = true
     }
 
-    public func activate(sources available: [BookSource]) throws {
+    public func activate(sources available: [BookSource], shelfOrigins: Set<String> = []) throws {
         try open()
         let updated = Dictionary(available.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        // Only the small subset used by the shelf can have legacy chapters.
+        for id in shelfOrigins where updated[id] == nil {
+            if let previous = sources[id], previous.bookSourceType == 0 {
+                OfflineTextCopy.rememberRemovedSource(previous)
+            }
+        }
         for (id, entry) in entries where entry.checkpoint.state == .waiting {
             let origin = entry.catalogue.book.origin
             if let previous = sources[origin], previous != updated[origin] {
                 entries[id]?.generation = UUID()
+                if activeAutomaticID == id, entry.checkpoint.automatic == true { worker?.cancel() }
             }
         }
+        activated = true
         sources = updated
         startWorker()
+    }
+
+    public func configureAutomaticCaching(enabled: Bool, wifiOnly: Bool) {
+        if enabled && wifiOnly {
+            if networkMonitor == nil {
+                let monitor = NWPathMonitor()
+                networkMonitor = monitor
+                monitor.pathUpdateHandler = { [weak self] path in
+                    let permitted = path.status == .satisfied && path.usesInterfaceType(.wifi)
+                        && !path.usesInterfaceType(.cellular)
+                    Task { await self?.connectionChanged(wifi: permitted) }
+                }
+                monitor.start(queue: DispatchQueue(label: "legado.chapter-cache.network", qos: .utility))
+            }
+        } else {
+            networkMonitor?.cancel()
+            networkMonitor = nil
+            onWiFi = false
+        }
+        updateAccess(enabled: enabled, wifiOnly: wifiOnly, onWiFi: onWiFi)
+    }
+
+    private func connectionChanged(wifi: Bool) {
+        guard networkMonitor != nil else { return }
+        updateAccess(enabled: automaticEnabled, wifiOnly: wifiOnly, onWiFi: wifi)
+    }
+
+    private var automaticBlock: String? {
+        if !automaticEnabled { return "已关闭追更缓存" }
+        if wifiOnly && !onWiFi { return "等待 Wi-Fi 连接" }
+        return nil
+    }
+
+    func updateAccess(enabled: Bool, wifiOnly: Bool, onWiFi: Bool) {
+        automaticEnabled = enabled
+        self.wifiOnly = wifiOnly
+        self.onWiFi = onWiFi
+        if automaticBlock != nil, let id = activeAutomaticID, entries[id]?.checkpoint.automatic == true {
+            entries[id]?.generation = UUID()
+            worker?.cancel()
+        }
+        publish()
+        startWorker()
+    }
+
+    /// Add only a verified tail after the shelf transaction succeeded. Never
+    /// resume a pause, retry a failure or supersede an active manual request.
+    @discardableResult
+    public func cacheUpdate(previous: Book, oldChapters: [BookChapter], updated: Book,
+                            chapters: [BookChapter], source: BookSource) throws -> Bool {
+        guard automaticEnabled, !Task.isCancelled,
+              previous.id == updated.id, previous.origin == updated.origin,
+              previous.totalChapterNum <= oldChapters.count, updated.canUpdate,
+              updated.origin == source.id, updated.origin != "local", source.enabled,
+              updated.type == 0, source.bookSourceType == 0 else { return false }
+        try open()
+        if activated && sources[source.id] != source { return false }
+        if let existing = entries[updated.id] {
+            let checkpoint = existing.checkpoint
+            guard existing.catalogue.book.origin == updated.origin,
+                  checkpoint.configuration == source.chapterConfiguration,
+                  checkpoint.failures.isEmpty, checkpoint.state != .paused,
+                  checkpoint.state == .finished || checkpoint.automatic == true else { return false }
+        }
+        let additions = NewChapterPlan.appended(to: oldChapters, in: chapters, book: updated)
+        guard !additions.isEmpty else { return false }
+        let known = Set(entries[updated.id]?.catalogue.chapters.map(\.url) ?? [])
+        guard !additions.contains(where: { known.contains($0.url) }) else { return false }
+        sources[source.id] = source
+        try schedule(book: updated, source: source, readable: chapters.filter { !$0.isVolume },
+                     selected: additions, automatic: true)
+        return true
     }
 
     public enum Scope: Sendable { case nextTen, wholeBook }
@@ -153,6 +269,11 @@ public actor OfflineEditions {
         guard !readable.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
         let selected = scope == .nextTen ? Array(readable.filter { $0.index >= book.durChapterIndex }.prefix(10)) : readable
         guard !selected.isEmpty else { throw CocoaError(.fileReadNoSuchFile) }
+        try schedule(book: book, source: source, readable: readable, selected: selected, automatic: false)
+    }
+
+    private func schedule(book: Book, source: BookSource, readable: [BookChapter],
+                          selected: [BookChapter], automatic: Bool) throws {
         let previous = entries[book.id]
         let existing = previous?.catalogue.chapters ?? []
         let known = Set(existing.map(\.url))
@@ -163,11 +284,13 @@ public actor OfflineEditions {
             successors[current.url] = next.url
         }
         if let last = readable.last { successors[last.url] = nil }
-        let catalogue = Catalogue(book: book, chapters: plan, nextURLs: successors)
+        let catalogue = Catalogue(book: book, chapters: plan, nextURLs: successors,
+                                  startedAutomatically: automatic ? true : nil)
         let folder = files.folder(book.id)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try JSONEncoder().encode(catalogue).write(to: folder.appendingPathComponent("catalogue.json"), options: .atomic)
-        var checkpoint = previous?.checkpoint ?? Checkpoint()
+        var checkpoint = previous?.checkpoint ?? Checkpoint(configuration: source.chapterConfiguration)
+        checkpoint.automatic = automatic ? true : nil
         checkpoint.state = .waiting
         checkpoint.retry = checkpoint.failures.keys.sorted(by: >)
         checkpoint.message = nil
@@ -175,15 +298,39 @@ public actor OfflineEditions {
         startWorker()
     }
 
+    public func savedTextDirectory(for book: Book) throws -> [BookChapter] {
+        try open()
+        guard let record = entries[book.id], record.catalogue.book.origin == book.origin,
+              record.catalogue.book.type == 0 else { return [] }
+        // A "next ten" edition has absolute indices. Its independent reader
+        // uses a dense local index and realigns the opening by title.
+        return record.catalogue.chapters.sorted { $0.index < $1.index }.enumerated().map { offset, row in
+            var local = row
+            local.index = offset
+            return local
+        }
+    }
+
+    public func stopAutomaticCaching(for id: String) {
+        guard entries[id]?.checkpoint.automatic == true, entries[id]?.checkpoint.state == .waiting else { return }
+        try? pause(id)
+    }
+
     public func pause(_ id: String) throws {
         guard var entry = entries[id] else { return }
         entry.generation = UUID()
         entry.checkpoint.state = .paused
         try commit(entry)
+        if activeAutomaticID == id, entry.checkpoint.automatic == true { worker?.cancel() }
     }
 
     public func resume(_ id: String) throws {
         guard var entry = entries[id] else { return }
+        if entry.checkpoint.automatic == true {
+            entry.generation = UUID()
+            entry.checkpoint.automatic = nil
+            entry.checkpoint.state = .paused
+        }
         if let source = sources[entry.catalogue.book.origin],
            entry.checkpoint.configuration != source.chapterConfiguration {
             entry.checkpoint = Checkpoint(configuration: source.chapterConfiguration)
@@ -199,6 +346,7 @@ public actor OfflineEditions {
     public func remove(_ id: String) throws {
         guard entries[id] != nil else { return }
         try FileManager.default.removeItem(at: files.folder(id))
+        if activeAutomaticID == id, entries[id]?.checkpoint.automatic == true { worker?.cancel() }
         entries[id] = nil
         publish()
     }
@@ -218,12 +366,13 @@ public actor OfflineEditions {
     public var progress: [OfflineEditionProgress] {
         entries.values.map { entry in
             let state = entry.checkpoint
+            let blocked = state.automatic == true && state.state == .waiting ? automaticBlock : nil
             let textFailures = state.failures.keys.filter { state.media?[$0] == nil }.count
             return .init(id: entry.catalogue.book.id, title: entry.catalogue.book.name, total: entry.catalogue.chapters.count,
                          saved: state.cursor - state.failures.count, textSaved: state.cursor - textFailures, imagesSaved: state.media?.values.reduce(0) { $0 + $1.saved } ?? 0,
                          imagesFound: state.media?.values.reduce(0) { $0 + $1.found } ?? 0,
                          failed: state.failures.count, state: state.state,
-                         message: state.message ?? state.failures.min(by: { $0.key < $1.key })?.value)
+                         message: blocked ?? state.message ?? state.failures.min(by: { $0.key < $1.key })?.value)
         }.sorted { ($0.title, $0.id) < ($1.title, $1.id) }
     }
 
@@ -237,8 +386,14 @@ public actor OfflineEditions {
     }
 
     private func startWorker() {
-        guard worker == nil else { return }
+        guard worker == nil, nextJob() != nil else { return }
         worker = Task { await drain() }
+    }
+
+    private func nextJob() -> String? {
+        let waiting = entries.keys.sorted().filter { entries[$0]?.checkpoint.state == .waiting }
+        if let manual = waiting.first(where: { entries[$0]?.checkpoint.automatic != true }) { return manual }
+        return automaticBlock == nil ? waiting.first : nil
     }
 
     private static func imageRequests(_ body: String, chapter: BookChapter, source: BookSource) -> [String] {
@@ -276,7 +431,9 @@ public actor OfflineEditions {
             let file = files.imageFile(address, book: book, chapter: chapter, source: source)
             do {
                 if !FileManager.default.fileExists(atPath: file.path) {
-                    let data = try await imageLoader.load(address, source: source, book: book, chapter: chapter, offlineFiles: files)
+                    let data = try await Self.$restrictToWiFi.withValue(entry.checkpoint.automatic == true && wifiOnly) {
+                        try await imageLoader.load(address, source: source, book: book, chapter: chapter, offlineFiles: files)
+                    }
                     guard entries[book.id]?.generation == entry.generation, source.chapterConfiguration == configuration else { return false }
                     guard Self.isImage(data) else { throw ChapterImageError.emptyImage }
                     try data.write(to: file, options: .atomic)
@@ -295,10 +452,15 @@ public actor OfflineEditions {
     }
 
     private func drain() async {
-        defer { worker = nil }
-        while let id = entries.keys.sorted().first(where: { entries[$0]?.checkpoint.state == .waiting }),
-              var entry = entries[id] {
+        defer {
+            activeAutomaticID = nil
+            worker = nil
+            if Task.isCancelled { startWorker() }
+        }
+        while !Task.isCancelled, let id = nextJob(), var entry = entries[id] {
             let book = entry.catalogue.book
+            let automatic = entry.checkpoint.automatic == true
+            activeAutomaticID = automatic ? id : nil
             do {
                 guard let source = sources[book.origin], source.enabled else {
                     entry.checkpoint.state = .paused
@@ -308,11 +470,18 @@ public actor OfflineEditions {
                 }
                 let configuration = source.chapterConfiguration
                 if entry.checkpoint.configuration != configuration {
+                    if automatic {
+                        entry.checkpoint.state = .paused
+                        entry.checkpoint.message = "书源配置或登录信息已变化，请确认后继续"
+                        try commit(entry)
+                        continue
+                    }
                     entry.checkpoint = Checkpoint(configuration: configuration)
                     try commit(entry)
                 }
                 // Bound each batch. An interrupted batch reuses its already written pages.
-                for _ in 0..<12 {
+                // Yield after each automatic page so a manual download can start.
+                for _ in 0..<(automatic ? 1 : 12) {
                     let index = entry.checkpoint.retry.popLast() ?? entry.checkpoint.cursor
                     guard entry.catalogue.chapters.indices.contains(index) else {
                         entry.checkpoint.state = .finished
@@ -332,7 +501,9 @@ public actor OfflineEditions {
                         entry.checkpoint.failures[index] = nil
                     } else {
                         let next = entry.catalogue.nextURLs.map { $0[chapter.url] } ?? (index + 1 < chapters.count ? chapters[index + 1].url : nil)
-                        let result = await coordinator.load(book: book, chapter: chapter, source: source, nextChapterURL: next)
+                        let result = await Self.$restrictToWiFi.withValue(automatic && wifiOnly) {
+                            await coordinator.load(book: book, chapter: chapter, source: source, nextChapterURL: next)
+                        }
                         guard entries[id]?.generation == entry.generation else { break }
                         let report = result.report
                         if let failure = report.diagnostics.first(where: { $0.severity == .error }) {

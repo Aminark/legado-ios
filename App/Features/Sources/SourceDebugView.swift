@@ -621,6 +621,7 @@ private struct InspectionPanel: View {
 
 /// Read only already-cached chapters. Choosing a sample must not mark a chapter as read.
 private struct CachedReferencePicker: View {
+    @EnvironmentObject private var sources: SourceLibraryModel
     @EnvironmentObject private var library: BookLibraryModel
     @Environment(\.dismiss) private var dismiss
     @State private var book: Book?
@@ -639,7 +640,8 @@ private struct CachedReferencePicker: View {
                     ForEach(chapters.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }) { chapter in
                         Button(chapter.title) {
                             Task {
-                                guard let item = try? await ChapterContentCache.live().searchContent(bookURL: book.bookUrl, chapterURL: chapter.url) else {
+                                guard let copy = OfflineTextCopy(book: book, source: sources.source(id: book.origin)),
+                                      let item = await ChapterContentCache.live().offlineEntry(copy, chapter: chapter) else {
                                     error = "本章缓存已失效，请另选章节。"
                                     return
                                 }
@@ -683,11 +685,16 @@ private struct CachedReferencePicker: View {
                 defer { if self.book?.id == book.id { loading = false } }
                 do {
                     let catalog = try await AppBookChapterRepository.live().load(bookURL: book.bookUrl)
+                    guard let copy = OfflineTextCopy(book: book, source: sources.source(id: book.origin)) else {
+                        error = "书源与这本书不匹配。"
+                        return
+                    }
                     var available = [BookChapter]()
                     for chapter in catalog where !chapter.isVolume {
                         try Task.checkCancellation()
-                        if let page = try await ChapterContentCache.live().searchContent(bookURL: book.bookUrl, chapterURL: chapter.url),
-                           !page.content.isEmpty { available.append(chapter) }
+                        if await ChapterContentCache.live().offlineEntry(copy, chapter: chapter) != nil {
+                            available.append(chapter)
+                        }
                     }
                     guard !Task.isCancelled else { return }
                     chapters = available

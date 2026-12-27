@@ -204,6 +204,7 @@ struct LibraryPassageView: View {
         let chapters: [BookChapter]
         var displayed: [Int: String] = [:]
         var converterMode: ChineseConverterMode = .off
+        var offlineCopy: OfflineTextCopy?
     }
     var current: Target?
     var jump: ((Int, Int) -> Void)?
@@ -292,7 +293,8 @@ struct LibraryPassageView: View {
                         chapters = try await Task.detached { try LocalBookService.live().loadChapters(book: book).chapters }.value
                     }
                     try await search.collect(book: book, chapters: chapters, rules: rules.rules,
-                                             displayed: current?.displayed ?? [:], converterMode: current?.converterMode ?? .off)
+                                             displayed: current?.displayed ?? [:], converterMode: current?.converterMode ?? .off,
+                                             offlineCopy: current?.offlineCopy)
                 } catch { try Task.checkCancellation(); unavailable += 1 }
             }
             try Task.checkCancellation()

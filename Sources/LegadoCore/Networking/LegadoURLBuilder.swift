@@ -146,6 +146,7 @@ public struct PreparedRequest: Sendable {
         request.httpMethod = method.rawValue
         request.httpBody = method == .post ? body : nil
         request.httpShouldHandleCookies = handleCookies
+        if OfflineEditions.restrictToWiFi { request.allowsCellularAccess = false }
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
         if suppressesUserAgent || redirectOrigin != nil || maximumResponseBytes != nil {
             let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest

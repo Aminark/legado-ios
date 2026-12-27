@@ -724,6 +724,7 @@ private struct BookshelfBookLink: View {
     @Binding var editingRemark: Book?
     let open: () -> Void
     @State private var showsBookInfo = false
+    @State private var showsOfflineCopy = false
     @State private var showsGroupSelector = false
     @State private var showsCoverPicker = false
 
@@ -738,6 +739,10 @@ private struct BookshelfBookLink: View {
         .buttonStyle(.plain)
         .contextMenu {
             Button("书籍信息", systemImage: "info.circle") { showsBookInfo = true }
+            if book.origin != "local", book.type == 0 {
+                Button("阅读离线副本", systemImage: "externaldrive") { showsOfflineCopy = true }
+                    .accessibilityIdentifier("bookshelf.offlineCopy")
+            }
             Button("书籍备注", systemImage: "note.text") { editingRemark = book }
                 .accessibilityIdentifier("bookshelf.editRemark")
             Button("更换封面", systemImage: "photo") { showsCoverPicker = true }
@@ -745,6 +750,9 @@ private struct BookshelfBookLink: View {
             Button("移出书架", systemImage: "trash", role: .destructive) {
                 Task { await library.remove(bookURL: book.bookUrl) }
             }
+        }
+        .readingNavigationDestination(isPresented: $showsOfflineCopy) {
+            BookshelfReadView(book: book, source: source, coordinator: library.updateCoordinator, offlineOnly: true)
         }
         .readingNavigationDestination(isPresented: $showsBookInfo) {
             if let source { BookDetailView(book: book, source: source) }
@@ -1218,11 +1226,15 @@ struct BookshelfReadView: View {
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
     @StateObject private var model: BookshelfReadViewModel
     @State private var reader: ReaderViewModel?
+    private let offlineOnly: Bool
+    @State private var offersOfflineCopy = false
     @State private var recoveryStatus: String?
     @State private var showsManualSwitch = false
     @AppStorage("readerAutoRecoverSource") private var autoRecoverSource = true
 
-    init(book: Book, source: BookSource?, coordinator: BookUpdateCoordinator, warmedReader: ReaderViewModel? = nil) {
+    init(book: Book, source: BookSource?, coordinator: BookUpdateCoordinator, warmedReader: ReaderViewModel? = nil,
+         offlineOnly: Bool = false) {
+        self.offlineOnly = offlineOnly
         self.book = book
         self.source = source
         self.warmedReader = warmedReader
@@ -1243,9 +1255,16 @@ struct BookshelfReadView: View {
                         .padding(.horizontal, 24)
                 }
                 .readingTabBarHidden()
-            } else if let errorMessage = model.errorMessage {
+            } else if offersOfflineCopy || model.errorMessage != nil {
                 VStack(spacing: 16) {
-                    ReadingUnavailableView("无法打开书籍", systemImage: "book.closed", description: Text(errorMessage))
+                    ReadingUnavailableView("无法打开书籍", systemImage: "book.closed",
+                                           description: Text(model.errorMessage ?? "书源已移除。可以继续阅读本机保存的章节。"))
+                    if offersOfflineCopy {
+                        Button("阅读离线副本", systemImage: "externaldrive") {
+                            reader = model.offlineReader(book: book, source: source)
+                        }
+                        .accessibilityIdentifier("bookshelf.recoverOffline")
+                    }
                     if book.origin != "local", !sourceLibrary.sources.isEmpty {
                         Button {
                             showsManualSwitch = true
@@ -1289,10 +1308,14 @@ struct BookshelfReadView: View {
             let isOnlineRecoverable = book.origin != "local" && [0, 2].contains(book.type)
             let sourceUnavailable = isOnlineRecoverable && (source == nil || source?.enabled == false)
 
-            await model.load(book: book, source: source) { report in
+            await model.load(book: book, source: source, offlineOnly: offlineOnly) { report in
                 await library.commitPreparedUpdate(requestedBook: book, report: report)
             }
             guard !Task.isCancelled else { return }
+            if offlineOnly {
+                reader = model.offlineReader(book: book, source: source)
+                return
+            }
 
             if autoRecoverSource, isOnlineRecoverable, (sourceUnavailable || model.errorMessage != nil || model.chapters.isEmpty) {
                 if let recovered = await attemptAutomaticSourceRecovery() {
@@ -1311,6 +1334,11 @@ struct BookshelfReadView: View {
                 guard !Task.isCancelled else { return }
             }
 
+            if sourceUnavailable || model.errorMessage != nil,
+               model.canOpenOffline(book: book, source: source) {
+                offersOfflineCopy = true
+                return
+            }
             guard let resolved = model.resolvedBook, !model.chapters.isEmpty else { return }
             let opening = await ReaderViewModel.cachedOpening(book: resolved, chapters: model.chapters, source: source,
                                                               rules: replaceRules.rules, reusing: warmedReader)

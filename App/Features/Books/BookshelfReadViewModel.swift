@@ -8,6 +8,7 @@ final class BookshelfReadViewModel: ObservableObject {
     @Published private(set) var chapters: [BookChapter] = []
     @Published private(set) var resolvedBook: Book?
     @Published private(set) var isLoading = false
+    private(set) var savedDirectory: [BookChapter] = []
     @Published private(set) var errorMessage: String?
     private let localService: LocalBookService
     private let updateCoordinator: BookUpdateCoordinator
@@ -20,7 +21,7 @@ final class BookshelfReadViewModel: ObservableObject {
         self.updateCoordinator = updateCoordinator
     }
 
-    func load(book: Book, source: BookSource?, commitUpdate: (@MainActor (BookUpdateReport) async -> Bool)? = nil) async {
+    func load(book: Book, source: BookSource?, offlineOnly: Bool = false, commitUpdate: (@MainActor (BookUpdateReport) async -> Bool)? = nil) async {
         guard chapters.isEmpty, !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
@@ -48,6 +49,20 @@ final class BookshelfReadViewModel: ObservableObject {
         }
         let stored = await updateCoordinator.storedChapters(bookURL: book.bookUrl)
         guard !Task.isCancelled else { return }
+        savedDirectory = stored
+        if stored.isEmpty, book.type == 0 {
+            savedDirectory = (try? await OfflineEditions.shared.savedTextDirectory(for: book)) ?? []
+        }
+        if offlineOnly {
+            if !canOpenOffline(book: book, source: source) {
+                errorMessage = "本机没有与这本书匹配的离线目录。"
+            }
+            return
+        }
+        if source?.enabled == false {
+            errorMessage = "这本书的书源已停用。"
+            return
+        }
         if let restored = Self.restoredBook(book, chapters: stored) {
             chapters = stored
             resolvedBook = restored
@@ -69,6 +84,25 @@ final class BookshelfReadViewModel: ObservableObject {
         } else {
             errorMessage = report.diagnostics.first?.message ?? "目录刷新后仍与阅读进度不一致，请稍后重试。"
         }
+    }
+
+    func canOpenOffline(book: Book, source: BookSource?) -> Bool {
+        OfflineTextCopy(book: book, source: source) != nil && savedDirectory.contains { !$0.isVolume && $0.bookUrl == book.id }
+    }
+
+    func offlineReader(book: Book, source: BookSource?, cache: ChapterContentCache = .live()) -> ReaderViewModel? {
+        guard let copy = OfflineTextCopy(book: book, source: source),
+              savedDirectory.contains(where: { !$0.isVolume && $0.bookUrl == book.id }) else { return nil }
+        var opening = book
+        if let aligned = Self.restoredBook(book, chapters: savedDirectory) {
+            opening = aligned
+        } else {
+            // If the saved position belongs to another edition, never interpret
+            // its character offset in a different chapter.
+            opening.durChapterIndex = savedDirectory.firstIndex(where: { !$0.isVolume }) ?? 0
+            opening.durChapterPos = 0
+        }
+        return ReaderViewModel(offline: copy, book: opening, chapters: savedDirectory, cache: cache)
     }
 
     static func restoredBook(_ book: Book, chapters: [BookChapter]) -> Book? {

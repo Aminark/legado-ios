@@ -314,6 +314,7 @@ final class ReaderViewModel: ObservableObject {
 
     private func updateImageBlocks() {
         hasImageContent = false
+        guard !isOfflineCopy else { imageBlocks = []; return }
         let isComicBook = source?.bookSourceType == 2 || book.type == 2
         let allowBareURLs = isComicBook || source?.ruleContent?.imageStyle?.uppercased() == "FULL"
         guard allowBareURLs || content.range(of: "<img", options: .caseInsensitive) != nil
@@ -464,6 +465,8 @@ final class ReaderViewModel: ObservableObject {
     private var lastDirectoryCheck: Int64 = 0
     private let contentCoordinator: ChapterContentCoordinator
     private var demoChapterContent: String?
+    private(set) var offlineCopy: OfflineTextCopy?
+    var isOfflineCopy: Bool { offlineCopy != nil }
     private var previousLoadedIndex: Int?
     private var continuationLoadedIndex: Int?
     @Published private(set) var scrollRetries: Set<Int> = []
@@ -615,6 +618,13 @@ final class ReaderViewModel: ObservableObject {
                                                   mode: chineseConverterMode)
     }
 
+    convenience init(offline copy: OfflineTextCopy, book: Book, chapters: [BookChapter],
+                     cache: ChapterContentCache = .live()) {
+        self.init(book: book, chapters: chapters, initialIndex: book.durChapterIndex, cache: cache)
+        offlineCopy = copy
+        autoSwitchNotice = "正在读离线副本，不会覆盖书架进度"
+    }
+
     convenience init(demoBook book: Book, chapters: [BookChapter], initialIndex: Int, content: String,
                      chineseConverterMode: ChineseConverterMode = ReaderViewModel.preferredChineseConverterMode) {
         self.init(book: book, chapters: chapters, initialIndex: initialIndex, chineseConverterMode: chineseConverterMode)
@@ -666,10 +676,10 @@ final class ReaderViewModel: ObservableObject {
     var hasContinuationWindow: Bool { continuationLoadedIndex != nil }
     var canEditContent: Bool { source != nil }
     var canAIRefineContent: Bool {
-        !isAudioBook && !hasImageContent && hasLoadedCurrentChapter && !content.isEmpty && currentChapter?.isVolume != true
+        !isOfflineCopy && !isAudioBook && !hasImageContent && hasLoadedCurrentChapter && !content.isEmpty && currentChapter?.isVolume != true
     }
     var editableContent: String { chineseConverterMode == .off ? content : currentOriginal?.content ?? content }
-    var usesReplaceRules: Bool { book.readConfig?.useReplaceRule ?? true }
+    var usesReplaceRules: Bool { !isOfflineCopy && (book.readConfig?.useReplaceRule ?? true) }
     var usesParagraphResegmentation: Bool { book.readConfig?.reSegment ?? false }
     var currentChapterError: String? {
         guard hasLoadedCurrentChapter, !isLoading,
@@ -681,7 +691,7 @@ final class ReaderViewModel: ObservableObject {
 
     /// Error placeholders and partial downloads cannot provide a reliable reading offset.
     var chapterForProgress: BookChapter? {
-        guard hasLoadedCurrentChapter, !isLoading, currentChapterError == nil else { return nil }
+        guard !isOfflineCopy, hasLoadedCurrentChapter, !isLoading, currentChapterError == nil else { return nil }
         return currentChapter
     }
 
@@ -698,7 +708,7 @@ final class ReaderViewModel: ObservableObject {
     private var lookupTask: Task<Void, Never>?
 
     var failedChapterRequest: Int? {
-        guard book.origin != "local" else { return nil }
+        guard !isOfflineCopy, book.origin != "local" else { return nil }
         let sourceType = source?.bookSourceType ?? book.type
         if let source, source.id != book.origin { return nil }
         guard sourceType == 0 || sourceType == 2,
@@ -774,6 +784,7 @@ final class ReaderViewModel: ObservableObject {
         book = report.book
         chapters = report.chapters
         self.source = source
+        offlineCopy = nil
         demoChapterContent = nil
         sourceCacheNeedsInvalidation = true
         select(index: Self.validIndex(report.book.durChapterIndex, chapters: chapters), position: report.book.durChapterPos)
@@ -969,6 +980,9 @@ final class ReaderViewModel: ObservableObject {
         if let demoChapterContent {
             fromCache = true
             report = .init(title: chapter.title, content: demoChapterContent)
+        } else if let offlineCopy {
+            report = await chapterCache.offlineText(offlineCopy, chapter: chapter)
+            fromCache = !report.content.isEmpty
         } else if let verified = pendingSourceContent, let source, !forceRefresh {
             pendingSourceContent = nil
             fromCache = false
@@ -1107,6 +1121,8 @@ final class ReaderViewModel: ObservableObject {
             }
             #endif
             report = .init(title: chapter.title, content: demoChapterContent)
+        } else if let offlineCopy {
+            report = await chapterCache.offlineText(offlineCopy, chapter: chapter)
         } else if let source {
             let job = ChapterCacheJob(chapter: chapter, nextChapterURL: nextReadableChapter(after: chapter.index)?.url)
             let result = await upcomingContent(for: job, source: source, priority: .userInitiated, forceRefresh: forceRefresh)
@@ -1472,7 +1488,7 @@ final class ReaderViewModel: ObservableObject {
                   report.chapters.dropFirst(lastInUpdate + 1).contains(where: { !$0.isVolume }),
                   let currentChapter, Self.match(currentChapter, in: report.chapters) != nil else { return }
             if wasShelved || library.contains(original) {
-                guard await library.commitPreparedUpdate(requestedBook: original, report: report) else { return }
+                guard await library.commitPreparedUpdate(requestedBook: original, report: report, cacheUsing: source) else { return }
             } else if original.bookUrl != report.book.bookUrl {
                 // Some sources rotate the book URL in their update script.
                 // Keep already-downloaded chapters when reading an unshelved search result.

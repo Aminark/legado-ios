@@ -28,6 +28,51 @@ struct ReaderRegressionTests {
         #expect(check(.active))
     }
 
+    @Test(arguments: ["removed", "disabled", "unreachable"])
+    func offlineCopyNavigatesWithoutRepairingTheShelfOrRequestingMissingPages(_ state: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = ChapterContentCache(directory: root)
+        let directory = InMemoryBookChapterRepository()
+        var source = BookSource(bookSourceUrl: UUID().uuidString, bookSourceName: "断网测试")
+        var book = Book(bookUrl: "fixture", name: "临窗", origin: source.id)
+        book.durChapterIndex = 1
+        book.durChapterTitle = "第二节"
+        book.durChapterPos = 3
+        let chapters = ["第一节", "第二节", "第三节"].enumerated().map { i, name in
+            BookChapter(url: "section-\(i)", title: name, bookUrl: book.id, index: i)
+        }
+        await directory.save(chapters, bookURL: book.id)
+        let writer = ChapterContentCoordinator(cache: cache)
+        for part in chapters.prefix(2) {
+            await writer.saveContent(.init(content: "留在设备上的" + part.title), book: book, chapter: part, source: source)
+        }
+        source.enabled = state != "disabled"
+        let available = state == "removed" ? nil : source
+        let gate = BookshelfReadViewModel(updateCoordinator: .init(repository: directory))
+        await gate.load(book: book, source: available, offlineOnly: true)
+        let read = try #require(gate.offlineReader(book: book, source: available, cache: cache))
+        await read.load(rules: [])
+        #expect(read.content == "留在设备上的第二节")
+        #expect(read.requestedPosition == 3)
+        #expect(read.isOfflineCopy && !read.canEditContent && !read.canAIRefineContent)
+        #expect(read.chapterForProgress == nil)
+        #expect(read.onlineSourceID == nil)
+        await read.loadAdjacentChapters(rules: [])
+        #expect(read.previousContent == "留在设备上的第一节")
+        await read.prepareContinuousReading(rules: [])
+        #expect(read.scrollChapters.contains { $0.id == 2 && $0.error != nil })
+        read.goNext()
+        await read.load(rules: [], forceRefresh: true)
+        #expect(read.content.isEmpty)
+        #expect(read.currentChapterError?.contains("离线正文") == true)
+        #expect(read.chapterForProgress == nil && read.failedChapterRequest == nil)
+        read.goPrevious()
+        await read.load(rules: [])
+        #expect(read.content == "留在设备上的第二节")
+        #expect(await directory.load(bookURL: book.id) == chapters)
+    }
+
     @Test func reopenedShelfBookReadsDirectoryAndVisitedChaptersWithNetworkOffline() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }

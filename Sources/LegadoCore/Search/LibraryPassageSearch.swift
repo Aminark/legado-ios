@@ -52,7 +52,8 @@ public actor LibraryPassageSearch {
     public func chapters(for book: String) -> [BookChapter] { directories[book] ?? [] }
 
     public func collect(book: Book, chapters: [BookChapter], rules: [ReplaceRule],
-                        displayed: [Int: String] = [:], converterMode: ChineseConverterMode = .off) async throws {
+                        displayed: [Int: String] = [:], converterMode: ChineseConverterMode = .off,
+                        offlineCopy: OfflineTextCopy? = nil) async throws {
         guard directories[book.id] == nil else { return }
         directories[book.id] = chapters
         let local = LocalBookService.live()
@@ -63,7 +64,7 @@ public actor LibraryPassageSearch {
         let epub = try book.origin == "local" && url?.isFileURL == true && url?.pathExtension.lowercased() == "epub"
             ? url.map { try EPUBBook(url: $0) } : nil
         let textSession = try epub == nil && book.origin == "local" ? local.openTextSession(for: book) : nil
-        let applicable = book.readConfig?.useReplaceRule == false ? [] : ContentSanitizer.applicableRules(rules, for: book)
+        let applicable = offlineCopy != nil || book.readConfig?.useReplaceRule == false ? [] : ContentSanitizer.applicableRules(rules, for: book)
         let sanitizer = ContentSanitizer()
         var batch: [(offset: Int, title: String, body: String)] = []
         batch.reserveCapacity(min(chapters.count, 128))
@@ -75,7 +76,11 @@ public actor LibraryPassageSearch {
                 continue
             }
             let report: ChapterContentReport
-            if let epub { report = try epub.content(chapter: chapter) }
+            if let offlineCopy {
+                report = await cache.offlineText(offlineCopy, chapter: chapter)
+                guard !report.content.isEmpty else { continue }
+            }
+            else if let epub { report = try epub.content(chapter: chapter) }
             else if let textSession { report = try textSession.loadContent(chapter: chapter) }
             else if book.origin == "local" { report = try local.loadContent(book: book, chapter: chapter) }
             else {

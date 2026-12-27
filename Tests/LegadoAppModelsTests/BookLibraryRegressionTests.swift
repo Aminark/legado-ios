@@ -703,6 +703,43 @@ struct BookLibraryRegressionTests {
         #expect(await loader.requestedURLs == [caughtUp.bookUrl])
     }
 
+    @Test(arguments: [false, true])
+    func updateOnlyDownloadsCommittedAppend(failsToSave: Bool) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let book = fixture().0
+        let directory = InMemoryBookChapterRepository()
+        let old = (0..<2).map { BookChapter(url: "\(book.id)/\($0)", title: "第\($0)章", bookUrl: book.id, index: $0) }
+        await directory.save(old, bookURL: book.id)
+        let service = UpdateContentRecorder()
+        let files = OfflineEditionFiles(root: folder.appendingPathComponent("downloads"))
+        let cache = ChapterContentCache(directory: folder.appendingPathComponent("reader"), offlineFiles: files)
+        let queue = OfflineEditions(files: files, coordinator: .init(loader: service, cache: cache))
+        await queue.configureAutomaticCaching(enabled: true, wifiOnly: false)
+        try await queue.activate(sources: [source])
+        let shelf: any BookRepository
+        if failsToSave { shelf = FailingBookRepository(books: [book]) }
+        else { shelf = InMemoryBookRepository(books: [book]) }
+        let model = BookLibraryModel(repository: shelf,
+                                     updateCoordinator: .init(repository: directory, loader: RecordingShelfChapterLoader()),
+                                     chapterRepository: directory, chapterCache: cache, offlineEditions: queue)
+        await model.load()
+        await model.checkForUpdates(sources: [source])
+        if failsToSave {
+            #expect(await queue.progress.isEmpty)
+            #expect(await service.downloads.isEmpty)
+            #expect(await directory.load(bookURL: book.id) == old)
+        } else {
+            for _ in 0..<200 {
+                if await queue.progress.first?.state == .finished { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(await queue.progress.first?.saved == 1)
+            #expect(await service.downloads == [book.id + "/2"])
+            #expect(await directory.load(bookURL: book.id).count == 3)
+        }
+    }
+
     @Test func failedShelfSaveIsNotReportedAsSuccessfulUpdate() async {
         let (book, _) = fixture()
         let model = BookLibraryModel(repository: FailingBookRepository(books: [book]),
@@ -1201,6 +1238,15 @@ struct BookLibraryRegressionTests {
         #expect(model.errorMessage?.contains("换源") == true)
         #expect(model.errorMessage?.contains("UNIQUE constraint") == false)
         #expect(model.books == [first])
+    }
+}
+
+private actor UpdateContentRecorder: ChapterContentLoading {
+    private(set) var downloads: [String] = []
+    func loadContent(book: Book, chapter: BookChapter, source: BookSource,
+                     nextChapterURL: String?, maxPages: Int) async -> ChapterContentReport {
+        downloads.append(chapter.url)
+        return .init(content: "缓存：\(chapter.title)")
     }
 }
 

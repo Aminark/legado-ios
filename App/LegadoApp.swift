@@ -11,6 +11,8 @@ struct LegadoApp: App {
     @StateObject private var rssLibrary: RSSLibraryModel
     @StateObject private var ruleSubscriptions: RuleSubscriptionModel
     @State private var incomingBackupURL: URL?
+    @AppStorage("cacheShelfUpdates") private var cacheUpdates = false
+    @AppStorage("cacheShelfUpdatesOnWiFi") private var wifiOnly = true
 
     init() {
         AppDiagnostics.shared.start()
@@ -59,6 +61,7 @@ struct LegadoApp: App {
                         do {
                             let db = try LegadoDatabase.shared()
                             try await db.applyImportedPreferences()
+                            await OfflineEditions.shared.configureAutomaticCaching(enabled: cacheUpdates, wifiOnly: wifiOnly)
                             try await OfflineEditions.shared.activate(sources: sourceLibrary.sources)
                         } catch {
                             sourceLibrary.notice = .init(kind: .error, title: "书库恢复失败", detail: error.localizedDescription)
@@ -83,6 +86,18 @@ struct LegadoApp: App {
                             await ruleSubscriptions.waitForLibraryWrites()
                         }
                     }
+                }
+                .onChange(of: sourceLibrary.catalogRevision) { _ in
+                    guard !ProcessInfo.processInfo.arguments.contains("-uiDemo") else { return }
+                    let snapshot = sourceLibrary.sources
+                    let origins = Set(bookLibrary.books.map(\.origin))
+                    Task { try? await OfflineEditions.shared.activate(sources: snapshot, shelfOrigins: origins) }
+                }
+                .onChange(of: cacheUpdates) { value in
+                    Task { await OfflineEditions.shared.configureAutomaticCaching(enabled: value, wifiOnly: wifiOnly) }
+                }
+                .onChange(of: wifiOnly) { value in
+                    Task { await OfflineEditions.shared.configureAutomaticCaching(enabled: cacheUpdates, wifiOnly: value) }
                 }
                 .onReceive(bookLibrary.bookURLChanges) { change in
                     ReaderCast.transfer(from: change.from, to: change.to)

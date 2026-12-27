@@ -4,6 +4,8 @@ import WebKit
 struct OtherSettingsView: View {
     @AppStorage("auto_refresh") private var autoRefresh = false
     @AppStorage("onlyUpdateRead") private var onlyUpdateRead = false
+    @AppStorage("cacheShelfUpdates") private var cacheUpdates = false
+    @AppStorage("cacheShelfUpdatesOnWiFi") private var wifiOnly = true
     @AppStorage("bookshelfSort") private var bookshelfSort = 0
     @AppStorage("defaultHomePage") private var defaultHomePage = "bookshelf"
     @AppStorage("autoDetectImportShibboleth") private var autoDetectImportShibboleth = false
@@ -32,6 +34,16 @@ struct OtherSettingsView: View {
                 Picker("默认书架排序", selection: $bookshelfSort) {
                     ForEach(BookshelfSort.allCases) { sort in Text(sort.title).tag(sort.rawValue) }
                 }
+            }
+            Section {
+                Toggle("追更后自动缓存新章", isOn: $cacheUpdates)
+                    .accessibilityIdentifier("settings.cacheShelfUpdates")
+                if cacheUpdates {
+                    Toggle("仅在 Wi-Fi 下自动缓存", isOn: $wifiOnly)
+                        .accessibilityIdentifier("settings.cacheShelfUpdatesWiFi")
+                }
+            } header: { Text("离线阅读") } footer: {
+                Text("仅缓存网络文字书在原目录末尾新增的章节。可在「整书离线」查看任务，或长按书架上的书阅读离线副本。手动下载不受此开关影响。")
             }
             Section("书库") {
                 NavigationLink("本机书库备份") { LocalBackupView() }

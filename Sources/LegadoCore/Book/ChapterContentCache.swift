@@ -11,6 +11,8 @@ public struct CachedChapterContent: Codable, Equatable, Sendable {
     public var savedAt: Int64
     public var sourceID: String?
     var configuration: String?
+    // The original rule set may be gone when a saved copy is opened.
+    var offlineAccount: String?
     var editedByReader: Bool?
     public var editedByAI: Bool?
     public var originalContent: String?
@@ -38,6 +40,53 @@ public struct CachedChapterContent: Codable, Equatable, Sendable {
         self.lyric = lyric
         self.savedAt = savedAt
         self.sourceID = sourceID
+        offlineAccount = sourceID.map(OfflineTextCopy.account)
+    }
+}
+
+/// A read-only opening never supplies a source to the network reader. Keep the
+/// original identity separately so each page (including adjacent pages) can be
+/// checked without adopting legacy cache entries or refreshing their age.
+public struct OfflineTextCopy: Sendable {
+    public let bookID: String
+    public let origin: String
+    private let source: BookSource?
+
+    public init?(book: Book, source: BookSource?) {
+        guard book.type == 0, !book.origin.isEmpty, book.origin != "local",
+              source == nil || (source?.id == book.origin && source?.bookSourceType == 0) else { return nil }
+        self.bookID = book.id
+        self.origin = book.origin
+        self.source = source
+    }
+
+    fileprivate static func account(_ origin: String) -> String {
+        let runtime = BookSourceRuntimeStore.shared
+        let fields = [origin, runtime.get(sourceID: origin, key: "loginInfo"),
+                      runtime.get(sourceID: origin, key: "loginHeader"),
+                      runtime.webLoginGeneration(for: origin) ?? ""]
+        let input = fields.map { "\($0.utf8.count)#\($0)" }.joined()
+        return Data(SHA256.hash(data: Data(input.utf8))).base64EncodedString()
+    }
+
+    /// Legacy pages only carry the combined rules/login signature. At source
+    /// deletion retain its digest for books on this device, never the source.
+    public static func rememberRemovedSource(_ source: BookSource) {
+        let key = "offlineSourceSignature." + account(source.id)
+        UserDefaults.standard.set(source.chapterConfiguration, forKey: key)
+    }
+
+    fileprivate func permits(_ page: CachedChapterContent) -> Bool {
+        guard page.sourceID == origin, page.bookURL == bookID else { return false }
+        let current = Self.account(origin)
+        // Rule changes may be the reason for choosing an offline copy.
+        // For newly saved text the account identity is independent of those rules.
+        if let recorded = page.offlineAccount { return recorded == current }
+        if let source {
+            return page.isReadable(from: origin, configuration: source.chapterConfiguration)
+        }
+        guard let configuration = page.configuration else { return false }
+        return UserDefaults.standard.string(forKey: "offlineSourceSignature." + current) == configuration
     }
 }
 
@@ -297,6 +346,26 @@ public actor ChapterContentCache {
 
     public func searchContent(bookURL: String, chapterURL: String) throws -> CachedChapterContent? {
         try read(bookURL: bookURL, chapterURL: chapterURL, markUsed: false)
+    }
+
+    /// Use the same ownership check when a cached page becomes an export
+    /// or a local comparison sample. Neither operation affects eviction order.
+    public func offlineEntry(_ copy: OfflineTextCopy, chapter: BookChapter) -> CachedChapterContent? {
+        guard !chapter.isVolume, chapter.bookUrl == copy.bookID, !chapter.url.isEmpty,
+              let entry = try? searchContent(bookURL: copy.bookID, chapterURL: chapter.url),
+              copy.permits(entry), !entry.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return entry
+    }
+
+    public func offlineText(_ copy: OfflineTextCopy, chapter: BookChapter) -> ChapterContentReport {
+        guard let entry = offlineEntry(copy, chapter: chapter) else {
+            return .init(diagnostics: [
+                .init(severity: .error, code: "offline.missing",
+                      message: "这章没有可用的离线正文。可在目录选择其他章节，或返回书架恢复书源后再下载。", rule: "")
+            ])
+        }
+        let body = [entry.content, entry.supplementalContent].compactMap { $0 }.filter { !$0.isEmpty }
+        return .init(title: entry.title ?? chapter.title, content: body.joined(separator: "\n"))
     }
 
     /// Observing a directory row must not make its chapter more recent for eviction.
