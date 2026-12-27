@@ -37,15 +37,26 @@ struct LocalBackupView: View {
             .navigationBarTitleDisplayMode(.inline)
             .disabled(working)
             .task(id: incomingURL) {
-                guard let incomingURL else { return }
-                do { try await inspect(incomingURL) }
-                catch { setError(error.localizedDescription) }
+                if let incomingURL { await inspect(incomingURL) }
             }
-            // Some Files providers report exported backups only as public.data.
-            .fileImporter(isPresented: $selecting, allowedContentTypes: [.data]) { result in
-                Task {
-                    do { try await inspect(result.get()) }
-                    catch { if (error as NSError).code != NSUserCancelledError { setError(error.localizedDescription) } }
+            .sheet(isPresented: $selecting) {
+                // Providers may not support opening in place or report a type
+                // conforming to public.data. Import a copy and validate it here.
+                ReadingImportPicker(contentTypes: [.item], allowsMultipleSelection: false) { urls in
+                    selecting = false
+                    guard let url = urls.first else { return }
+                    Task {
+                        await inspect(url)
+                        // The preview owns its extracted attachments. Remove only
+                        // the picker's temporary copy, never a file opened by URL.
+                        let manager = FileManager.default
+                        if url.isFileURL, !url.hasDirectoryPath,
+                           url.standardizedFileURL.pathComponents.starts(with: manager.temporaryDirectory.standardizedFileURL.pathComponents) {
+                            try? manager.removeItem(at: url)
+                        }
+                    }
+                } onCancel: {
+                    selecting = false
                 }
             }
             .sheet(item: $export) { file in
@@ -186,7 +197,7 @@ struct LocalBackupView: View {
         } catch { setError(error.localizedDescription) }
     }
 
-    private func inspect(_ url: URL) async throws {
+    private func inspect(_ url: URL) async {
         guard !working else { return }
         working = true
         workingLabel = "正在校验备份文件…"
@@ -194,13 +205,17 @@ struct LocalBackupView: View {
         messageDetail = nil
         preview = nil
         defer { working = false }
-        guard url.isFileURL, url.pathExtension.lowercased() == "legadobackup" else {
-            throw LibraryBackupError.invalid("请选择 .legadobackup 书库备份文件")
+        do {
+            guard url.isFileURL, !url.hasDirectoryPath, url.pathExtension.lowercased() == "legadobackup" else {
+                throw LibraryBackupError.invalid("请选择 .legadobackup 书库备份文件")
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let service = try await backupService()
+            preview = try await service.prepare(url)
+        } catch {
+            setError(error.localizedDescription)
         }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let service = try await backupService()
-        preview = try await service.prepare(url)
     }
 
     private func restore(_ backup: PreparedLibraryBackup) async {

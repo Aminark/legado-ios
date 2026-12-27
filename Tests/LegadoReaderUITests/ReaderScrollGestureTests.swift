@@ -250,38 +250,44 @@ final class ReaderScrollGestureTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoOtherSettings"]
         app.launch()
+        func pick(_ file: XCUIElement) {
+            XCTAssertTrue(file.waitForExistence(timeout: 8))
+            XCTAssertTrue(file.isEnabled)
+            // In Files' icon view, the center may hit the filename instead of the icon.
+            file.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        }
         let entry = app.buttons["本机书库备份"].firstMatch
         XCTAssertTrue(entry.waitForExistence(timeout: 10))
         entry.tap()
+        let started = Int(Date().timeIntervalSince1970)
         app.buttons["导出书库备份"].tap()
         let save = app.buttons.matching(NSPredicate(format: "label IN %@", ["Save", "存储", "保存"])).firstMatch
         XCTAssertTrue(save.waitForExistence(timeout: 10))
-        if !save.isEnabled {
-            let local = app.staticTexts.matching(NSPredicate(format: "label IN %@", ["我的iPhone", "我的 iPhone", "On My iPhone"])).firstMatch
-            XCTAssertTrue(local.waitForExistence(timeout: 5))
-            local.tap()
-            if !save.isEnabled {
-                let folder = app.staticTexts["书源导入测试"].firstMatch
-                XCTAssertTrue(folder.waitForExistence(timeout: 5))
-                folder.tap()
-            }
-        }
+        let finished = Int(Date().timeIntervalSince1970)
+        openImportFixtureFolder(in: app)
         XCTAssertTrue(save.isEnabled)
         save.tap()
         XCTAssertTrue(app.staticTexts["备份已导出"].waitForExistence(timeout: 10))
+        // Reopen this export, not a backup left in Files by a previous run.
+        app.buttons["选择备份文件"].tap()
+        openImportFixtureFolder(in: app)
+        let exported = app.collectionViews["File View"].cells.matching(NSCompoundPredicate(orPredicateWithSubpredicates:
+            (started...finished).map { NSPredicate(format: "label BEGINSWITH %@", "小浣熊阅读-\($0)-") }
+        )).firstMatch
+        pick(exported)
+        XCTAssertTrue(app.buttons["合并到当前书库"].waitForExistence(timeout: 10))
+        app.buttons["取消选择"].tap()
+        XCTAssertFalse(app.buttons["合并到当前书库"].exists)
         app.buttons["选择备份文件"].tap()
         openImportFixtureFolder(in: app)
         let other = app.collectionViews["File View"].cells.matching(NSPredicate(format: "label BEGINSWITH %@", "JSON-Source")).firstMatch
-        XCTAssertTrue(other.waitForExistence(timeout: 8))
-        other.tap()
+        pick(other)
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "请选择 .legadobackup")).firstMatch.waitForExistence(timeout: 8))
         XCTAssertFalse(app.buttons["合并到当前书库"].exists)
         app.buttons["选择备份文件"].tap()
         openImportFixtureFolder(in: app)
         let file = app.collectionViews["File View"].cells.matching(NSPredicate(format: "label BEGINSWITH %@", "Reader-Library")).firstMatch
-        XCTAssertTrue(file.waitForExistence(timeout: 8))
-        XCTAssertTrue(file.isEnabled)
-        file.tap()
+        pick(file)
         let confirm = app.buttons["合并到当前书库"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "书籍 1 本")).firstMatch.exists)
