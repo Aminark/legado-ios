@@ -315,6 +315,37 @@ struct BookSearchServiceTests {
         #expect(merged.filter { $0.author != "甲+乙" }.allSatisfy { $0.origins == ["source"] })
     }
 
+    @Test func searchHandlesSpacedNthSelectorsAndIsolatesInvalidIndices() async throws {
+        let url = try #require(URL(string: "https://list.example.test/search"))
+        let html = """
+        <ul>
+          <li><a href="/1">甲</a></li>
+          <li><a href="/2">乙</a></li>
+          <li><a href="/3">丙</a></li>
+        </ul>
+        """
+        let transport = SearchMockTransport(response: .init(
+            data: Data(html.utf8), statusCode: 200, headers: [:], finalURL: url
+        ))
+        let service = BookSearchService(transport: transport, history: .init())
+        func source(_ name: String, _ selector: String) -> BookSource {
+            var source = BookSource(bookSourceUrl: "https://\(name).example.test", bookSourceName: name)
+            source.searchUrl = "/search"
+            source.ruleSearch = .init(bookList: selector, name: "a@text", bookUrl: "a@href")
+            return source
+        }
+        let css = source("css", "@CSS:li:nth-child(2n + 1)")
+        let script = source("script", "@js:result.select('li:nth-last-of-type(2n - 1)')")
+        let invalid = source("invalid", "@CSS:li:eq(99999999999999999999)")
+        let report = await service.search(keyword: "书", sources: [css, script, invalid])
+
+        #expect(report.books.map(\.name) == ["甲", "丙"])
+        #expect(report.books.allSatisfy { $0.origins == [css.id, script.id] })
+        let rejected = try #require(report.outcomes.first { $0.sourceID == invalid.id })
+        #expect(rejected.books.isEmpty)
+        #expect(rejected.diagnostics.contains { $0.code == "rule.malformed" })
+    }
+
     @Test func searchesHTMLSourceWithCSSRules() async throws {
         let finalURL = try #require(URL(string: "https://html.example.test/search?q=ios"))
         let data = Data(

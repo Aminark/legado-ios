@@ -325,7 +325,9 @@ public struct JSONPathEvaluator: Sendable {
         var result: [JSONValue] = []
         while step > 0 ? cursor < boundary : cursor > boundary {
             if array.indices.contains(cursor) { result.append(array[cursor]) }
-            cursor += step
+            let (next, overflow) = cursor.addingReportingOverflow(step)
+            guard !overflow else { break }
+            cursor = next
         }
         return result
     }

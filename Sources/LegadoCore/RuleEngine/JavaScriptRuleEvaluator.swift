@@ -207,7 +207,12 @@ private final class RuleExecutionThreadPool: @unchecked Sendable {
                     while jobs.isEmpty { condition.wait() }
                     let job = jobs.removeFirst()
                     condition.unlock()
-                    autoreleasepool { job() }
+                    autoreleasepool {
+                        job()
+                        // Reuse the DOM across fields in one job, but don't pin
+                        // large pages on long-lived workers between sources.
+                        ThreadLocalDOMCache.releaseCurrent()
+                    }
                     condition.lock()
                     let isIdle = jobs.isEmpty
                     condition.unlock()

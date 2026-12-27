@@ -4,6 +4,34 @@ import Testing
 @testable import LegadoCore
 
 struct SearchPerformanceTests {
+    @Test(arguments: [3, 64], [20, 80])
+    func largeSearchWaitsForConsumerBeforeStartingMoreSources(requested: Int, remaining: Int) async {
+        let started = StartedSourceRecorder()
+        let consumed = StartedSourceRecorder()
+        let sources = (0..<remaining).map { source("catalog-\($0)") }
+        let service = BookSearchService(transport: PerformanceSearchTransport(), history: .init())
+        await service.forEachSearchOutcome(
+            keyword: "书", sources: sources, initialSourceCount: 80, maximumConcurrentSources: requested,
+            onSourceStarted: { started.record($0) }
+        ) { outcome in
+            let outstanding = started.ids().count - consumed.ids().count
+            #expect(outstanding <= min(requested, 8))
+            consumed.record(outcome.sourceID)
+        }
+        #expect(Set(consumed.ids()) == Set(sources.map(\.id)))
+        #expect(started.ids().count == sources.count)
+    }
+
+    @Test func searchChecksResponseSizeEvenWhenTransportIgnoresLimit() async {
+        let service = BookSearchService(transport: ManyItemsSearchTransport(itemCount: 20), history: .init())
+        for await result in service.searchOutcomes(
+            keyword: "书", sources: [source("large")], maximumResponseBytes: 100
+        ) {
+            #expect(result.books.isEmpty)
+            #expect(result.diagnostics.first?.code == "search.request")
+        }
+    }
+
     @Test func measuredSourceResponseTimeDoesNotBecomeARequestTimeout() async throws {
         let transport = PerformanceSearchTransport()
         let service = BookSearchService(transport: transport, networkPolicy: .init(), history: .init())

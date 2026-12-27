@@ -252,76 +252,103 @@ public struct BookSearchService: Sendable {
         usesSourceTestKeywords: Bool = false,
         onSourceStarted: (@Sendable (String) -> Void)? = nil
     ) -> AsyncStream<SourceSearchOutcome> {
-        var seen = Set<String>()
-        let enabled = sources.filter { (includeDisabled || $0.enabled) && $0.searchUrl?.isEmpty == false && seen.insert($0.id).inserted }
-        let concurrency = min(max(maximumConcurrentSources, 1), enabled.count)
-        guard concurrency > 0 else {
-            return AsyncStream { $0.finish() }
-        }
-        let complexCap = max(maximumConcurrentComplexSources ?? 4, 1)
-
-        return AsyncStream { continuation in
+        AsyncStream { continuation in
             let task = Task {
-                let ordered = recordHistory ? await history.ordered(enabled, preferred: preferredSourceIDs) : enabled
-                await withTaskGroup(of: (SourceSearchOutcome, TimeInterval).self) { group in
-                    var complexRunning = 0
-                    let complexLimit = min(concurrency, complexCap)
-                    let complexIDs = Set(ordered.filter(Self.isComplexSource).map(\.id))
-                    let normal = ordered.enumerated().filter { !complexIDs.contains($0.element.id) }.map(\.offset)
-                    let complex = ordered.enumerated().filter { complexIDs.contains($0.element.id) }.map(\.offset)
-                    var normalIndex = 0
-                    var complexIndex = 0
-                    func enqueue() -> Bool {
-                        guard !Task.isCancelled else { return false }
-                        let nextNormal = normalIndex < normal.count ? normal[normalIndex] : Int.max
-                        let nextComplex = complexIndex < complex.count && complexRunning < complexLimit ? complex[complexIndex] : Int.max
-                        guard min(nextNormal, nextComplex) != Int.max else { return false }
-                        let source: BookSource
-                        if nextComplex < nextNormal {
-                            source = ordered[nextComplex]
-                            complexIndex += 1
-                            complexRunning += 1
-                        } else {
-                            source = ordered[nextNormal]
-                            normalIndex += 1
-                        }
-                        onSourceStarted?(source.id)
-                        group.addTask {
-                            let start = ProcessInfo.processInfo.systemUptime
-                            var outcome = await search(
-                                keyword: usesSourceTestKeywords ? source.testKeyword(fallback: keyword) : keyword,
-                                page: page,
-                                source: source,
-                                timeoutLimit: enabled.count > 1 ? 8 : 30,
-                                maximumItemsPerSource: maximumItemsPerSource,
-                                maximumResponseBytes: maximumResponseBytes
-                            )
-                            let elapsed = ProcessInfo.processInfo.systemUptime - start
-                            outcome.elapsedMilliseconds = max(0, Int((elapsed * 1_000).rounded()))
-                            return (outcome, elapsed)
-                        }
-                        return true
-                    }
-                    for _ in 0..<concurrency { if !enqueue() { break } }
-                    while let (outcome, duration) = await group.next() {
-                        if complexIDs.contains(outcome.sourceID) { complexRunning -= 1 }
-                        guard !Task.isCancelled else {
-                            group.cancelAll()
-                            break
-                        }
-                        if recordHistory { await history.record(outcome, duration: page == 1 ? duration : nil) }
-                        continuation.yield(outcome)
-                        _ = enqueue()
-                    }
+                await forEachSearchOutcome(
+                    keyword: keyword, page: page, sources: sources,
+                    maximumConcurrentSources: maximumConcurrentSources, includeDisabled: includeDisabled,
+                    preferredSourceIDs: preferredSourceIDs, maximumConcurrentComplexSources: maximumConcurrentComplexSources,
+                    maximumItemsPerSource: maximumItemsPerSource, maximumResponseBytes: maximumResponseBytes,
+                    recordHistory: recordHistory, usesSourceTestKeywords: usesSourceTestKeywords,
+                    onSourceStarted: onSourceStarted
+                ) { outcome in
+                    continuation.yield(outcome)
                 }
-                if recordHistory { await history.flush() }
                 continuation.finish()
             }
-            continuation.onTermination = { _ in
-                task.cancel()
-                if recordHistory { Task { await history.flush() } }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Wait for the consumer (including cache writes) before scheduling a replacement
+    /// source. Completed responses then occupy at most one task group's worth of memory.
+    public func forEachSearchOutcome(
+        keyword: String,
+        page: Int = 1,
+        sources: [BookSource],
+        initialSourceCount: Int? = nil,
+        maximumConcurrentSources: Int = ApplicationSettingsStore.shared.settings.concurrentSources,
+        includeDisabled: Bool = false,
+        preferredSourceIDs: Set<String> = [],
+        maximumConcurrentComplexSources: Int? = nil,
+        maximumItemsPerSource: Int = 200,
+        maximumResponseBytes: Int = 8 * 1_024 * 1_024,
+        recordHistory: Bool = true,
+        usesSourceTestKeywords: Bool = false,
+        onSourceStarted: (@Sendable (String) -> Void)? = nil,
+        receive: @Sendable (SourceSearchOutcome) async -> Void
+    ) async {
+        var seen = Set<String>()
+        let enabled = sources.filter { (includeDisabled || $0.enabled) && $0.searchUrl?.isEmpty == false && seen.insert($0.id).inserted }
+        guard !enabled.isEmpty, !Task.isCancelled else { return }
+        // Large catalogs can otherwise keep up to 64 decoded responses and
+        // several JavaScript contexts alive throughout a search.
+        // Keep the same limits when resuming or paging a smaller subset.
+        let largeCatalog = max(initialSourceCount ?? 0, enabled.count) >= 64
+        let concurrency = min(enabled.count, max(maximumConcurrentSources, 1), largeCatalog ? 8 : enabled.count)
+        let complexLimit = min(concurrency, max(maximumConcurrentComplexSources ?? 4, 1), largeCatalog ? 2 : concurrency)
+        let ordered = recordHistory ? await history.ordered(enabled, preferred: preferredSourceIDs) : enabled
+        await withTaskGroup(of: (SourceSearchOutcome, TimeInterval).self) { group in
+            var complexRunning = 0
+            let complexIDs = Set(ordered.filter(Self.isComplexSource).map(\.id))
+            let normal = ordered.enumerated().filter { !complexIDs.contains($0.element.id) }.map(\.offset)
+            let complex = ordered.enumerated().filter { complexIDs.contains($0.element.id) }.map(\.offset)
+            var normalIndex = 0
+            var complexIndex = 0
+            func enqueue() -> Bool {
+                guard !Task.isCancelled else { return false }
+                let nextNormal = normalIndex < normal.count ? normal[normalIndex] : Int.max
+                let nextComplex = complexIndex < complex.count && complexRunning < complexLimit ? complex[complexIndex] : Int.max
+                guard min(nextNormal, nextComplex) != Int.max else { return false }
+                let source: BookSource
+                if nextComplex < nextNormal {
+                    source = ordered[nextComplex]
+                    complexIndex += 1
+                    complexRunning += 1
+                } else {
+                    source = ordered[nextNormal]
+                    normalIndex += 1
+                }
+                onSourceStarted?(source.id)
+                group.addTask {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    var outcome = await search(
+                        keyword: usesSourceTestKeywords ? source.testKeyword(fallback: keyword) : keyword,
+                        page: page,
+                        source: source,
+                        timeoutLimit: enabled.count > 1 ? 8 : 30,
+                        maximumItemsPerSource: maximumItemsPerSource,
+                        maximumResponseBytes: maximumResponseBytes
+                    )
+                    let elapsed = ProcessInfo.processInfo.systemUptime - start
+                    outcome.elapsedMilliseconds = max(0, Int((elapsed * 1_000).rounded()))
+                    return (outcome, elapsed)
+                }
+                return true
+            }
+            for _ in 0..<concurrency { if !enqueue() { break } }
+            while let (outcome, duration) = await group.next() {
+                if complexIDs.contains(outcome.sourceID) { complexRunning -= 1 }
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    break
+                }
+                if recordHistory { await history.record(outcome, duration: page == 1 ? duration : nil) }
+                await receive(outcome)
+                _ = enqueue()
             }
         }
+        if recordHistory { await history.flush() }
     }
 
     private static let inlineTemplateRegex = try? NSRegularExpression(pattern: #"\{\{([\s\S]*?)\}\}"#)
@@ -447,6 +474,10 @@ public struct BookSearchService: Sendable {
                     snapshotRecorder: snapshotRecorder,
                     snapshotStage: .search
                 )
+                // WebView and transformed responses may bypass URLSession's byte limit.
+                guard response.data.count <= maximumResponseBytes else {
+                    throw URLError(.dataLengthExceedsMaximum)
+                }
                 let detailService = NetworkBookService(
                     transport: transport,
                     urlBuilder: urlBuilder,

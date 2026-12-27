@@ -5,6 +5,37 @@ import LegadoCore
 
 @MainActor
 struct SearchRegressionTests {
+    @Test(.timeLimit(.minutes(2))) func largeCatalogKeepsEverySourceAndBoundsDiagnosticPreview() async throws {
+        let transport = GatedModelSearchTransport()
+        await transport.release()
+        let model = model(transport: transport, repository: InMemorySearchBookRepository())
+        var sources = (0..<756).map { source("catalog-\($0)") }
+        for index in 0..<40 { sources[index].ruleSearch?.bookList = "$.." }
+        model.search(keyword: "书", sources: sources)
+        while model.state == .searching { try await Task.sleep(for: .milliseconds(10)) }
+
+        #expect(model.state == .finished)
+        #expect(model.completedSourceCount == 756)
+        #expect(await transport.requests().count == 756)
+        #expect(model.books.count == 1)
+        #expect(model.books.first?.origins == Set(sources.dropFirst(40).map(\.id)))
+        #expect(model.diagnosticCount == 40)
+        #expect(model.diagnostics.count == 20)
+        model.cancel(reset: true)
+        #expect(model.diagnosticCount == 0)
+        #expect(model.diagnostics.isEmpty)
+    }
+
+    @Test func resultRowsFollowMergedBooksEvenWhenURLsRepeat() {
+        var book = SearchBook(bookURL: "shared", origin: "a", originName: "a", type: 0, name: "书")
+        let identity = book.searchResultID
+        book.name = "另一本书"
+        #expect(book.searchResultID != identity)
+        book.name = "《书》"
+        book.bookURL = "fresh"
+        #expect(book.searchResultID == identity)
+    }
+
     @Test func togglingPrecisionAfterAnEmptySearchRestoresResultsAndPagination() async throws {
         let transport = GatedModelSearchTransport()
         await transport.release()

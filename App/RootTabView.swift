@@ -1593,8 +1593,7 @@ struct SearchView: View {
     }
 
     private var resultsContent: some View {
-        let sourceByURL = Dictionary(library.sources.map { ($0.bookSourceUrl, $0) }, uniquingKeysWith: { first, _ in first })
-        return Group {
+        Group {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -1621,8 +1620,8 @@ struct SearchView: View {
             }
             .padding(.vertical, 4)
 
-            ForEach(model.books) { book in
-                if let source = sourceByURL[book.origin] {
+            ForEach(model.books, id: \.searchResultID) { book in
+                if let source = library.source(id: book.origin) {
                     NavigationLink {
                         BookDetailView(searchBook: book, source: source)
                     } label: {
@@ -1630,11 +1629,11 @@ struct SearchView: View {
                     }
                     .buttonStyle(.plain)
                     .onAppear { resultAppeared(book) }
-                    .onDisappear { visibleResultIDs.remove(book.id) }
+                    .onDisappear { visibleResultIDs.remove(book.searchResultID) }
                 } else {
                     SearchBookRow(book: book)
                         .onAppear { resultAppeared(book) }
-                        .onDisappear { visibleResultIDs.remove(book.id) }
+                        .onDisappear { visibleResultIDs.remove(book.searchResultID) }
                 }
             }
             if model.isLoadingMore {
@@ -1706,21 +1705,21 @@ struct SearchView: View {
     }
 
     private func resultAppeared(_ book: SearchBook) {
-        visibleResultIDs.insert(book.id)
+        visibleResultIDs.insert(book.searchResultID)
         loadMoreForVisibleLastResult()
     }
 
     private func loadMoreForVisibleLastResult() {
         // A streamed result can appear before its search finishes. Recheck
         // after each batch as well as appearance; the row may stay on screen.
-        guard let lastID = model.books.last?.id, visibleResultIDs.contains(lastID) else { return }
+        guard let lastID = model.books.last?.searchResultID, visibleResultIDs.contains(lastID) else { return }
         model.loadMore()
     }
 
     private var diagnosticsCard: some View {
-        DisclosureGroup("部分书源未返回结果（\(model.diagnostics.count)）") {
+        DisclosureGroup("书源诊断（\(model.diagnosticCount) 条）") {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(model.diagnostics.prefix(20)) { diagnostic in
+                ForEach(Array(model.diagnostics.enumerated()), id: \.offset) { _, diagnostic in
                     HStack(alignment: .top) {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {

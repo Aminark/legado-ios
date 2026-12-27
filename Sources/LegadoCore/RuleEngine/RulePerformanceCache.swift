@@ -153,6 +153,10 @@ final class ThreadLocalDOMCache {
         return created
     }
 
+    static func releaseCurrent() {
+        Thread.current.threadDictionary.removeObject(forKey: threadDictionaryKey)
+    }
+
     func soupElement(
         html: String,
         baseURL: String,

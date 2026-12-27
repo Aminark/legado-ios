@@ -4,6 +4,11 @@ import SwiftUI
 import LegadoCore
 #endif
 
+extension SearchBook {
+    // Different sources can reuse a URL for different books.
+    var searchResultID: String { BookSearchService.mergeIdentity(for: self) }
+}
+
 @MainActor
 final class SearchViewModel: ObservableObject {
     enum State: Equatable { case idle, searching, finished, empty, unavailable }
@@ -11,6 +16,7 @@ final class SearchViewModel: ObservableObject {
     @Published private(set) var state: State = .idle
     @Published private(set) var books: [SearchBook] = []
     @Published private(set) var diagnostics: [RuleDiagnostic] = []
+    @Published private(set) var diagnosticCount = 0
     @Published private(set) var isLoadingMore = false
     @Published private(set) var hasMore = false
     @Published private(set) var isPaused = false
@@ -37,7 +43,9 @@ final class SearchViewModel: ObservableObject {
     private var accumulator = BookSearchAccumulator()
     private var cachedIdentities = Set<String>()
     private var liveIdentities = Set<String>()
-    private var collectedDiagnostics: [RuleDiagnostic] = []
+    private static let diagnosticPreviewLimit = 20
+    private var collectedDiagnosticCount = 0
+    private var lastVisibleUpdate: TimeInterval = 0
     private var completedCount = 0
     private var foundMoreOnActivePage = false
 
@@ -76,7 +84,7 @@ final class SearchViewModel: ObservableObject {
         accumulator = .init()
         cachedIdentities = []
         liveIdentities = []
-        collectedDiagnostics = []
+        collectedDiagnosticCount = 0
         completedCount = 0
         foundMoreOnActivePage = false
         isShowingCachedResults = false
@@ -85,6 +93,7 @@ final class SearchViewModel: ObservableObject {
         isLoadingMore = false
         books = []
         diagnostics = []
+        diagnosticCount = 0
         completedSourceCount = 0
         totalSourceCount = pendingSources.count
         guard totalSourceCount > 0 else { hasMore = false; state = .unavailable; return }
@@ -120,22 +129,25 @@ final class SearchViewModel: ObservableObject {
                 preferred = Set(usable.flatMap(\.origins)).intersection(Set(enabled.keys))
                 publishResults()
             }
-            var lastVisibleUpdate = ProcessInfo.processInfo.systemUptime - 1
-            for await outcome in service.searchOutcomes(keyword: keyword, page: requestedPage, sources: sources, preferredSourceIDs: preferred) {
+            lastVisibleUpdate = 0
+            await service.forEachSearchOutcome(
+                keyword: keyword, page: requestedPage, sources: sources,
+                initialSourceCount: totalSourceCount, preferredSourceIDs: preferred
+            ) { @MainActor [self] outcome in
                 guard !Task.isCancelled, generation == searchGeneration else { return }
                 pendingSourceIDs.remove(outcome.sourceID)
                 if requestedPage == 1 { completedCount += 1 }
-                collectedDiagnostics += namedDiagnostics(outcome)
+                collectDiagnostics(outcome)
                 for book in outcome.books {
                     let identity = BookSearchService.mergeIdentity(for: book)
                     if requestedPage > 1 && !liveIdentities.contains(identity) { foundMoreOnActivePage = true }
                     liveIdentities.insert(identity)
                     accumulator.add([book], replacingExisting: cachedIdentities.remove(identity) != nil)
                 }
-                let now = ProcessInfo.processInfo.systemUptime
-                if books.isEmpty || now - lastVisibleUpdate >= 0.25 {
+                let firstMatch = books.isEmpty && outcome.books.contains { !currentPrecision || matchesKeyword($0) }
+                if firstMatch || ProcessInfo.processInfo.systemUptime - lastVisibleUpdate >= 0.25 {
                     publishResults()
-                    lastVisibleUpdate = now
+                    lastVisibleUpdate = ProcessInfo.processInfo.systemUptime
                 }
                 if !outcome.books.isEmpty { try? await searchBookRepository.put(outcome.books) }
             }
@@ -171,15 +183,17 @@ final class SearchViewModel: ObservableObject {
         state = books.isEmpty ? .empty : .finished
     }
 
+    private func matchesKeyword(_ book: SearchBook) -> Bool {
+        book.name.localizedCaseInsensitiveContains(currentKeyword)
+            || book.author.localizedCaseInsensitiveContains(currentKeyword)
+            || book.kind?.localizedCaseInsensitiveContains(currentKeyword) == true
+    }
+
     private func publishResults() {
         let values = accumulator.results(keyword: currentKeyword, sortOrder: currentSortOrder)
-        let visible = currentPrecision ? values.filter {
-            $0.name.localizedCaseInsensitiveContains(currentKeyword)
-                || $0.author.localizedCaseInsensitiveContains(currentKeyword)
-                || $0.kind?.localizedCaseInsensitiveContains(currentKeyword) == true
-        } : values
+        let visible = currentPrecision ? values.filter { matchesKeyword($0) } : values
         if books != visible { books = visible }
-        if diagnostics != collectedDiagnostics { diagnostics = collectedDiagnostics }
+        if diagnosticCount != collectedDiagnosticCount { diagnosticCount = collectedDiagnosticCount }
         if completedSourceCount != completedCount { completedSourceCount = completedCount }
         let cachedOnly = !visible.isEmpty && liveIdentities.isEmpty
         if isShowingCachedResults != cachedOnly { isShowingCachedResults = cachedOnly }
@@ -208,7 +222,7 @@ final class SearchViewModel: ObservableObject {
             accumulator = .init()
             cachedIdentities = []
             liveIdentities = []
-            collectedDiagnostics = []
+            collectedDiagnosticCount = 0
             pendingSources = []
             pendingSourceIDs = []
             isShowingCachedResults = false
@@ -216,6 +230,7 @@ final class SearchViewModel: ObservableObject {
             state = .idle
             books = []
             diagnostics = []
+            diagnosticCount = 0
             hasMore = false
             completedSourceCount = 0
             totalSourceCount = 0
@@ -230,24 +245,33 @@ final class SearchViewModel: ObservableObject {
     func resume() {
         guard isPaused else { return }
         isPaused = false
-        guard !pendingSourceIDs.isEmpty else { loadMore(); return }
+        guard !pendingSourceIDs.isEmpty else {
+            // The last outcome may already be visible while its cache write finishes.
+            page = activePage
+            publishFinishedState()
+            return
+        }
         if activePage == 1 { state = .searching }
         else { isLoadingMore = true }
         startWorker()
     }
 
-    private func namedDiagnostics(_ outcome: SourceSearchOutcome) -> [RuleDiagnostic] {
-        guard let name = sourceNames[outcome.sourceID] else { return outcome.diagnostics }
-        return outcome.diagnostics.map {
-            var value = $0
-            value.message = "\(name)：\(value.message)"
+    private func collectDiagnostics(_ outcome: SourceSearchOutcome) {
+        collectedDiagnosticCount += outcome.diagnostics.count
+        let remaining = Self.diagnosticPreviewLimit - diagnostics.count
+        guard remaining > 0, !outcome.diagnostics.isEmpty else { return }
+        let name = sourceNames[outcome.sourceID] ?? outcome.sourceID
+        diagnostics += outcome.diagnostics.prefix(remaining).map { diagnostic in
+            var value = diagnostic
+            value.message = "\(name)：\(diagnostic.message.prefix(512))"
             return value
         }
     }
 
     private func addDiagnostic(_ diagnostic: RuleDiagnostic) {
-        collectedDiagnostics.append(diagnostic)
-        diagnostics.append(diagnostic)
+        collectedDiagnosticCount += 1
+        diagnosticCount = collectedDiagnosticCount
+        if diagnostics.count < Self.diagnosticPreviewLimit { diagnostics.append(diagnostic) }
     }
 
     func loadSearchKeywords() async {

@@ -60,6 +60,23 @@ struct HTMLRuleEvaluatorTests {
         #expect(try evaluator.extractCSS("li.book[!0]@class.title@text", html: html) == ["B"])
     }
 
+    @Test func positionalSelectorsPreserveNestedQueriesAndLiteralArguments() throws {
+        let page = #"<ul><li data-label=":nth-child(2n + 1)">甲</li><li>乙</li><li>丙</li></ul>"#
+        let rule = #"li[data-label=":nth-child(2n + 1)"]:not(:nth-child(2n + 2))@text"#
+        #expect(try evaluator.extractCSS(rule, html: page) == ["甲"])
+        #expect(try evaluator.extractCSS("li:nth-of-type(-n + 2)@text", html: page) == ["甲", "乙"])
+        #expect(try evaluator.extractCSS("li:nth-last-child(even)@text", html: page) == ["乙"])
+        for invalid in ["li:gt(99999999999999999999)", "li:nth-child(9223372036854775807n + 1)", "li:nth-of-type("] {
+            #expect(throws: RuleEngineError.self) { try evaluator.selectCSSFragments(invalid, html: page) }
+        }
+    }
+
+    @Test func extremeLegacyStepsCannotOverflow() throws {
+        let page = "<p>0</p><p>1</p><p>2</p>"
+        #expect(try evaluator.extractCSS("p[1:2:\(Int.max)]@text", html: page) == ["1"])
+        #expect(try evaluator.extractCSS("p[1:2:\(Int.min)]@text", html: page) == ["1", "2"])
+    }
+
     @Test func supportsLegacyOutputOnlyRulesOnCurrentDocument() throws {
         #expect(try evaluator.extractCSS("@text", html: "<main><b>正文</b></main>") == ["正文"])
         #expect(try evaluator.extractCSS("@html", html: "<main><b>正文</b></main>").first?.contains("<main>") == true)

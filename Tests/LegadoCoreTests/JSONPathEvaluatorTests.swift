@@ -32,6 +32,7 @@ struct JSONPathEvaluatorTests {
     @Test func evaluatesUnionSliceAndRecursiveDescent() throws {
         #expect(try evaluator.evaluate(path: "$.store.books[0,2].title", in: fixture).map(\.stringValue) == ["A", "C"])
         #expect(try evaluator.evaluate(path: "$.store.books[0:3:2].title", in: fixture).map(\.stringValue) == ["A", "C"])
+        #expect(try evaluator.evaluate(path: "$.store.books[1:3:\(Int.max)].title", in: fixture).map(\.stringValue) == ["B"])
         #expect(try evaluator.evaluate(path: "$..title", in: fixture).map(\.stringValue) == ["Root", "A", "B", "C"])
     }
 

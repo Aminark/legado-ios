@@ -72,7 +72,7 @@ public struct HTMLRuleEvaluator: Sendable {
                 selected = try roots.flatMap { try $0.getElementsByClass(first).array() }
                     .filter { element in names.dropFirst().allSatisfy { element.hasClass($0) } }
             case "getElementById": selected = try roots.compactMap { try $0.getElementById(argument) }
-            case "select", "selectFirst": selected = try matches.select(argument).array()
+            case "select", "selectFirst": selected = try matches.select(parser.checkedSelector(argument)).array()
             default: throw RuleEngineError.unsupportedRule(rule: method, feature: "HTML 元素操作")
             }
 
@@ -95,6 +95,8 @@ public struct HTMLRuleEvaluator: Sendable {
             let root = try parseRoot(html, baseURL: baseURL, isFragment: isFragment)
             let stages = cachedStages(for: rule)
             return try selectElements(stages: stages, from: root).map { try $0.outerHtml() }
+        } catch let error as RuleEngineError {
+            throw error
         } catch {
             throw RuleEngineError.malformedRule(rule: rule, detail: cssFailureDetail(error))
         }
@@ -295,17 +297,66 @@ public struct HTMLRuleEvaluator: Sendable {
         for stage in stages {
             var selected: [Element] = []
             let parsed = parseIndexedSelector(stage)
+            let selector = try checkedSelector(cssSelector(parsed.selector))
             for parent in current {
                 let candidates: [Element]
                 switch parsed.selector {
                 case "", "children": candidates = parent.children().array()
-                default: candidates = try parent.select(cssSelector(parsed.selector)).array()
+                default: candidates = try parent.select(selector).array()
                 }
                 selected += applyIndex(parsed, to: candidates)
             }
             current = selected
         }
         return current
+    }
+
+    // SwiftSoup 2.13.5 force-unwraps integer arguments, including the spaced
+    // offset in "2n + 1". Leave attribute values, text and regexes untouched.
+    private func checkedSelector(_ selector: String) throws -> String {
+        guard selector.contains(":"), selector.contains("(") else { return selector }
+        let functions = [":nth-child(", ":nth-last-child(", ":nth-of-type(", ":nth-last-of-type(",
+                         ":eq(", ":lt(", ":gt(", ":has(", ":not("]
+        let tokens = TokenQueue(selector)
+        var output = ""
+        while !tokens.isEmpty() {
+            if tokens.peek() == ":", let function = functions.first(where: { tokens.matchChomp($0) }) {
+                output += function
+                if function == ":has(" || function == ":not(" { continue }
+                guard !tokens.isEmpty(),
+                      let argument = indexArgument(tokens.chompTo(")"), nth: function.hasPrefix(":nth-")) else {
+                    throw RuleEngineError.malformedRule(rule: selector, detail: "CSS 位置选择器参数无效或超出范围")
+                }
+                output += argument + ")"
+            } else if tokens.peek() == "[" {
+                output += "[" + tokens.chompBalanced("[", "]") + "]"
+            } else if tokens.peek() == "(" {
+                output += "(" + tokens.chompBalanced("(", ")") + ")"
+            } else {
+                output.append(tokens.consume())
+            }
+        }
+        return output
+    }
+
+    private func indexArgument(_ raw: String, nth: Bool) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let index = Int(value), nth || index >= 0 { return String(index) }
+        guard nth else { return nil }
+        if value == "odd" || value == "even" { return value }
+        let parts = value.split(separator: "n", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        var coefficient = String(parts[0])
+        if coefficient.isEmpty || coefficient == "+" || coefficient == "-" { coefficient += "1" }
+        let offset = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        // SwiftSoup evaluates (position - b) * a using a signed 64-bit Int.
+        guard let a = Int32(coefficient) else { return nil }
+        if offset.isEmpty { return "\(a)n" }
+        guard let sign = offset.first, sign == "+" || sign == "-",
+              let b = Int32(String(sign) + offset.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        return "\(a)n\(b < 0 ? "" : "+")\(b)"
     }
 
     private func cssSelector(_ legacy: String) -> String {
@@ -406,8 +457,8 @@ public struct HTMLRuleEvaluator: Sendable {
                 let direction = end >= start ? 1 : -1
                 let normalizedStep: Int
                 if rawStep > 0 {
-                    normalizedStep = rawStep
-                } else if -rawStep < elements.count {
+                    normalizedStep = min(rawStep, elements.count)
+                } else if rawStep > -elements.count {
                     normalizedStep = rawStep + elements.count
                 } else {
                     normalizedStep = 1
