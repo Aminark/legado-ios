@@ -853,6 +853,28 @@ final class RuleEditorUITests: XCTestCase {
         attach(app, name: "Legacy rule menu export")
     }
 
+    func testChapterComparisonRequiresSampleAndHasNoDeleteAction() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "sources"]
+        app.launch()
+        let more = app.navigationBars["书源"].buttons["更多"]
+        XCTAssertTrue(more.waitForExistence(timeout: 20))
+        more.tap()
+        app.buttons["测试书源"].tap()
+        let comparison = app.buttons["按同一章正文比对书源"]
+        XCTAssertTrue(comparison.waitForExistence(timeout: 10))
+        comparison.tap()
+        let run = app.navigationBars["同章比对"].buttons["比对"]
+        XCTAssertTrue(run.waitForExistence(timeout: 10))
+        XCTAssertFalse(run.isEnabled)
+        XCTAssertTrue(app.buttons["chapterComparison.selectAll"].exists)
+        XCTAssertFalse(app.buttons["chapterComparison.deleteSelected"].exists)
+        XCTAssertFalse(app.buttons["sourceCheck.deleteSelected"].exists)
+        app.buttons["从书架缓存中选择章节"].tap()
+        XCTAssertTrue(app.navigationBars["选择缓存书籍"].waitForExistence(timeout: 10))
+    }
+
     func testSourceDeepCheckSelectAllAndDelete() {
         continueAfterFailure = false
         let app = XCUIApplication()

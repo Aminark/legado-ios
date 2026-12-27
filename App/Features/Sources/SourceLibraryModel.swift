@@ -301,6 +301,7 @@ final class SourceLibraryModel: ObservableObject {
         let detail: String
     }
 
+    let inspections: SourceInspections
     private let repository: any BookSourceRepository
     private let importer = BookSourceImporter()
     private let importTransport: any HTTPTransport
@@ -325,7 +326,9 @@ final class SourceLibraryModel: ObservableObject {
         catalogRevision &+= 1
     }
 
-    init(repository: any BookSourceRepository, importTransport: any HTTPTransport = URLSessionHTTPTransport.shared) {
+    init(repository: any BookSourceRepository, importTransport: any HTTPTransport = URLSessionHTTPTransport.shared,
+         inspectionDirectory: URL? = nil) {
+        inspections = SourceInspections(directory: inspectionDirectory, transport: importTransport)
         self.repository = repository
         self.importTransport = importTransport
     }
@@ -334,10 +337,11 @@ final class SourceLibraryModel: ObservableObject {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Legado", isDirectory: true)
         let legacy = base.appendingPathComponent("book-sources.json")
+        let journal = base.appendingPathComponent("SourceChecks", isDirectory: true)
         guard let database = try? LegadoDatabase.shared(url: base.appendingPathComponent("legado.sqlite3")) else {
-            return SourceLibraryModel(repository: FileBookSourceRepository(fileURL: legacy))
+            return SourceLibraryModel(repository: FileBookSourceRepository(fileURL: legacy), inspectionDirectory: journal)
         }
-        return SourceLibraryModel(repository: SQLiteBookSourceRepository(database: database, legacyFileURL: legacy))
+        return SourceLibraryModel(repository: SQLiteBookSourceRepository(database: database, legacyFileURL: legacy), inspectionDirectory: journal)
     }
 
     static func demo(sources: [BookSource]) -> SourceLibraryModel {
@@ -374,6 +378,7 @@ final class SourceLibraryModel: ObservableObject {
                 sources = stored
                 persistedSources = stored
                 hasLoadedSources = true
+                inspections.update(catalog: catalogIndex.sourcesByID)
             } catch {
                 guard generation == saveGeneration else { return }
                 hasLoadedSources = false
@@ -778,9 +783,13 @@ final class SourceLibraryModel: ObservableObject {
                     try await repository.save(updated)
                 }
                 self?.persistedSources = updated
+                if let self, saveGeneration == generation { inspections.update(catalog: catalogIndex.sourcesByID) }
                 return .success(())
             } catch {
-                if let self, saveGeneration == generation { sources = persistedSources }
+                if let self, saveGeneration == generation {
+                    sources = persistedSources
+                    inspections.update(catalog: catalogIndex.sourcesByID)
+                }
                 return .failure(error)
             }
         }
@@ -841,6 +850,7 @@ final class SourceBatchTestModel: ObservableObject {
     static let maximumBatchResponseBytes = 4 * 1_024 * 1_024
 
     @Published private(set) var snapshot = Snapshot()
+    var snapshotDidChange: ((Snapshot) -> Void)?
 
     var statuses: [String: Status] { snapshot.statuses }
     var completedCount: Int { snapshot.completedCount }
@@ -1034,6 +1044,7 @@ final class SourceBatchTestModel: ObservableObject {
         lastPublishedAt = ProcessInfo.processInfo.systemUptime
         if snapshot != working {
             snapshot = working
+            snapshotDidChange?(working)
         }
     }
 }

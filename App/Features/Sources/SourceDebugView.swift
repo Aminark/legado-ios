@@ -132,384 +132,6 @@ struct SourceDebugView: View {
     }
 }
 
-struct SourceBatchTestView: View {
-    private enum CleanupAction: String, Identifiable {
-        case disable
-        case delete
-        var id: String { rawValue }
-    }
-
-    private struct VisibleKey: Equatable {
-        let catalogRevision: Int
-        let includesDisabled: Bool
-        let onlyShowsFailed: Bool
-        let failedCount: Int
-        let isTesting: Bool
-    }
-
-    @EnvironmentObject private var library: SourceLibraryModel
-    @StateObject private var model = SourceBatchTestModel()
-    @AppStorage("sourceTestKeyword") private var keyword = "我的"
-    @State private var includesDisabled = false
-    @State private var onlyShowsFailed = false
-    @State private var showsDeepCheck = false
-    @State private var cleanupAction: CleanupAction?
-    @State private var visibleEntries: [SourceCatalogIndex.Entry] = []
-
-    private var visibleKey: VisibleKey {
-        VisibleKey(
-            catalogRevision: library.catalogRevision,
-            includesDisabled: includesDisabled,
-            onlyShowsFailed: onlyShowsFailed,
-            failedCount: onlyShowsFailed ? model.failedCount : 0,
-            isTesting: onlyShowsFailed ? model.isTesting : false
-        )
-    }
-
-    private var canStart: Bool {
-        let hasSources = includesDisabled ? !library.catalogIndex.entries.isEmpty : library.enabledCount > 0
-        return hasSources && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private func recomputeVisibleEntries() {
-        let base = includesDisabled
-            ? library.catalogIndex.entries
-            : library.catalogIndex.entries.filter(\.enabled)
-        guard onlyShowsFailed else {
-            visibleEntries = base
-            return
-        }
-        let statuses = model.statuses
-        visibleEntries = base.filter {
-            if case .failed? = statuses[$0.id] { return true }
-            return false
-        }
-    }
-
-    var body: some View {
-        List {
-            Section {
-                TextField("校验搜索词", text: $keyword)
-                    .textInputAutocapitalization(.never)
-                Toggle("包含已停用书源", isOn: $includesDisabled)
-                    .disabled(model.isTesting)
-                Toggle("只看失败", isOn: $onlyShowsFailed)
-                Button("选择书源并深测") { showsDeepCheck = true }.disabled(model.isTesting)
-            } footer: {
-                Text("优先使用书源自带的测试词。未命中不会勾选清理；深测可继续检查详情、目录和正文。")
-            }
-
-            if model.totalCount > 0 || model.skippedCount > 0 {
-                Section {
-                    if model.totalCount > 0 {
-                        ProgressView(value: Double(model.completedCount), total: Double(model.totalCount))
-                    }
-                    HStack {
-                        Text(model.skippedCount > 0
-                            ? "已完成 \(model.completedCount)/\(model.totalCount) · 跳过 \(model.skippedCount)"
-                            : "已完成 \(model.completedCount)/\(model.totalCount)")
-                        Spacer()
-                        Text("失败 \(model.failedCount) · 已选 \(model.selectedFailedIDs.count)")
-                            .foregroundStyle(model.failedCount == 0 ? Color.secondary : Color.red)
-                    }
-                    .font(.subheadline.monospacedDigit())
-                }
-            }
-
-            Section("书源（\(visibleEntries.count)）") {
-                ForEach(visibleEntries) { entry in
-                    SourceBatchTestRow(
-                        id: entry.id,
-                        name: entry.name,
-                        status: model.statuses[entry.id] ?? (entry.hasSearchURL ? .waiting : .skipped("无搜索规则")),
-                        selected: model.selectedFailedIDs.contains(entry.id),
-                        onToggle: { model.toggleSelection(entry.id) }
-                    )
-                    .equatable()
-                }
-            }
-        }
-        .sheet(isPresented: $showsDeepCheck) {
-            SourceDeepCheckView(includesDisabled: includesDisabled, keyword: keyword)
-        }
-        .navigationTitle("书源测试")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { recomputeVisibleEntries() }
-        .onChange(of: visibleKey) { _ in recomputeVisibleEntries() }
-        .onDisappear { model.stop() }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                if model.isTesting {
-                    Button("停止", systemImage: "stop.fill") { model.stop() }
-                } else {
-                    Button("开始", systemImage: "play.fill") {
-                        let targetSources = includesDisabled ? library.sources : library.sources.filter(\.enabled)
-                        model.start(sources: targetSources, keyword: keyword)
-                    }
-                    .disabled(!canStart)
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            if !model.isTesting, !model.selectedFailedIDs.isEmpty {
-                HStack {
-                    Button("停用所选", systemImage: "pause.circle") { cleanupAction = .disable }
-                    Spacer()
-                    Button("删除所选", systemImage: "trash", role: .destructive) { cleanupAction = .delete }
-                }
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 18).padding(.vertical, 12)
-                .background(.ultraThinMaterial)
-            }
-        }
-        .alert(item: $cleanupAction) { action in
-            Alert(
-                title: Text(action == .delete ? "删除失败书源？" : "停用失败书源？"),
-                message: Text("将处理已勾选的 \(model.selectedFailedIDs.count) 个书源。搜索不到当前关键词不一定代表书源永久失效。"),
-                primaryButton: .destructive(Text(action == .delete ? "删除" : "停用")) {
-                    let ids = model.selectedFailedIDs
-                    Task {
-                        if action == .delete { await library.remove(sourceIDs: ids) }
-                        else { await library.setEnabled(false, for: ids) }
-                        model.clearSelectedFailedIDs()
-                    }
-                },
-                secondaryButton: .cancel()
-            )
-        }
-    }
-}
-
-private struct SourceBatchTestRow: View, Equatable {
-    let id: String
-    let name: String
-    let status: SourceBatchTestModel.Status
-    let selected: Bool
-    let onToggle: () -> Void
-
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.id == rhs.id && lhs.name == rhs.name && lhs.status == rhs.status && lhs.selected == rhs.selected
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .foregroundStyle(color)
-                .frame(width: 28)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(name).font(.headline)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-            Spacer()
-            if case .failed = status {
-                Button(action: onToggle) {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private var detail: String {
-        switch status {
-        case .waiting: "等待测试"
-        case .testing: "正在测试…"
-        case .noMatch(let word): "未命中「\(word)」"
-        case .passed(let count): "通过，搜索到 \(count) 条结果"
-        case .failed(let message): message
-        case .skipped(let reason): reason
-        }
-    }
-
-    private var icon: String {
-        switch status {
-        case .waiting: "clock"
-        case .testing: "arrow.triangle.2.circlepath"
-        case .noMatch: "magnifyingglass"
-        case .passed: "checkmark.circle.fill"
-        case .failed: "xmark.circle.fill"
-        case .skipped: "minus.circle"
-        }
-    }
-
-    private var color: Color {
-        switch status {
-        case .waiting, .skipped, .noMatch: .secondary
-        case .testing: ReadingTheme.accent
-        case .passed: .green
-        case .failed: .red
-        }
-    }
-}
-
-private struct SourceDeepCheckView: View {
-    let includesDisabled: Bool
-    let keyword: String
-    @EnvironmentObject private var library: SourceLibraryModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var selection = Set<String>()
-    @State private var filter = ""
-    @State private var reports: [String: BookSourceDebugReport] = [:]
-    @State private var run: Task<Void, Never>?
-    @State private var current: String?
-    @State private var confirmsDelete = false
-
-    private var sources: [BookSource] {
-        includesDisabled ? library.sources : library.sources.filter(\.enabled)
-    }
-
-    private var matches: [BookSource] {
-        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return sources }
-        return sources.filter {
-            $0.bookSourceName.localizedCaseInsensitiveContains(query)
-                || $0.bookSourceGroup?.localizedCaseInsensitiveContains(query) == true
-        }
-    }
-
-    private var allMatchesSelected: Bool {
-        !matches.isEmpty && matches.allSatisfy { selection.contains($0.id) }
-    }
-
-    private var failedIDs: Set<String> {
-        let liveIDs = Set(sources.map(\.id))
-        return Set(reports.compactMap { id, report in
-            !report.passed && liveIDs.contains(id) ? id : nil
-        })
-    }
-
-    var body: some View {
-        let visible = matches
-        ReadingNavigationStack {
-            List {
-                if !reports.isEmpty || run != nil {
-                    Section {
-                        HStack {
-                            Text("已测 \(reports.count) 个")
-                            Spacer()
-                            Text("失败 \(failedIDs.count) · 已选 \(selection.count)")
-                                .foregroundStyle(failedIDs.isEmpty ? Color.secondary : Color.red)
-                        }
-                        .font(.subheadline.monospacedDigit())
-                    }
-                }
-                Section("书源（\(visible.count)）") {
-                    ForEach(visible) { source in
-                        Button {
-                            if !selection.insert(source.id).inserted { selection.remove(source.id) }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: selection.contains(source.id) ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(selection.contains(source.id) ? ReadingTheme.accent : .secondary)
-                                Text(source.bookSourceName)
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                if current == source.id {
-                                    ProgressView()
-                                } else if let report = reports[source.id] {
-                                    Image(systemName: report.passed ? "checkmark.seal.fill" : "xmark.circle.fill")
-                                        .foregroundStyle(report.passed ? .green : .red)
-                                }
-                            }
-                        }
-                        .disabled(run != nil)
-                        if let report = reports[source.id] {
-                            DisclosureGroup(report.passed ? "已读到样本正文" : "查看诊断") {
-                                ForEach(report.steps) { step in DebugStepCard(step: step) }
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("书源深测")
-            .searchable(text: $filter, prompt: "书源名或分组")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    if run != nil { Button("停止") { stop() } }
-                    else { Button("深测（\(selection.count)）") { start() }.disabled(selection.isEmpty) }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                HStack(spacing: 12) {
-                    Button(allMatchesSelected ? "取消全选" : "全选") {
-                        if allMatchesSelected {
-                            selection.subtract(visible.map(\.id))
-                        } else {
-                            selection.formUnion(visible.map(\.id))
-                        }
-                    }
-                    .disabled(run != nil || visible.isEmpty)
-                    .accessibilityIdentifier("deepCheck.selectAll")
-
-                    if !failedIDs.isEmpty {
-                        Button("选失败（\(failedIDs.count)）") {
-                            selection = failedIDs
-                        }
-                        .disabled(run != nil)
-                        .accessibilityIdentifier("deepCheck.selectFailed")
-                    }
-
-                    Spacer()
-
-                    Button("删除（\(selection.count)）", systemImage: "trash", role: .destructive) {
-                        confirmsDelete = true
-                    }
-                    .disabled(run != nil || selection.isEmpty)
-                    .accessibilityIdentifier("deepCheck.deleteSelected")
-                }
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .background(.ultraThinMaterial)
-            }
-            .alert("删除所选书源？", isPresented: $confirmsDelete) {
-                Button("删除", role: .destructive) {
-                    let ids = selection
-                    Task {
-                        await library.remove(sourceIDs: ids)
-                        selection.subtract(ids)
-                        for id in ids { reports.removeValue(forKey: id) }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("将从书源库中永久删除已选中的 \(selection.count) 个书源。")
-            }
-            .onChange(of: library.catalogRevision) { _ in
-                let liveIDs = Set(sources.map(\.id))
-                selection.formIntersection(liveIDs)
-                reports = reports.filter { liveIDs.contains($0.key) }
-            }
-        }.onDisappear { stop() }
-    }
-
-    private func start() {
-        reports = [:]
-        let targets = sources.filter { selection.contains($0.id) }
-        run = Task {
-            let debugger = BookSourceDebugger()
-            for source in targets {
-                guard !Task.isCancelled else { return }
-                current = source.id
-                let word = source.testKeyword(fallback: keyword.isEmpty ? "我的" : keyword)
-                let report = await debugger.run(source: source, keyword: word)
-                guard !Task.isCancelled else { return }
-                reports[source.id] = report
-            }
-            current = nil
-            run = nil
-        }
-    }
-
-    private func stop() {
-        run?.cancel()
-        run = nil
-        current = nil
-    }
-}
-
 private struct DebugStepCard: View {
     let step: SourceDebugStep
 
@@ -569,6 +191,511 @@ private struct DebugStepCard: View {
         case .warning: "exclamationmark"
         case .failed: "xmark"
         case .skipped: "forward.end"
+        }
+    }
+}
+
+struct SourceBatchTestView: View {
+    @EnvironmentObject private var library: SourceLibraryModel
+    @State private var includesDisabled = false
+    @State private var destination: InspectionDestination?
+
+    var body: some View {
+        InspectionPanel(job: library.inspections.quick, includesDisabled: $includesDisabled, destination: $destination)
+            .accessibilityHidden(destination != nil)
+            .sheet(item: $destination) { page in
+                ReadingNavigationStack {
+                    InspectionPanel(job: page == .deep ? library.inspections.deep : library.inspections.comparison,
+                                    includesDisabled: $includesDisabled, destination: $destination)
+                }
+            }
+    }
+}
+
+private enum InspectionDestination: String, Identifiable {
+    case deep, comparison
+    var id: String { rawValue }
+}
+
+private struct InspectionLink: View {
+    @ObservedObject var job: SourceInspection
+    let label: String
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            HStack {
+                Text(label)
+                Spacer()
+                if job.running || job.journal.phase == .stopped {
+                    if job.running { ProgressView() }
+                    else { Text("已停止").foregroundStyle(.secondary) }
+                    Text("\(job.journal.results.count)/\(job.journal.order.count)").monospacedDigit()
+                } else if job.journal.phase == .complete {
+                    Text("查看结果").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityLabel(Text(label))
+    }
+}
+
+private struct InspectionPanel: View {
+    @EnvironmentObject private var library: SourceLibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var job: SourceInspection
+    @Binding var includesDisabled: Bool
+    @Binding var destination: InspectionDestination?
+    @AppStorage("sourceTestKeyword") private var keyword = "我的"
+    @State private var reference = ChapterReference()
+    @State private var filter = ""
+    @State private var group: InspectionGroup?
+    @State private var selection = Set<String>()
+    @State private var action: BatchAction?
+    @State private var chooseChapter = false
+    @State private var onlyRun = false
+
+    private enum BatchAction: String, Identifiable {
+        case disable = "停用", enable = "启用", delete = "删除", clear = "清空检测记录"
+        var id: String { rawValue }
+    }
+
+    private var title: String {
+        switch job.mode {
+        case .quick: "书源测试"
+        case .deep: "书源深测"
+        case .comparison: "同章比对"
+        }
+    }
+
+    private var validInput: Bool {
+        if job.mode == .comparison { return reference.isValid }
+        return !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var entries: [SourceCatalogIndex.Entry] {
+        let catalog = library.catalogIndex.query(group: nil, searchText: filter, sort: .manual, descending: false)
+        let tested = onlyRun ? Set(job.journal.order) : nil
+        return catalog.filter { (includesDisabled || $0.enabled) && (tested?.contains($0.id) ?? true) }
+    }
+
+    private struct Filters: Equatable {
+        var catalog: Int
+        var disabled: Bool
+        var group: InspectionGroup?
+        var onlyRun: Bool
+        var text: String
+    }
+
+    private var filters: Filters {
+        Filters(catalog: library.catalogRevision, disabled: includesDisabled, group: group, onlyRun: onlyRun, text: filter)
+    }
+
+    var body: some View {
+        controls
+            .alert(item: $action) { value in confirmation(value) }
+            .sheet(isPresented: $chooseChapter) {
+                CachedReferencePicker { chosen in reference = chosen }
+            }
+            .onAppear(perform: loadInput)
+            .onChange(of: filters) { _ in
+                selection.removeAll()
+                action = nil
+            }
+            .onChange(of: job.journal.phase) { phase in
+                if phase == .expired { onlyRun = false; selection.removeAll(); group = nil }
+            }
+            .onChange(of: job.journal.reference) { saved in
+                if let saved, reference == ChapterReference() { reference = saved }
+                if saved == nil && job.journal.phase == .expired { reference = ChapterReference() }
+            }
+    }
+
+    private func loadInput() {
+        job.expireIfNeeded()
+        if let saved = job.journal.reference, reference == ChapterReference() { reference = saved }
+        if job.journal.phase == .running || job.journal.phase == .stopped { onlyRun = true }
+    }
+
+    private var controls: some View {
+        let all: [SourceCatalogIndex.Entry] = entries
+        let visible: [SourceCatalogIndex.Entry] = filtered(all)
+        let ids: Set<String> = Set(visible.map(\.id))
+        return sourceList(all, visible: visible)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if job.mode != .quick { Button("关闭") { dismiss() } }
+                }
+                ToolbarItem(placement: .primaryAction) { runButton(ids) }
+            }
+            .safeAreaInset(edge: .bottom) {
+                // A safe-area inset can remain in the accessibility tree
+                // behind a sheet. Remove its actions until the sheet closes.
+                if !job.running && (job.mode != .quick || destination == nil) {
+                    selectionBar(ids)
+                }
+            }
+    }
+
+    private func filtered(_ entries: [SourceCatalogIndex.Entry]) -> [SourceCatalogIndex.Entry] {
+        guard let group else { return entries }
+        return entries.filter { job.group(for: $0.id) == group }
+    }
+
+    @ViewBuilder
+    private func runButton(_ ids: Set<String>) -> some View {
+        if job.running {
+            Button("停止") { job.stop() }
+        } else {
+            Button(startText) { run(selection.isEmpty ? ids : selection, retest: false) }
+                .disabled(!validInput || (selection.isEmpty && ids.isEmpty))
+        }
+    }
+
+    private func sourceList(_ all: [SourceCatalogIndex.Entry], visible: [SourceCatalogIndex.Entry]) -> some View {
+        List {
+            if job.mode == .comparison { comparisonInput }
+            else { searchInput }
+            if job.journal.phase != .empty { progressSection }
+            options(all)
+            Section("书源（\(visible.count)）") {
+                ForEach(visible) { entry in sourceRow(entry) }
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $filter, prompt: "筛选书源名、地址或分组")
+    }
+
+    private func options(_ all: [SourceCatalogIndex.Entry]) -> some View {
+        Section {
+            if !job.journal.order.isEmpty {
+                Toggle("仅本次检测的书源", isOn: $onlyRun)
+            }
+            Toggle("包含已停用书源", isOn: $includesDisabled)
+            groupPicker(all)
+            if !job.running, !selection.isEmpty {
+                Button("重测所选（\(selection.count)）") { run(selection, retest: true) }
+                    .disabled(!validInput)
+            }
+        }
+    }
+
+    private var startText: String {
+        let label: String
+        switch job.mode {
+        case .quick: label = "开始"
+        case .deep: label = "深测"
+        case .comparison: label = "比对"
+        }
+        return selection.isEmpty ? label : "\(label)（\(selection.count)）"
+    }
+
+    private var searchInput: some View {
+        Section {
+            TextField("校验搜索词", text: $keyword)
+                .textInputAutocapitalization(.never)
+                .disabled(job.running)
+            if job.mode == .quick {
+                InspectionLink(job: library.inspections.deep, label: "选择书源并深测") { destination = .deep }
+                InspectionLink(job: library.inspections.comparison, label: "按同一章正文比对书源") { destination = .comparison }
+            }
+        } footer: {
+            Text(job.mode == .quick
+                 ? "优先使用书源自带的测试词。未勾选书源时，开始检测当前筛选结果。"
+                 : "依次检查搜索、详情、目录和正文。未勾选书源时检测当前筛选结果。")
+        }
+    }
+
+    private var comparisonInput: some View {
+        Section {
+            Button("从书架缓存中选择章节") { chooseChapter = true }
+            TextField("书名", text: $reference.title)
+            TextField("作者（可选）", text: $reference.author)
+            TextField("完整章节标题", text: $reference.chapter)
+            Text("基准正文").font(.subheadline.bold())
+            TextEditor(text: $reference.text)
+                .frame(minHeight: 96, maxHeight: 180)
+                .accessibilityLabel("基准正文")
+            if !reference.isValid {
+                Text("请填写书名、章节标题和至少 32 个文字或数字，正文不超过 256 KB。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("对照样本")
+        } footer: {
+            Text("用书名搜索，按标题在前 10 页目录中找章，在本机比较连续五字的重合程度。基准正文仅保存在本机。版本不同也会产生差异，同文不代表整站重复。")
+        }
+        .disabled(job.running)
+    }
+
+    private var progressSection: some View {
+        let record = job.journal
+        return Section {
+            if record.phase == .expired {
+                if record.hasPending {
+                    Text("旧结果已过期，剩余书源不会自动联网检测。")
+                    Text(record.reference.map { "比对基准 · \($0.title) · \($0.chapter)" } ?? "检测用词 · \(record.keyword)")
+                        .font(.caption)
+                    Button("继续上次未测的 \(record.order.count - record.results.count) 个书源") {
+                        job.resume()
+                        onlyRun = true
+                    }
+                    .disabled(job.isPreparing)
+                } else {
+                    Text("上次检测已过期，请重新开始。")
+                }
+            } else {
+                if !record.order.isEmpty {
+                    ProgressView(value: Double(record.results.count), total: Double(record.order.count))
+                    Text("已完成 \(record.results.count)/\(record.order.count) · \(phaseTitle)")
+                        .font(.subheadline.monospacedDigit())
+                    if let saved = record.reference {
+                        Text("比对基准 · \(saved.title) · \(saved.chapter)").font(.caption)
+                    } else {
+                        Text("检测用词 · \(record.keyword)").font(.caption)
+                    }
+                }
+                if record.phase == .stopped {
+                    Button("继续未完成的检测") { job.resume() }.disabled(job.isPreparing)
+                }
+            }
+            if job.saveFailed {
+                Text("保存进度失败，重新打开后可能要重测。").foregroundStyle(.red)
+            }
+            if !job.running {
+                Button("清空检测记录", role: .destructive) { action = .clear }
+            }
+        } footer: {
+            Text("离开页面后继续。24 小时内重启会自动续测。手动停止或超过 24 小时后需点继续。")
+        }
+    }
+
+    private var phaseTitle: String {
+        switch job.journal.phase {
+        case .running: "进行中"
+        case .stopped: "已停止"
+        case .complete: "已结束"
+        case .expired: "已过期"
+        case .empty: "未开始"
+        }
+    }
+
+    private func groupPicker(_ all: [SourceCatalogIndex.Entry]) -> some View {
+        let counts = all.reduce(into: [InspectionGroup: Int]()) { table, entry in
+            table[job.group(for: entry.id), default: 0] += 1
+        }
+        return Picker("检测结果", selection: $group) {
+            Text("全部（\(all.count)）").tag(InspectionGroup?.none)
+            ForEach(InspectionGroup.allCases, id: \.self) { value in
+                if job.mode == .comparison || (value != .review && value != .duplicate) {
+                    Text("\(value.rawValue)（\(counts[value, default: 0])）").tag(Optional(value))
+                }
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
+    @ViewBuilder
+    private func sourceRow(_ entry: SourceCatalogIndex.Entry) -> some View {
+        let result = job.journal.results[entry.id]
+        let state = job.group(for: entry.id)
+        let report = job.reports[entry.id]
+        let checking = job.active.contains(entry.id)
+        Button {
+            if !selection.insert(entry.id).inserted { selection.remove(entry.id) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: selection.contains(entry.id) ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selection.contains(entry.id) ? ReadingTheme.accent : Color.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.name).font(.subheadline.bold()).foregroundStyle(.primary)
+                    Text(checking ? "正在检测…" : "\(state.rawValue) · \(result?.summary ?? entry.subtitle)")
+                        .font(.caption).foregroundStyle(state == .failed ? Color.red : .secondary).lineLimit(3)
+                }
+                Spacer()
+                if checking { ProgressView() }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(job.running)
+        if let report {
+            DisclosureGroup("查看各阶段诊断") {
+                ForEach(report.steps) { step in DebugStepCard(step: step) }
+            }
+        }
+        if let detail = result?.comparison {
+            DisclosureGroup("核对样本") {
+                if let name = detail.matchedTitle { Text(name).font(.caption.bold()) }
+                if let score = detail.coverage { Text("基准正文覆盖率 \(score)%") }
+                if state == .duplicate {
+                    let others = job.otherIDs(for: entry.id).compactMap { library.source(id: $0)?.bookSourceName }
+                    Text("同文来源 · \(others.joined(separator: "、"))").foregroundStyle(.orange)
+                }
+                if let baseline = job.journal.reference {
+                    Text("基准开头").font(.caption.bold())
+                    Text(String(baseline.text.prefix(240))).font(.footnote)
+                }
+                if !detail.sample.isEmpty {
+                    Text("候选开头").font(.caption.bold())
+                    Text(detail.sample).font(.footnote)
+                }
+                Text(detail.message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var actionID: String {
+        switch job.mode {
+        case .quick: "sourceCheck"
+        case .deep: "deepCheck"
+        case .comparison: "chapterComparison"
+        }
+    }
+
+    private func selectionBar(_ ids: Set<String>) -> some View {
+        let selectedAll = !ids.isEmpty && ids.isSubset(of: selection)
+        return HStack {
+            Button(selectedAll ? "取消全选" : "全选") { selection = selectedAll ? [] : ids }
+                .disabled(ids.isEmpty)
+                .accessibilityIdentifier(actionID + ".selectAll")
+            Spacer()
+            Menu {
+                Button("重测所选") { run(selection, retest: true) }.disabled(!validInput)
+                Button("启用所选") { action = .enable }
+                Button("停用所选") { action = .disable }
+                Button("取消选择") { selection.removeAll() }
+            } label: {
+                Text("批量操作（\(selection.count)）")
+            }
+            .disabled(selection.isEmpty)
+            if job.mode != .comparison {
+                Spacer()
+                Button("删除（\(selection.count)）", role: .destructive) { action = .delete }
+                    .disabled(selection.isEmpty)
+                    .accessibilityIdentifier(actionID + ".deleteSelected")
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .padding(.horizontal, 18).padding(.vertical, 12)
+        .background(.ultraThinMaterial)
+    }
+
+    private func run(_ ids: Set<String>, retest: Bool) {
+        let sources = library.sources.filter { ids.contains($0.id) }
+        guard !sources.isEmpty else { return }
+        job.start(sources, keyword: job.mode == .comparison ? "" : keyword,
+                  reference: job.mode == .comparison ? reference : nil, retest: retest)
+        selection.removeAll()
+        filter = ""
+        group = nil
+        onlyRun = true
+    }
+
+    private func confirmation(_ action: BatchAction) -> Alert {
+        let ids = selection
+        let revision = library.catalogRevision
+        let title = action == .clear ? "清空检测记录？" : "\(action.rawValue)所选书源？"
+        let message = action == .clear ? "将清空这项检测的进度和样本。" :
+            "已选择 \(ids.count) 个书源。检测结论只针对本次样本，请核对后再操作。"
+        return Alert(title: Text(title), message: Text(message), primaryButton: .destructive(Text(action.rawValue)) {
+            guard !job.running else { return }
+            if action == .clear {
+                job.clear()
+                group = nil
+                onlyRun = false
+                reference = .init()
+                selection.removeAll()
+                return
+            }
+            Task {
+                guard revision == library.catalogRevision, !ids.isEmpty else { return }
+                if action == .delete { await library.remove(sourceIDs: ids) }
+                else { await library.setEnabled(action == .enable, for: ids) }
+                selection.removeAll()
+            }
+        }, secondaryButton: .cancel())
+    }
+}
+
+/// Read only already-cached chapters. Choosing a sample must not mark a chapter as read.
+private struct CachedReferencePicker: View {
+    @EnvironmentObject private var library: BookLibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var book: Book?
+    @State private var chapters: [BookChapter] = []
+    @State private var loading = false
+    @State private var error: String?
+    @State private var query = ""
+    let use: (ChapterReference) -> Void
+
+    var body: some View {
+        ReadingNavigationStack {
+            List {
+                if let error { Text(error).foregroundStyle(.secondary) }
+                if let book {
+                    if loading { ProgressView("查找已缓存章节…") }
+                    ForEach(chapters.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }) { chapter in
+                        Button(chapter.title) {
+                            Task {
+                                guard let item = try? await ChapterContentCache.live().searchContent(bookURL: book.bookUrl, chapterURL: chapter.url) else {
+                                    error = "本章缓存已失效，请另选章节。"
+                                    return
+                                }
+                                guard self.book?.id == book.id else { return }
+                                use(.init(title: book.name, author: book.author, chapter: chapter.title, text: item.content))
+                                dismiss()
+                            }
+                        }
+                    }
+                } else {
+                    let available = library.books.filter { $0.origin != "local" && $0.type == 0 &&
+                        (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.author.localizedCaseInsensitiveContains(query)) }
+                    if available.isEmpty { Text("未找到网络文字书，请先缓存一本书的正文。").foregroundStyle(.secondary) }
+                    ForEach(available) { value in
+                        Button {
+                            query = ""
+                            book = value
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(value.name)
+                                Text("\(value.author) · \(value.originName)").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, prompt: book == nil ? "书名或作者" : "章节标题")
+            .navigationTitle(book?.name ?? "选择缓存书籍")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(book == nil ? "取消" : "返回") {
+                        if book == nil { dismiss() } else { book = nil; query = "" }
+                    }
+                }
+            }
+            .task(id: book?.id) {
+                chapters = []
+                error = nil
+                guard let book else { return }
+                loading = true
+                defer { if self.book?.id == book.id { loading = false } }
+                do {
+                    let catalog = try await AppBookChapterRepository.live().load(bookURL: book.bookUrl)
+                    var available = [BookChapter]()
+                    for chapter in catalog where !chapter.isVolume {
+                        try Task.checkCancellation()
+                        if let page = try await ChapterContentCache.live().searchContent(bookURL: book.bookUrl, chapterURL: chapter.url),
+                           !page.content.isEmpty { available.append(chapter) }
+                    }
+                    guard !Task.isCancelled else { return }
+                    chapters = available
+                    if available.isEmpty { error = "本书暂无已缓存的正文。" }
+                } catch {
+                    if !Task.isCancelled { self.error = "读取目录或缓存失败。" }
+                }
+            }
         }
     }
 }

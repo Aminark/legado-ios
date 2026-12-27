@@ -88,7 +88,12 @@ struct LegadoApp: App {
                     ReaderCast.transfer(from: change.from, to: change.to)
                 }
                 .onChange(of: scenePhase) { phase in
-                    if phase == .background { AppDiagnostics.shared.flushBeforeSuspension() }
+                    if phase == .background {
+                        AppDiagnostics.shared.flushBeforeSuspension()
+                        Task { await sourceLibrary.inspections.flush() }
+                    } else if phase == .active {
+                        sourceLibrary.inspections.expireIfNeeded()
+                    }
                     LocalServerController.shared.handleScenePhase(phase)
                 }
                 .onOpenURL { url in

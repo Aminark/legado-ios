@@ -20,6 +20,7 @@
 		A10000000000000000000001 /* LegadoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* LegadoApp.swift */; };
 		A10000000000000000000002 /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* RootTabView.swift */; };
 		A10000000000000000000003 /* SourceLibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* SourceLibraryModel.swift */; };
+		A8C100000000000000008012 /* SourceInspection.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8C200000000000000008012 /* SourceInspection.swift */; };
 		A10000000000000000000004 /* SourceManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* SourceManagementView.swift */; };
 		A10000000000000000000005 /* SearchViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* SearchViewModel.swift */; };
 		A10000000000000000000006 /* BookLibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000007 /* BookLibraryModel.swift */; };
@@ -110,6 +111,7 @@
 		C10000000000000000000016 /* BookExploreService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000016 /* BookExploreService.swift */; };
 		DBC4F40E032A4B65BF72D79D /* PixivDiscoveryWebsite.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8965C4AB18CA40D1991F136B /* PixivDiscoveryWebsite.swift */; };
 		C10000000000000000000017 /* BookSourceDebugger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000017 /* BookSourceDebugger.swift */; };
+		A8C100000000000000008011 /* ChapterComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8C200000000000000008011 /* ChapterComparison.swift */; };
 		C10000000000000000000018 /* LocalBookService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000018 /* LocalBookService.swift */; };
 		C10000000000000000000019 /* ContentSanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000019 /* ContentSanitizer.swift */; };
 		D91000000000000000000006 /* ChineseScriptConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92000000000000000000006 /* ChineseScriptConverter.swift */; };
@@ -220,6 +222,7 @@
 		A20000000000000000000001 /* LegadoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegadoApp.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabView.swift; sourceTree = "<group>"; };
 		A20000000000000000000003 /* SourceLibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceLibraryModel.swift; sourceTree = "<group>"; };
+		A8C200000000000000008012 /* SourceInspection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceInspection.swift; sourceTree = "<group>"; };
 		A20000000000000000000004 /* SourceManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceManagementView.swift; sourceTree = "<group>"; };
 		A20000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000000000000000000006 /* SearchViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchViewModel.swift; sourceTree = "<group>"; };
@@ -311,6 +314,7 @@
 		C20000000000000000000016 /* BookExploreService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookExploreService.swift; sourceTree = "<group>"; };
 		8965C4AB18CA40D1991F136B /* PixivDiscoveryWebsite.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PixivDiscoveryWebsite.swift; sourceTree = "<group>"; };
 		C20000000000000000000017 /* BookSourceDebugger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookSourceDebugger.swift; sourceTree = "<group>"; };
+		A8C200000000000000008011 /* ChapterComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterComparison.swift; sourceTree = "<group>"; };
 		C20000000000000000000018 /* LocalBookService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBookService.swift; sourceTree = "<group>"; };
 		C20000000000000000000019 /* ContentSanitizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentSanitizer.swift; sourceTree = "<group>"; };
 		D92000000000000000000006 /* ChineseScriptConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChineseScriptConverter.swift; sourceTree = "<group>"; };
@@ -481,6 +485,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000003 /* SourceLibraryModel.swift */,
+				A8C200000000000000008012 /* SourceInspection.swift */,
 				A20000000000000000000004 /* SourceManagementView.swift */,
 				A2000000000000000000000D /* SourceDebugView.swift */,
 				A2000000000000000000000E /* SourceLoginView.swift */,
@@ -731,6 +736,7 @@
 			children = (
 				E20000000000000000000003 /* DiagnosticLog.swift */,
 				C20000000000000000000017 /* BookSourceDebugger.swift */,
+				A8C200000000000000008011 /* ChapterComparison.swift */,
 				C2000000000000000000002C /* RSSSourceDebugger.swift */,
 				C20000000000000000000022 /* DifferentialSnapshot.swift */,
 			);
@@ -1014,6 +1020,7 @@
 				A10000000000000000000001 /* LegadoApp.swift in Sources */,
 				A10000000000000000000002 /* RootTabView.swift in Sources */,
 				A10000000000000000000003 /* SourceLibraryModel.swift in Sources */,
+				A8C100000000000000008012 /* SourceInspection.swift in Sources */,
 				A10000000000000000000004 /* SourceManagementView.swift in Sources */,
 				A10000000000000000000005 /* SearchViewModel.swift in Sources */,
 				A10000000000000000000006 /* BookLibraryModel.swift in Sources */,
@@ -1117,6 +1124,7 @@
 				C10000000000000000000016 /* BookExploreService.swift in Sources */,
 				DBC4F40E032A4B65BF72D79D /* PixivDiscoveryWebsite.swift in Sources */,
 				C10000000000000000000017 /* BookSourceDebugger.swift in Sources */,
+				A8C100000000000000008011 /* ChapterComparison.swift in Sources */,
 				C10000000000000000000018 /* LocalBookService.swift in Sources */,
 				EB1000000000000000000003 /* EPUBIllustrationsView.swift in Sources */,
 				EB1000000000000000000001 /* EPUBBook.swift in Sources */,
