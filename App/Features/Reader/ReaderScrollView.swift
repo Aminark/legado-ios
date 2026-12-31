@@ -84,6 +84,7 @@ struct ReaderScrollView: UIViewRepresentable {
                 self.update(collection)
             }
             let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+            link.preferHighFrameRate()
             link.isPaused = true
             link.add(to: .main, forMode: .common)
             displayLink = link

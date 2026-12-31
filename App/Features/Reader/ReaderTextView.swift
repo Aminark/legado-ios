@@ -564,15 +564,12 @@ struct ReaderTextView: UIViewRepresentable {
         private var previewChapter: Int?
         private var awaitingPreviewChapter = false
         private var isFinishingTurn = false
-        private static let maxQueuedTurns = 3
         private var turnDismissLink: CADisplayLink?
         private var turnDismissFrames = 0
-        private var rapidPacer = ReaderRapidTurnPacer()
-        private var queuedTurns: [(direction: Int, touchHeight: CGFloat, speed: Double)] = []
         private var deferredTurnMetrics: (current: Int, total: Int)?
         private var deferredTurnPosition: (position: Int, pageChanged: Bool)?
 
-        var pendingTurnCount: Int { queuedTurns.count }
+        var pendingTurnCount: Int { 0 }
         private var cachedPaperBackdrop: (imageID: ObjectIdentifier, canvasSize: CGSize, paperRect: CGRect, scale: CGFloat, image: UIImage)?
         var chapterTurn: (index: Int, direction: Int, image: UIImage, touchHeight: CGFloat)?
         private var lastReportedPage: Int?
@@ -598,6 +595,7 @@ struct ReaderTextView: UIViewRepresentable {
         func installDisplayLink(for view: UITextView) {
             textView = view
             let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+            link.preferHighFrameRate()
             link.isPaused = true
             link.add(to: .main, forMode: .common)
             displayLink = link
@@ -724,7 +722,6 @@ struct ReaderTextView: UIViewRepresentable {
 
         func invalidate() {
             cancelTurn()
-            rapidPacer.reset()
             chapterTurn = nil
             invalidatePaperBackdropCache()
             layoutGeneration &+= 1
@@ -823,7 +820,6 @@ struct ReaderTextView: UIViewRepresentable {
         func viewportDidChange(in view: UITextView) {
             lastViewportSize = view.bounds.size
             cancelTurn()
-            rapidPacer.reset()
             resetAutoPage()
             chapterTurn = nil
             lastReportedPage = nil
@@ -1257,20 +1253,18 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
-            if isFinishingTurn { cancelTurn() }
             guard let view = textView, gesture.state == .ended else { return }
             let point = gesture.location(in: view)
             if turnView != nil {
-                guard panDirection == nil, !awaitingPreviewChapter, !selectionController.isActive,
-                      !parent.holdsDisplayedPage, !parent.isScrollMode else { return }
                 let viewportY = point.y - view.bounds.minY
                 let action = ReaderTapZone.action(at: point, in: view.bounds, clickActions: parent.clickActions)
-                if action == 1 {
-                    turnPage(1, touchHeight: viewportY / view.bounds.height)
-                } else if action == 2 {
-                    turnPage(-1, touchHeight: viewportY / view.bounds.height)
+                if panDirection == nil, !awaitingPreviewChapter, !selectionController.isActive,
+                   !parent.holdsDisplayedPage, !parent.isScrollMode, action == 1 || action == 2 {
+                    turnPage(action == 1 ? 1 : -1, touchHeight: viewportY / view.bounds.height)
+                    return
                 }
-                return
+                guard isFinishingTurn else { return }
+                cancelTurn()
             }
             var local = CGPoint(x: point.x - view.textContainerInset.left, y: point.y - view.textContainerInset.top)
             if let facingPage, !facingPage.isHidden, let column = facingPage.column, facingPage.frame.contains(point) {
@@ -1323,10 +1317,13 @@ struct ReaderTextView: UIViewRepresentable {
                 previewTask?.cancel()
                 previewTask = nil
                 let velocity = gesture.velocity(in: view).x
+                let directionalVelocity = -CGFloat(direction) * velocity
                 let distance = -CGFloat(direction) * translation.x
                 let canvasWidth = max(turnView?.bounds.width ?? view.bounds.width, 1)
-                let projected = distance - CGFloat(direction) * velocity * 0.16
-                let complete = gesture.state == .ended && distance > 6 && projected > canvasWidth * 0.32
+                let isFlick = distance > 10 && directionalVelocity >= 180
+                let isProjectedCommit = distance > 6 && directionalVelocity > -120
+                    && (distance + directionalVelocity * 0.20) > canvasWidth * 0.25
+                let complete = gesture.state == .ended && (isFlick || isProjectedCommit)
                 if turnView != nil {
                     settleTurn(commit: complete, velocity: velocity)
                 } else if complete {
@@ -1339,51 +1336,77 @@ struct ReaderTextView: UIViewRepresentable {
         private func beginPageDrag(direction: Int, touchHeight: CGFloat) {
             if isFinishingTurn { cancelTurn() }
             guard !parent.holdsDisplayedPage, turnView == nil, let view = textView, let style = parent.turnStyle else { return }
-            rapidPacer.reset()
-            queuedTurns.removeAll()
             panDirection = direction
             if isAutoReading { resetAutoReadForPageChange() }
             prepareTurn(in: view, direction: direction, style: style, touchHeight: touchHeight)
         }
 
+        private func finishActiveTurnImmediately() -> UIImage? {
+            guard let activeTurn = turnView else { return nil }
+            let carried = activeTurn.targetImage
+            previewTask?.cancel()
+            previewTask = nil
+            previewChapter = nil
+            turnDismissLink?.invalidate()
+            turnDismissLink = nil
+            turnDismissFrames = 0
+            isFinishingTurn = false
+            activeTurn.cancelAnimation()
+            activeTurn.removeFromSuperview()
+            turnView = nil
+            turnTextFrame = nil
+            turnOffset = nil
+            return carried
+        }
+
         func turnPage(_ direction: Int, touchHeight: CGFloat = 0.84) {
             guard !selectionController.isActive else { return }
-            if isFinishingTurn { cancelTurn() }
             guard !isTurningPage, !parent.holdsDisplayedPage, let view = textView else { return }
+            var carriedImage: UIImage?
             if let activeTurn = turnView {
-                guard panDirection == nil, !awaitingPreviewChapter, activeTurn.isAnimatingCommit else { return }
-                if isAutoReading { resetAutoReadForPageChange() }
-                let speed = rapidPacer.recordTurn(direction, at: CACurrentMediaTime())
-                if queuedTurns.last?.direction == -direction {
-                    queuedTurns.removeLast()
-                } else if queuedTurns.count < Self.maxQueuedTurns {
-                    queuedTurns.append((direction, touchHeight, speed))
+                if isFinishingTurn || (panDirection == nil && previewChapter == nil
+                    && !awaitingPreviewChapter && activeTurn.isAnimatingCommit) {
+                    carriedImage = finishActiveTurnImmediately()
+                } else if panDirection == nil, !awaitingPreviewChapter, !activeTurn.isAnimatingCommit {
+                    cancelTurn()
+                } else {
+                    return
                 }
-                if activeTurn.direction == direction { activeTurn.accelerate(speedMultiplier: speed) }
-                return
             }
             if isAutoReading { resetAutoReadForPageChange() }
-            let speed = rapidPacer.recordTurn(direction, at: CACurrentMediaTime())
             let (minimum, maximum) = scrollLimits(for: view)
             if (direction < 0 && view.contentOffset.y <= minimum + 0.5) ||
                 (direction > 0 && view.contentOffset.y >= maximum - 0.5) {
                 if parent.turnStyle != nil, let index = parent.adjacentChapterIndex(direction) {
+                    let expectedCanvasSize = turnsInsideReader
+                        ? view.bounds.size
+                        : (Self.pageTurnCanvas(for: view)?.bounds.size ?? view.bounds.size)
                     let pages = pages(in: view)
-                    if !pages.isEmpty {
-                        let image = pageImage(pages[pageIndex(in: view, pages: pages)], in: view)
-                        chapterTurn = (index, direction, image, touchHeight)
+                    let image: UIImage?
+                    if let carriedImage, carriedImage.size == expectedCanvasSize {
+                        image = carriedImage
+                    } else if !pages.isEmpty {
+                        image = pageImage(pages[pageIndex(in: view, pages: pages)], in: view)
+                    } else {
+                        image = nil
                     }
+                    if let image { chapterTurn = (index, direction, image, touchHeight) }
+                }
+                if carriedImage != nil, parent.adjacentChapterIndex(direction) == nil {
+                    flushDeferredTurnUpdates()
                 }
                 navigateToAdjacentChapter(direction: direction, in: view)
                 return
             }
             if let style = parent.turnStyle {
-                prepareTurn(in: view, direction: direction, style: style, touchHeight: touchHeight)
+                prepareTurn(in: view, direction: direction, style: style, touchHeight: touchHeight,
+                            carriedImage: carriedImage)
                 if turnView != nil {
-                    settleTurn(commit: true, velocity: 0, speedMultiplier: speed)
+                    settleTurn(commit: true, velocity: 0)
                     return
                 }
             }
+            if carriedImage != nil { flushDeferredTurnUpdates() }
             let target = CGPoint(x: 0, y: nextPageOffset(in: view, direction: direction))
             let animated = !parent.isEInkMode && parent.pageAnimation != 4 && parent.turnStyle == nil
             layoutAnchor = nil
@@ -1450,7 +1473,7 @@ struct ReaderTextView: UIViewRepresentable {
             guard let target = pending.direction > 0 ? pages.first : pages.last else { return }
             showTurn(in: view, style: style, direction: pending.direction, touchHeight: pending.touchHeight,
                      current: pending.image, target: pageImage(target, in: view))
-            settleTurn(commit: true, velocity: 0, speedMultiplier: rapidPacer.currentMultiplier(at: CACurrentMediaTime()))
+            settleTurn(commit: true, velocity: 0)
         }
 
         /// Capture and animate only the reading presentation. Window siblings
@@ -1539,7 +1562,6 @@ struct ReaderTextView: UIViewRepresentable {
                 if commit, let neighbor = self.previewChapter, let view = self.textView,
                    self.parent.adjacentChapterIndex(turnView.direction) == neighbor {
                     // Keep the final preview on top until TextKit installs the new chapter.
-                    self.queuedTurns.removeAll()
                     self.awaitingPreviewChapter = true
                     self.navigateToAdjacentChapter(direction: turnView.direction, in: view)
                     return
@@ -1549,15 +1571,7 @@ struct ReaderTextView: UIViewRepresentable {
                     self.layoutAnchor = nil
                     view.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
                     view.layoutIfNeeded()
-                    if !self.queuedTurns.isEmpty {
-                        self.advanceQueuedTurn(in: view, finishedTurn: turnView)
-                        return
-                    }
                     self.dismissTurnAfterRender()
-                    return
-                }
-                if commit, !self.queuedTurns.isEmpty, let view = self.textView {
-                    self.advanceQueuedTurn(in: view, finishedTurn: turnView)
                     return
                 }
                 if committedAtStart {
@@ -1565,57 +1579,6 @@ struct ReaderTextView: UIViewRepresentable {
                     return
                 }
                 self.cancelTurn()
-            }
-        }
-
-        private func advanceQueuedTurn(in view: UITextView, finishedTurn: ReaderPageTurnView) {
-            guard turnView === finishedTurn, !queuedTurns.isEmpty else {
-                cancelTurn()
-                return
-            }
-            let nextTurn = queuedTurns.removeFirst()
-            guard !selectionController.isActive, !isTurningPage, !parent.holdsDisplayedPage,
-                  let style = parent.turnStyle else {
-                cancelTurn()
-                return
-            }
-            let carried = finishedTurn.targetImage
-            let (minimum, maximum) = scrollLimits(for: view)
-            if (nextTurn.direction < 0 && view.contentOffset.y <= minimum + 0.5) ||
-                (nextTurn.direction > 0 && view.contentOffset.y >= maximum - 0.5) {
-                if let index = parent.adjacentChapterIndex(nextTurn.direction) {
-                    let expectedCanvasSize = turnsInsideReader
-                        ? view.bounds.size
-                        : (Self.pageTurnCanvas(for: view)?.bounds.size ?? view.bounds.size)
-                    let pages = pages(in: view)
-                    let image: UIImage?
-                    if carried.size == expectedCanvasSize {
-                        image = carried
-                    } else if !pages.isEmpty {
-                        image = pageImage(pages[pageIndex(in: view, pages: pages)], in: view)
-                    } else {
-                        image = nil
-                    }
-                    if let image {
-                        chapterTurn = (index, nextTurn.direction, image, nextTurn.touchHeight)
-                    }
-                }
-                cancelTurn(discardDeferred: true)
-                navigateToAdjacentChapter(direction: nextTurn.direction, in: view)
-                return
-            }
-            finishedTurn.cancelAnimation()
-            finishedTurn.removeFromSuperview()
-            turnView = nil
-            turnTextFrame = nil
-            turnOffset = nil
-            prepareTurn(in: view, direction: nextTurn.direction, style: style,
-                        touchHeight: nextTurn.touchHeight, carriedImage: carried)
-            if turnView != nil {
-                // Honor the tap cadence even if rendering outlasts the burst window.
-                settleTurn(commit: true, velocity: 0, speedMultiplier: nextTurn.speed)
-            } else {
-                cancelTurn()
             }
         }
 
@@ -1628,6 +1591,7 @@ struct ReaderTextView: UIViewRepresentable {
             turnDismissLink?.invalidate()
             turnDismissFrames = max(frames, 1)
             let link = CADisplayLink(target: self, selector: #selector(advanceTurnDismiss(_:)))
+            link.preferHighFrameRate()
             turnDismissLink = link
             link.add(to: .main, forMode: .common)
         }
@@ -1639,13 +1603,12 @@ struct ReaderTextView: UIViewRepresentable {
             }
         }
 
-        func cancelTurn(discardDeferred: Bool = false) {
+        func cancelTurn() {
             previewTask?.cancel()
             previewTask = nil
             previewChapter = nil
             awaitingPreviewChapter = false
             isFinishingTurn = false
-            queuedTurns.removeAll()
             turnDismissLink?.invalidate()
             turnDismissLink = nil
             turnDismissFrames = 0
@@ -1655,12 +1618,7 @@ struct ReaderTextView: UIViewRepresentable {
             turnTextFrame = nil
             turnOffset = nil
             panDirection = nil
-            if discardDeferred {
-                deferredTurnMetrics = nil
-                deferredTurnPosition = nil
-            } else {
-                flushDeferredTurnUpdates()
-            }
+            flushDeferredTurnUpdates()
         }
 
         private func flushDeferredTurnUpdates() {
@@ -1721,13 +1679,9 @@ struct ReaderTextView: UIViewRepresentable {
             let canvas = usesFullCanvas ? Self.pageTurnCanvas(for: view) : nil
             let canvasSize = canvas?.bounds.size ?? view.bounds.size
             let rect = CGRect(origin: .zero, size: canvasSize)
-            let viewRect: CGRect
-            if let canvas {
-                viewRect = view.convert(view.bounds, to: canvas)
-                    .offsetBy(dx: -canvas.bounds.minX, dy: -canvas.bounds.minY)
-            } else {
-                viewRect = view.bounds.offsetBy(dx: -view.bounds.minX, dy: -view.bounds.minY)
-            }
+            let viewRect = canvas.map {
+                view.convert(view.bounds, to: $0).offsetBy(dx: -$0.bounds.minX, dy: -$0.bounds.minY)
+            } ?? rect
             let format = UIGraphicsImageRendererFormat(for: view.traitCollection)
             format.opaque = true
             format.preferredRange = .standard

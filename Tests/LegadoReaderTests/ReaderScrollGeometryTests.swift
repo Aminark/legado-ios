@@ -330,10 +330,15 @@ final class ReaderPagingGeometryTests: XCTestCase {
         for style in [ReaderPageTurnStyle.cover, .slide, .curl] {
             let full = ReaderPageTurnView.settleDuration(style: style, remaining: 1, boundsWidth: 390,
                                                         velocity: 0, speedMultiplier: 8)
-            XCTAssertEqual(full, style == .curl ? 0.25 : 0.17, accuracy: 0.001)
+            XCTAssertEqual(full, style == .curl ? 0.225 : 0.15, accuracy: 0.001)
             let tail = ReaderPageTurnView.settleDuration(style: style, remaining: 0.1, boundsWidth: 390,
                                                         velocity: 0, speedMultiplier: 2)
             XCTAssertEqual(tail, 0.12, accuracy: 0.001)
+            let still = ReaderPageTurnView.settleDuration(style: style, remaining: 0.7, boundsWidth: 390,
+                                                          velocity: 0, speedMultiplier: 1)
+            let flick = ReaderPageTurnView.settleDuration(style: style, remaining: 0.7, boundsWidth: 390,
+                                                          velocity: 900, speedMultiplier: 1)
+            XCTAssertLessThan(flick, still, "Fast flick velocity should shorten settle duration in style=\(style)")
         }
     }
 
@@ -352,7 +357,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             turn.settle(to: 1, velocity: 0, speedMultiplier: 1) {}
             let normalDuration = turn.duration
             XCTAssertTrue(turn.isAnimatingCommit)
-            XCTAssertEqual(normalDuration, style == .curl ? 0.50 : 0.34, accuracy: 0.01)
+            XCTAssertEqual(normalDuration, style == .curl ? 0.45 : 0.30, accuracy: 0.01)
 
             turn.update(progress: 0.35)
             turn.accelerate(speedMultiplier: 3.0)
@@ -389,7 +394,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
             let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
             XCTAssertGreaterThanOrEqual(pages.count, 6)
 
-            // Issue #48: firing 4 rapid taps back-to-back accelerates the active turn and queues the rest.
+            // Rapid follow-up taps immediately commit the in-flight page and launch the next turn.
             let started = CACurrentMediaTime()
             coordinator.turnPage(1)
             let initialTurn = try XCTUnwrap(findPageTurnView(in: window), "style=\(style)")
@@ -397,8 +402,11 @@ final class ReaderPagingGeometryTests: XCTestCase {
             coordinator.turnPage(1)
             coordinator.turnPage(1)
             coordinator.turnPage(1)
-            XCTAssertEqual(coordinator.pendingTurnCount, 3, "Three follow-up taps should queue instead of dropping")
-            XCTAssertLessThan(initialTurn.duration, normalDuration, "Active turn must accelerate immediately on rapid tap")
+            XCTAssertEqual(coordinator.pendingTurnCount, 0, "Rapid taps should commit immediately without building a backlog")
+            XCTAssertEqual(view.contentOffset.y, pages[4].offset, accuracy: 0.5, "All 4 rapid taps should advance immediately to page 5 in style=\(style)")
+            let latestTurn = try XCTUnwrap(findPageTurnView(in: window), "style=\(style)")
+            XCTAssertTrue(latestTurn !== initialTurn, "Follow-up taps should launch a fresh page turn immediately in style=\(style)")
+            XCTAssertEqual(latestTurn.duration, normalDuration, accuracy: 0.01, "Follow-up turn keeps steady reading pace after instant commit in style=\(style)")
 
             var finished = false
             for _ in 0..<120 {
@@ -414,14 +422,13 @@ final class ReaderPagingGeometryTests: XCTestCase {
             // Give the main-queue deferred metrics flush a tick to land.
             try await Task.sleep(nanoseconds: 30_000_000)
             XCTAssertEqual(currentPage, 5, "Deferred page metric should reconcile after rapid chain in style=\(style)")
-            let fourNormalTurns = normalDuration * 4
-            XCTAssertLessThan(elapsed, fourNormalTurns, "Chained rapid turns should finish faster than 4 unaccelerated turns in style=\(style)")
+            XCTAssertLessThan(elapsed, normalDuration * 2, "Immediate rapid turns should settle far faster than serial playback in style=\(style)")
 
-            // Opposite tap cancels an unstarted queued turn rather than overshooting.
+            // An opposite tap mid-turn commits the current page and immediately turns back.
             coordinator.turnPage(1)
-            coordinator.turnPage(1)
-            XCTAssertEqual(coordinator.pendingTurnCount, 1)
+            XCTAssertEqual(view.contentOffset.y, pages[5].offset, accuracy: 0.5)
             coordinator.turnPage(-1)
+            XCTAssertEqual(view.contentOffset.y, pages[4].offset, accuracy: 0.5)
             XCTAssertEqual(coordinator.pendingTurnCount, 0)
             coordinator.cancelTurn()
         }
