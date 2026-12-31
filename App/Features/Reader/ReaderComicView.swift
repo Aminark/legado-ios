@@ -123,6 +123,7 @@ struct ReaderComicView: UIViewRepresentable {
             if next.autoPaging, displayLink == nil {
                 currentZoom?.reset()
                 let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+                link.preferHighFrameRate()
                 link.add(to: .main, forMode: .common)
                 displayLink = link
             } else if !next.autoPaging {
