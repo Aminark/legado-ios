@@ -1239,12 +1239,16 @@ final class ReaderViewModel: ObservableObject {
         }
     }
 
-    func nextSpeechContent(rules: [ReplaceRule]) async -> String? {
+    func nextSpeechChapter(rules: [ReplaceRule]) async -> (chapter: BookChapter, title: String, content: String)? {
         guard let chapter = nextReadableChapter(after: currentIndex) else { return nil }
         let generation = chapterLoadGeneration
         let value = await loadAdjacentChapter(chapter, rules: rules)
         guard generation == chapterLoadGeneration, !Task.isCancelled, !value.content.isEmpty else { return nil }
-        return value.content
+        return (chapter, value.title, value.content)
+    }
+
+    func nextSpeechContent(rules: [ReplaceRule]) async -> String? {
+        await nextSpeechChapter(rules: rules)?.content
     }
 
     @discardableResult

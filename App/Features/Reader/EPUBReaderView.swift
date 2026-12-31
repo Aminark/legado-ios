@@ -441,6 +441,7 @@ struct EPUBReaderView: View {
     @EnvironmentObject private var activity: ReadingActivityModel
     @StateObject private var model: EPUBReaderModel
     @StateObject private var hardwareInput = ReaderPageInput()
+    @ObservedObject private var speech = ListeningSessionManager.shared.speech
     @AppStorage("readerHardwarePaging") private var hardwarePaging = true
     @AppStorage("readerVolumePaging") private var volumePaging = false
     @State private var readerVisible = false
@@ -568,7 +569,7 @@ struct EPUBReaderView: View {
                 reversedHorizontal: navigator.presentation.readingProgression == .rtl
             )
             .frame(width: 1, height: 1)
-            if volumePaging && acceptsPageInput {
+            if volumePaging && acceptsPageInput && !speech.hasActivePlayback && !speech.awaitsContinuation {
                 ReaderVolumeInput(input: hardwareInput)
                     .frame(width: 1, height: 1)
             }

@@ -10,27 +10,51 @@ enum ReaderAudioFocus {
     private static weak var audio: ReaderAudioController?
     private static let speech = NSHashTable<ReaderSpeechController>.weakObjects()
 
-    static func claim(_ player: ReaderAudioController) {
-        guard audio !== player else { return }
-        audio?.yieldAudioSession()
-        for controller in speech.allObjects {
-            controller.stop()
-            controller.onRemoteStop?()
-        }
-        audio = player
+    static var hasActiveSession: Bool {
+        audio != nil || !speech.allObjects.isEmpty
     }
 
-    static func release(_ player: ReaderAudioController) {
+    static func claim(_ player: ReaderAudioController) {
+        guard audio !== player else { return }
+        let previous = audio
+        audio = player
+        previous?.yieldAudioSession()
+        for controller in speech.allObjects {
+            controller.stop()
+            if !controller.preview {
+                controller.onRemoteStop?()
+            }
+        }
+    }
+
+    @discardableResult
+    static func release(_ player: ReaderAudioController) -> Bool {
         if audio === player { audio = nil }
+        return !hasActiveSession
     }
 
     static func claim(_ controller: ReaderSpeechController) {
-        audio?.yieldAudioSession()
+        let existing = speech.allObjects.filter { $0 !== controller }
         speech.add(controller)
+        audio?.yieldAudioSession()
+        for other in existing {
+            if controller.preview && !other.preview {
+                other.pauseForPreviewIfNeeded()
+            } else {
+                other.stop()
+                if !other.preview { other.onRemoteStop?() }
+            }
+        }
     }
 
-    static func release(_ controller: ReaderSpeechController) {
+    @discardableResult
+    static func release(_ controller: ReaderSpeechController) -> Bool {
         speech.remove(controller)
+        if let primary = speech.allObjects.first(where: { !$0.preview }) {
+            primary.restoreSessionAfterPreview()
+            return false
+        }
+        return !hasActiveSession
     }
 }
 
@@ -198,6 +222,7 @@ final class ReaderAudioController: ObservableObject {
         isBuffering = false
         monitorBuffering()
         reportProgress()
+        updateNowPlaying()
     }
 
     func togglePlayback() {
@@ -546,13 +571,14 @@ final class ReaderAudioController: ObservableObject {
     }
 
     private func releaseSession() {
-        ReaderAudioFocus.release(self)
+        let shouldDeactivate = ReaderAudioFocus.release(self)
         guard ownsSession else { return }
         ownsSession = false
         sessionNotifications.forEach(NotificationCenter.default.removeObserver)
         sessionNotifications.removeAll()
         removeCommands.forEach { $0() }
         removeCommands.removeAll()
+        guard shouldDeactivate else { return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -614,6 +640,13 @@ final class ReaderAudioController: ObservableObject {
         let target = command.addTarget { @Sendable [weak self] event in
             guard self != nil else { return .noSuchContent }
             let position = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime
+            if Thread.isMainThread {
+                return MainActor.assumeIsolated {
+                    guard let self, self.ownsSession else { return .noActionableNowPlayingItem }
+                    action(self, position)
+                    return .success
+                }
+            }
             Task { @MainActor [weak self] in
                 guard let self, ownsSession else { return }
                 action(self, position)

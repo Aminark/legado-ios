@@ -108,7 +108,7 @@ final class HttpTTSLibraryModel: ObservableObject {
 struct HttpTTSManagementView: View {
     @EnvironmentObject private var model: HttpTTSLibraryModel
     @State private var showsTextImport = false
-    @StateObject private var edgePreview = ReaderSpeechController()
+    @StateObject private var edgePreview = ReaderSpeechController(preview: true)
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
     @AppStorage("edgeTtsVoice") private var edgeSpeechVoice = EdgeSpeechVoice.xiaoxiao
     @State private var editing: HttpTTS?
@@ -283,7 +283,7 @@ struct OfflineSpeechModelControls: View {
     let installation: OfflineSpeechSynthesizer.InstallationState
     var includesPreview = false
     @AppStorage("appTtsEngine") private var appTTSEngine = ""
-    @StateObject private var preview = ReaderSpeechController()
+    @StateObject private var preview = ReaderSpeechController(preview: true)
 
     var body: some View {
         Group {
@@ -338,7 +338,7 @@ private struct HttpTTSEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var engine: HttpTTS
     let onSave: (HttpTTS) -> Void
-    @StateObject private var speech = ReaderSpeechController()
+    @StateObject private var speech = ReaderSpeechController(preview: true)
     @State private var testText = "这是一段在线朗读引擎测试文本。"
     @State private var loginInfo: String
     @State private var committedLoginInfo: String
@@ -495,7 +495,7 @@ struct VoiceNumberPicker: View {
 
 struct VoiceBankControls: View {
     @ObservedObject private var library = VoiceBankLibrary.shared
-    @StateObject private var preview = ReaderSpeechController()
+    @StateObject private var preview = ReaderSpeechController(preview: true)
     @AppStorage("appTtsEngine") private var global = ""
     @State private var removing: VoiceBank?
     @State private var audition: OfflineVoice?

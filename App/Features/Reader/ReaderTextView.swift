@@ -241,11 +241,15 @@ struct ReaderTextView: UIViewRepresentable {
     /// Speech can turn the chapter while the reader is offscreen. Paginate
     /// its new document using the most recent reading surface dimensions.
     func speechPageRanges(viewport: CGSize) -> [NSRange] {
+        speechPageRanges(title: title, text: text, index: chapterIndex, viewport: viewport, volume: isVolume)
+    }
+
+    func speechPageRanges(title: String, text: String, index: Int, viewport: CGSize, volume: Bool = false) -> [NSRange] {
         guard !text.isEmpty else { return [] }
         if isScrollMode { return [NSRange(location: 0, length: text.utf16.count)] }
         guard viewport.width > 0, viewport.height > 0 else { return [] }
-        let document = pagedDocument(title: title, text: text, index: chapterIndex, viewport: viewport, volume: isVolume)
-        return sourcePageRanges(document.pages, inline: document.inline, bodyStart: document.start)
+        let document = pagedDocument(title: title, text: text, index: index, viewport: viewport, volume: volume)
+        return sourcePageRanges(document.pages, inline: document.inline, bodyStart: document.start, length: text.utf16.count)
     }
 
     // Previews and speech use the same TextKit 1 view, insets, line padding and
@@ -281,11 +285,11 @@ struct ReaderTextView: UIViewRepresentable {
         return (start, inline)
     }
 
-    private func sourcePageRanges(_ pages: [ReaderTextPage], inline: ChapterInlineMedia, bodyStart: Int) -> [NSRange] {
-        let length = text.utf16.count
+    private func sourcePageRanges(_ pages: [ReaderTextPage], inline: ChapterInlineMedia, bodyStart: Int, length: Int? = nil) -> [NSRange] {
+        let limit = length ?? text.utf16.count
         return pages.map { page in
-            let start = min(inline.sourceOffset(page.characterRange.location - bodyStart), length)
-            let end = min(inline.sourceOffset(NSMaxRange(page.characterRange) - bodyStart), length)
+            let start = min(inline.sourceOffset(page.characterRange.location - bodyStart), limit)
+            let end = min(inline.sourceOffset(NSMaxRange(page.characterRange) - bodyStart), limit)
             return NSRange(location: start, length: end - start)
         }
     }

@@ -633,7 +633,7 @@ actor OfflineSpeechSynthesizer {
         }
     }
 
-    private static func wave(_ pcm: Data, sampleRate: UInt32) -> Data {
+    static func wave(_ pcm: Data, sampleRate: UInt32) -> Data {
         var wave = Data()
         func append(_ value: some FixedWidthInteger) {
             withUnsafeBytes(of: value.littleEndian) { wave.append(contentsOf: $0) }
