@@ -349,7 +349,11 @@ final class ReaderViewModel: ObservableObject {
     /// Keep segment indices aligned with the reader and the previous/next controls.
     /// Only the starting paragraph is shortened, using source offsets before removing inline images.
     func speechText(from position: Int) -> (text: String, segment: Int) {
-        let lines = paragraphs
+        Self.speechText(content, paragraphs: paragraphs, from: position)
+    }
+
+    static func speechText(_ content: String, paragraphs: [ReaderParagraph]? = nil, from position: Int) -> (text: String, segment: Int) {
+        let lines = paragraphs ?? makeParagraphs(content)
         var start = lines.lastIndex { $0.id <= position } ?? 0
         var values = lines.map(\.text)
         let body = content as NSString
@@ -364,7 +368,11 @@ final class ReaderViewModel: ObservableObject {
                 values[start] = tail
             } else if lines.indices.contains(start + 1) {
                 start += 1
+            } else {
+                return ("", 0)
             }
+        } else if position >= body.length, body.length > 0 {
+            return ("", 0)
         }
         return (values.joined(separator: "\n"), start)
     }

@@ -438,6 +438,201 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertFalse(controller.hasActivePlayback)
     }
 
+    func testIsReadingByPageTracksActivePlaybackModeAcrossContinuationAndStop() {
+        let controller = ReaderSpeechController(httpService: .init(transport: FailingStreamTransport()))
+        defer { controller.stop() }
+        let engine = HttpTTS(name: "测试", url: "https://tts.example/audio")
+        XCTAssertFalse(controller.isReadingByPage)
+
+        controller.configure(followsSystemRate: true, speechRate: 5, readByPage: true)
+        controller.speakHTTP(engine: engine, text: "第一段\n第二段", continuesAcrossChapters: true)
+        XCTAssertTrue(controller.isReadingByPage)
+
+        // Background continuation switches to paragraph playback.
+        controller.beginContinuation()
+        XCTAssertFalse(controller.isReadingByPage)
+        controller.configure(followsSystemRate: true, speechRate: 5, readByPage: false)
+        controller.speakHTTP(engine: engine, text: "下一章第一段\n下一章第二段", continuesAcrossChapters: true)
+        XCTAssertFalse(controller.isReadingByPage)
+
+        controller.stop()
+        XCTAssertFalse(controller.isReadingByPage)
+    }
+
+    private func makeListeningSessionFixture(
+        directory: URL,
+        transport: any StreamingHTTPTransport
+    ) -> (
+        manager: ListeningSessionManager,
+        speech: ReaderSpeechController,
+        book: Book,
+        source: BookSource,
+        chapters: [BookChapter],
+        engine: HttpTTS,
+        config: ListeningSessionManager.BackgroundContinuationConfig
+    ) {
+        let speech = ReaderSpeechController(
+            httpService: .init(transport: transport, cache: .init(directory: directory.appendingPathComponent("tts")))
+        )
+        let book = Book(bookUrl: "https://book.test/handoff", name: "跨章测试", origin: "https://book.test")
+        let source = BookSource(bookSourceUrl: book.origin, bookSourceName: "测试源")
+        let chapters = [
+            BookChapter(url: "https://book.test/c1", title: "第一章", bookUrl: book.bookUrl, index: 0),
+            BookChapter(url: "https://book.test/c2", title: "第二章", bookUrl: book.bookUrl, index: 1)
+        ]
+        let coordinator = ChapterContentCoordinator(
+            loader: StaticChapterLoader(contents: [
+                chapters[0].url: "第一章第一页\n第一章剩余段",
+                chapters[1].url: "第二章正文"
+            ]),
+            cache: .init(directory: directory.appendingPathComponent("chapters"))
+        )
+        let engine = HttpTTS(id: 91, name: "在线", url: "https://tts.test/audio?text={{speakText}}")
+        let config = ListeningSessionManager.BackgroundContinuationConfig(
+            engineKind: .http(engine),
+            replaceRules: [],
+            usesReplaceRules: false,
+            chineseConverterMode: .off,
+            followsSystemRate: true,
+            speechRate: 5,
+            streamsHTTPAudio: false,
+            voiceIdentifier: "",
+            ignoresAudioFocus: false,
+            pausesForPhoneCalls: false,
+            resumeTransientInterruptions: true,
+            mediaButtonPerNext: false,
+            remainingChapters: 0,
+            library: nil
+        )
+        return (ListeningSessionManager(speech: speech, chapterCoordinator: coordinator), speech, book, source, chapters, engine, config)
+    }
+
+    func testReattachingReaderClearsBackgroundFinishHandlerAndPreservesConfig() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = makeListeningSessionFixture(directory: root, transport: TestWaveTransport())
+        defer { fixture.manager.stopSession() }
+
+        fixture.manager.updateForegroundSession(
+            book: fixture.book, source: fixture.source, chapters: fixture.chapters,
+            chapterIndex: 0, chapterTitle: fixture.chapters[0].title, spokenOffset: 0, engineLabel: fixture.engine.name
+        )
+        fixture.speech.configure(followsSystemRate: true, speechRate: 5, readByPage: false, streamsHTTPAudio: false)
+        fixture.speech.speakHTTP(engine: fixture.engine, text: "第一章正文", continuesAcrossChapters: true)
+        fixture.manager.detachReader(config: fixture.config)
+        XCTAssertNotNil(fixture.speech.onPlaybackUnitFinished)
+
+        let attached = try XCTUnwrap(fixture.manager.attachReader(bookURL: fixture.book.bookUrl))
+        XCTAssertEqual(attached.remainingChapters, 0)
+        if case .http(let restored)? = attached.engineKind {
+            XCTAssertEqual(restored.id, fixture.engine.id)
+        } else {
+            XCTFail("Expected HTTP TTS engine fallback to be preserved across re-attach")
+        }
+        XCTAssertNil(fixture.speech.onPlaybackUnitFinished)
+
+        let foregroundFinished = expectation(description: "Foreground finish handler fires after re-attach")
+        fixture.speech.onPlaybackUnitFinished = { foregroundFinished.fulfill() }
+        await fulfillment(of: [foregroundFinished], timeout: 10)
+    }
+
+    func testDetachingDuringContinuationResumesTargetChapterAndStopFromPauseClearsSession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = TestWaveTransport()
+        let fixture = makeListeningSessionFixture(directory: root, transport: transport)
+        defer { fixture.manager.stopSession() }
+
+        fixture.manager.updateForegroundSession(
+            book: fixture.book, source: fixture.source, chapters: fixture.chapters,
+            chapterIndex: 1, chapterTitle: fixture.chapters[1].title, spokenOffset: 0, engineLabel: fixture.engine.name
+        )
+        fixture.speech.beginContinuation()
+        XCTAssertTrue(fixture.speech.awaitsContinuation)
+        let resumedInBackground = expectation(description: "Background continuation starts chapter 2")
+        let continuationObs = fixture.speech.$awaitsContinuation.dropFirst().filter { !$0 }.first().sink { _ in
+            resumedInBackground.fulfill()
+        }
+        defer { continuationObs.cancel() }
+        fixture.manager.detachReader(config: fixture.config)
+        await fulfillment(of: [resumedInBackground], timeout: 10)
+        XCTAssertTrue(fixture.speech.isSpeaking)
+        let requests = await transport.requests
+        XCTAssertTrue(requests.contains { $0.removingPercentEncoding?.contains("第二章正文") == true })
+
+        fixture.speech.togglePlaybackPause()
+        XCTAssertTrue(fixture.speech.isPaused)
+        fixture.speech.stop()
+        XCTAssertNil(fixture.manager.session)
+    }
+
+    func testDetachingPageModeSpeechContinuesRemainderOfChapterBeforeAdvancing() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = TestWaveTransport()
+        let fixture = makeListeningSessionFixture(directory: root, transport: transport)
+        defer { fixture.manager.stopSession() }
+
+        fixture.manager.updateForegroundSession(
+            book: fixture.book, source: fixture.source, chapters: fixture.chapters,
+            chapterIndex: 0, chapterTitle: fixture.chapters[0].title, spokenOffset: 0, engineLabel: fixture.engine.name
+        )
+        fixture.speech.configure(followsSystemRate: true, speechRate: 5, readByPage: true, streamsHTTPAudio: false)
+        fixture.speech.speakHTTP(engine: fixture.engine, text: "第一章第一页", continuesAcrossChapters: true)
+
+        var config = fixture.config
+        config.remainingChapters = 1
+        config.pendingPageEndOffset = ("第一章第一页\n" as NSString).length
+        let stoppedAfterChapter = expectation(description: "Stops only after finishing remainder of chapter 1")
+        let stopObs = fixture.manager.$session.dropFirst().filter { $0 == nil }.first().sink { _ in
+            stoppedAfterChapter.fulfill()
+        }
+        defer { stopObs.cancel() }
+        fixture.manager.detachReader(config: config)
+        await fulfillment(of: [stoppedAfterChapter], timeout: 10)
+
+        let spoken = await transport.requests.compactMap(\.removingPercentEncoding)
+        XCTAssertTrue(spoken.contains { $0.contains("第一章剩余段") })
+        XCTAssertFalse(spoken.contains { $0.contains("第二章正文") })
+    }
+
+    func testPausingAndResumingUnstartedHTTPStreamRestartsSegmentCleanly() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = TestWaveTransport(stallsFirstStream: true)
+        let controller = ReaderSpeechController(
+            httpService: .init(transport: transport, cache: .init(directory: directory))
+        )
+        defer { controller.stop() }
+        let completed = expectation(description: "Resumed segment finishes and advances")
+        controller.onPlaybackUnitFinished = { completed.fulfill() }
+        let engine = HttpTTS(id: 92, name: "流式", url: "https://tts.test/stream?line={{speakText}}")
+        controller.configure(followsSystemRate: true, speechRate: 5, readByPage: false, streamsHTTPAudio: true)
+        controller.speakHTTP(engine: engine, text: "新章节首段", continuesAcrossChapters: true)
+
+        try await Task.sleep(nanoseconds: 150_000_000)
+        controller.togglePlaybackPause()
+        XCTAssertTrue(controller.isPaused)
+        controller.togglePlaybackPause()
+        XCTAssertTrue(controller.isSpeaking)
+
+        await fulfillment(of: [completed], timeout: 10)
+        let streamCalls = await transport.streamCalls
+        XCTAssertGreaterThanOrEqual(streamCalls, 2)
+    }
+
+    func testIncrementalResourceLoaderMapsCommonAudioMimeAliases() {
+        XCTAssertEqual(IncrementalAudioResourceLoader.resolvedContentTypeIdentifier(for: "audio/mp3"), UTType.mp3.identifier)
+        XCTAssertEqual(
+            IncrementalAudioResourceLoader.resolvedContentTypeIdentifier(for: "audio/mpeg; charset=utf-8"),
+            UTType.mp3.identifier
+        )
+        XCTAssertEqual(IncrementalAudioResourceLoader.resolvedContentTypeIdentifier(for: "audio/x-wav"), UTType.wav.identifier)
+        XCTAssertEqual(IncrementalAudioResourceLoader.resolvedContentTypeIdentifier(for: "audio/wav"), UTType.wav.identifier)
+        XCTAssertEqual(IncrementalAudioResourceLoader.resolvedContentTypeIdentifier(for: "audio/aac"), "public.aac-audio")
+        XCTAssertNil(IncrementalAudioResourceLoader.resolvedContentTypeIdentifier(for: "   "))
+    }
+
     func testSleepTimerCanBeSetDuringActiveSpeechPausesCleanlyAndStopsAtWallClockDeadline() {
         var now = Date(timeIntervalSince1970: 1_700_000_000)
         let controller = ReaderSpeechController(
@@ -824,7 +1019,7 @@ private actor InterruptedVoiceTransport: StreamingHTTPTransport {
     }
 
     // A half second of 8 kHz mono PCM. AVAudioPlayer consumes the actual file.
-    private var wave: Data {
+    static var sampleWave: Data {
         var bytes = Data()
         func append(_ value: Int, length: Int = 4) {
             for offset in 0..<length { bytes.append(UInt8(truncatingIfNeeded: value >> (8 * offset))) }
@@ -843,6 +1038,71 @@ private actor InterruptedVoiceTransport: StreamingHTTPTransport {
         append(8000)
         bytes.append(Data(repeating: 0, count: 8000))
         return bytes
+    }
+
+    private var wave: Data { Self.sampleWave }
+}
+
+private struct StaticChapterLoader: ChapterContentLoading {
+    let contents: [String: String]
+
+    func loadContent(
+        book: Book,
+        chapter: BookChapter,
+        source: BookSource,
+        nextChapterURL: String?,
+        maxPages: Int
+    ) async -> ChapterContentReport {
+        .init(title: chapter.title, content: contents[chapter.url] ?? "")
+    }
+}
+
+private actor TestWaveTransport: StreamingHTTPTransport {
+    private let stallsFirstStream: Bool
+    private let wave = InterruptedVoiceTransport.sampleWave
+    private(set) var requests: [String] = []
+    private(set) var streamCalls = 0
+
+    init(stallsFirstStream: Bool = false) {
+        self.stallsFirstStream = stallsFirstStream
+    }
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        guard let url = request.url else { throw URLError(.badURL) }
+        requests.append(url.absoluteString)
+        return .init(data: wave, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url)
+    }
+
+    func stream(for request: URLRequest) async throws -> HTTPStreamResponse {
+        guard let url = request.url else { throw URLError(.badURL) }
+        requests.append(url.absoluteString)
+        streamCalls += 1
+        let audio = wave
+        if stallsFirstStream && streamCalls == 1 {
+            return .init(
+                statusCode: 200,
+                headers: ["Content-Type": "audio/wav"],
+                finalURL: url,
+                expectedContentLength: Int64(audio.count),
+                chunks: AsyncThrowingStream { continuation in
+                    let sleeper = Task {
+                        try? await Task.sleep(nanoseconds: 30_000_000_000)
+                        continuation.finish()
+                    }
+                    continuation.onTermination = { _ in sleeper.cancel() }
+                }
+            )
+        }
+        return .init(
+            statusCode: 200,
+            headers: ["Content-Type": "audio/wav"],
+            finalURL: url,
+            expectedContentLength: Int64(audio.count),
+            chunks: AsyncThrowingStream {
+                $0.yield(audio)
+                $0.finish()
+            }
+        )
     }
 }
 
