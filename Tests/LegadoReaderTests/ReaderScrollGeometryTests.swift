@@ -976,6 +976,119 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertNil(selected)
     }
 
+    func testSpokenSpanAppliesDayNightEInkAndUpdatesInPlaceWithoutBreakingLayout() async throws {
+        let image = #"<img src="https://media.invalid/icon.png">"#
+        let firstLine = "第一段\(image)正在朗读。"
+        let secondLine = "第二段准备接续朗读。"
+        let text = firstLine + "\n" + secondLine + "\n" + String(repeating: "后续普通正文段落。\n", count: 25)
+        let title = "第一章"
+        let firstRange = (text as NSString).range(of: firstLine)
+        let secondRange = (text as NSString).range(of: secondLine)
+        var mark = Bookmark(time: 33, bookName: "朗读")
+        mark.chapterPosition = 0
+        mark.selectionLength = 3
+        mark.bookText = "第一段"
+        mark.highlightColor = .amber
+
+        var ranges: [NSRange] = []
+        var reader = pagedReader(text: text, title: title, ranges: Binding(get: { ranges }, set: { ranges = $0 }))
+        reader.highlights = [ReaderHighlightSpan(chapterIndex: 0, bookmark: mark)]
+        reader.spokenSpan = ReaderSpokenSpan(chapterIndex: 0, range: firstRange)
+        let size = CGSize(width: 390, height: 700)
+        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        let host = UIHostingController(rootView: reader.frame(width: size.width, height: size.height).ignoresSafeArea())
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        try await waitForPagination { !ranges.isEmpty }
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+
+        let initialPages = ReaderTextPage.layout(in: view, height: size.height - 32)
+        let bodyStart = title.utf16.count + 1
+        let inline = ChapterInlineMedia(text)
+        let firstChar = bodyStart + inline.displayedOffset(0)
+        let attachmentChar = bodyStart + inline.displayedOffset(3)
+        let afterImageChar = bodyStart + inline.displayedOffset(3 + image.utf16.count)
+        let secondChar = bodyStart + inline.displayedOffset(secondRange.location)
+
+        // Day mode colors spoken text red, skips inline image attachment, and keeps bookmark fill.
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: firstChar, effectiveRange: nil) as? UIColor,
+                       ReaderSpokenHighlightPalette.dayText)
+        XCTAssertNotNil(view.textStorage.attribute(.backgroundColor, at: firstChar, effectiveRange: nil))
+        XCTAssertNotNil(view.textStorage.attribute(.attachment, at: attachmentChar, effectiveRange: nil))
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: attachmentChar, effectiveRange: nil) as? UIColor,
+                       .black)
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: afterImageChar, effectiveRange: nil) as? UIColor,
+                       ReaderSpokenHighlightPalette.dayText)
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: secondChar, effectiveRange: nil) as? UIColor,
+                       .black)
+
+        // Moving spokenSpan updates attributes in place without altering pagination.
+        reader.spokenSpan = ReaderSpokenSpan(chapterIndex: 0, range: secondRange)
+        host.rootView = reader.frame(width: size.width, height: size.height).ignoresSafeArea()
+        host.view.layoutIfNeeded()
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: firstChar, effectiveRange: nil) as? UIColor,
+                       .black)
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: secondChar, effectiveRange: nil) as? UIColor,
+                       ReaderSpokenHighlightPalette.dayText)
+        let updatedPages = ReaderTextPage.layout(in: view, height: size.height - 32)
+        XCTAssertEqual(updatedPages.map(\.characterRange), initialPages.map(\.characterRange))
+
+        // Deferred render must not write a pending spokenSpan onto the stale textStorage.
+        coordinator.needsDeferredRender = true
+        coordinator.parent.spokenSpan = ReaderSpokenSpan(chapterIndex: 0, range: firstRange)
+        coordinator.updateSpokenHighlight(in: view)
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: firstChar, effectiveRange: nil) as? UIColor,
+                       .black)
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: secondChar, effectiveRange: nil) as? UIColor,
+                       ReaderSpokenHighlightPalette.dayText)
+        coordinator.needsDeferredRender = false
+
+        // Stopping speech clears spoken highlight back to base foreground color.
+        reader.spokenSpan = nil
+        host.rootView = reader.frame(width: size.width, height: size.height).ignoresSafeArea()
+        host.view.layoutIfNeeded()
+        XCTAssertEqual(view.textStorage.attribute(.foregroundColor, at: secondChar, effectiveRange: nil) as? UIColor,
+                       .black)
+
+        // Dark paper uses night accent red (#FE4D55).
+        var nightReader = pagedReader(text: text, title: title)
+        nightReader.paperColor = .black
+        nightReader.spokenSpan = ReaderSpokenSpan(chapterIndex: 0, range: secondRange)
+        let nightDoc = nightReader.pagedDocument(title: title, text: text, index: 0, viewport: size)
+        let nightPos = nightDoc.start + nightDoc.inline.displayedOffset(secondRange.location)
+        XCTAssertEqual(nightDoc.view.textStorage.attribute(.foregroundColor, at: nightPos, effectiveRange: nil) as? UIColor,
+                       ReaderSpokenHighlightPalette.nightText)
+
+        // E-Ink mode keeps black foreground and adds a solid underline.
+        let einkReader = ReaderTextView(
+            text: text, title: title, previousTitle: nil, previousText: "", isPreviousReady: false,
+            continuationTitle: nil, continuationText: "", isContinuationReady: false, isVolume: false,
+            fontSize: 24, fontPath: "", letterSpacing: 0, lineSpacing: 8, paragraphSpacing: 12,
+            paragraphIndent: "　　", paddingLeft: 18, paddingRight: 18, paddingTop: 16, paddingBottom: 16,
+            headerInset: 0, footerInset: 0, fontWeight: 0, titleMode: 0, titleSize: 4,
+            titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: false,
+            fullJustify: true, pageAnimation: 4, isEInkMode: true, clickActions: Array(repeating: 0, count: 9),
+            backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
+            renderRevision: 0, readerPosition: .constant(0), pageRanges: .constant([]),
+            currentPage: .constant(1), totalPages: .constant(1), isAutoReading: false,
+            isAutoReadPaused: false, isLoadingNextChapter: false, secondsPerScreen: 10,
+            onReachedEnd: { _ in }, onReachedStart: { _ in }, onEnteredPrevious: { _ in },
+            onEnteredContinuation: { _ in }, onDeferredRender: {}, onCancelNextLoading: {},
+            onPageChanged: {}, onTapAction: { _ in },
+            spokenSpan: ReaderSpokenSpan(chapterIndex: 0, range: secondRange)
+        )
+        let einkDoc = einkReader.pagedDocument(title: title, text: text, index: 0, viewport: size)
+        let einkPos = einkDoc.start + einkDoc.inline.displayedOffset(secondRange.location)
+        XCTAssertEqual(einkDoc.view.textStorage.attribute(.foregroundColor, at: einkPos, effectiveRange: nil) as? UIColor,
+                       .black)
+        XCTAssertEqual(einkDoc.view.textStorage.attribute(.underlineStyle, at: einkPos, effectiveRange: nil) as? Int,
+                       NSUnderlineStyle.single.rawValue)
+    }
+
     private func waitForPagination(file: StaticString = #filePath, line: UInt = #line,
                                    _ ready: () -> Bool) async throws {
         for _ in 0..<200 {
@@ -1382,6 +1495,41 @@ final class ReaderScrollGeometryTests: XCTestCase {
         XCTAssertTrue(last.endsWithComments)
         let plainLast = try XCTUnwrap(plain.blocks.last)
         XCTAssertEqual(last.height - plainLast.height, ReaderScrollChapterLayout.commentsHeight, accuracy: 0.01)
+    }
+
+    func testSpokenHighlightUpdatesInPlaceAcrossContinuousScrollLayout() throws {
+        let first = "连续滚动第一段朗读文本。"
+        let second = "连续滚动第二段朗读文本。"
+        let body = first + "\n" + second
+        let chapter = ReaderScrollChapter(id: 3, title: "第三章", content: body)
+        let firstRange = (body as NSString).range(of: first)
+        let secondRange = (body as NSString).range(of: second)
+
+        var config = configuration()
+        config.spokenSpan = ReaderSpokenSpan(chapterIndex: 3, range: firstRange)
+        let layout = ReaderScrollChapterLayout(chapter: chapter, configuration: config, width: 390)
+        let originalGlyphs = layout.blocks.map(\.glyphRange)
+        let firstPos = layout.bodyStart + layout.inline.displayedOffset(firstRange.location)
+        let secondPos = layout.bodyStart + layout.inline.displayedOffset(secondRange.location)
+
+        XCTAssertEqual(layout.storage.attribute(.foregroundColor, at: firstPos, effectiveRange: nil) as? UIColor,
+                       ReaderSpokenHighlightPalette.dayText)
+        XCTAssertEqual(layout.storage.attribute(.foregroundColor, at: secondPos, effectiveRange: nil) as? UIColor,
+                       .black)
+        XCTAssertFalse(layout.updateSpokenHighlight(configuration: config))
+
+        config.spokenSpan = ReaderSpokenSpan(chapterIndex: 3, range: secondRange)
+        XCTAssertTrue(layout.updateSpokenHighlight(configuration: config))
+        XCTAssertEqual(layout.storage.attribute(.foregroundColor, at: firstPos, effectiveRange: nil) as? UIColor,
+                       .black)
+        XCTAssertEqual(layout.storage.attribute(.foregroundColor, at: secondPos, effectiveRange: nil) as? UIColor,
+                       ReaderSpokenHighlightPalette.dayText)
+        XCTAssertEqual(layout.blocks.map(\.glyphRange), originalGlyphs)
+
+        config.spokenSpan = nil
+        XCTAssertTrue(layout.updateSpokenHighlight(configuration: config))
+        XCTAssertEqual(layout.storage.attribute(.foregroundColor, at: secondPos, effectiveRange: nil) as? UIColor,
+                       .black)
     }
 
     func testVisibleScrollBlockRefreshesAfterRetryAndEditWithTheSameID() throws {

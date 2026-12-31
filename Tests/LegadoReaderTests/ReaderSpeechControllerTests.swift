@@ -348,17 +348,23 @@ final class ReaderSpeechControllerTests: XCTestCase {
         }
         controller.speakCast(parts, from: 14)
         XCTAssertEqual(controller.speaker, "角色13")
+        XCTAssertEqual(controller.castRange, NSRange(location: 13, length: 3))
         controller.previousSegment()
         XCTAssertEqual(controller.castPosition, 0)
+        XCTAssertEqual(controller.castRange, NSRange(location: 0, length: 3))
         controller.nextSegment()
         controller.nextSegment()
         XCTAssertEqual(controller.castPosition, 45)
+        XCTAssertEqual(controller.castRange, NSRange(location: 45, length: 3))
         controller.togglePlaybackPause()
         XCTAssertTrue(controller.isPaused)
+        XCTAssertEqual(controller.castRange, NSRange(location: 45, length: 3))
         controller.togglePlaybackPause()
         XCTAssertEqual(controller.speaker, "角色45")
+        XCTAssertEqual(controller.castRange, NSRange(location: 45, length: 3))
         controller.stop()
         XCTAssertNil(controller.castPosition)
+        XCTAssertNil(controller.castRange)
         XCTAssertNil(controller.speaker)
     }
 
@@ -436,6 +442,27 @@ final class ReaderSpeechControllerTests: XCTestCase {
 
         controller.toggleHTTP(engine: engine, text: "朗读")
         XCTAssertFalse(controller.hasActivePlayback)
+    }
+
+    func testIsReadingByPageTracksActivePlaybackModeAcrossContinuationAndStop() {
+        let controller = ReaderSpeechController(httpService: .init(transport: FailingStreamTransport()))
+        defer { controller.stop() }
+        let engine = HttpTTS(name: "测试", url: "https://tts.example/audio")
+        XCTAssertFalse(controller.isReadingByPage)
+
+        controller.configure(followsSystemRate: true, speechRate: 5, readByPage: true)
+        controller.speakHTTP(engine: engine, text: "第一段\n第二段", continuesAcrossChapters: true)
+        XCTAssertTrue(controller.isReadingByPage)
+
+        // Background continuation switches to paragraph playback.
+        controller.beginContinuation()
+        XCTAssertFalse(controller.isReadingByPage)
+        controller.configure(followsSystemRate: true, speechRate: 5, readByPage: false)
+        controller.speakHTTP(engine: engine, text: "下一章第一段\n下一章第二段", continuesAcrossChapters: true)
+        XCTAssertFalse(controller.isReadingByPage)
+
+        controller.stop()
+        XCTAssertFalse(controller.isReadingByPage)
     }
 
     func testSleepTimerCanBeSetDuringActiveSpeechPausesCleanlyAndStopsAtWallClockDeadline() {

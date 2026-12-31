@@ -6,6 +6,13 @@ import LegadoCore
 struct ReaderParagraph: Identifiable, Equatable {
     let id: Int
     let text: String
+    let sourceRange: NSRange
+
+    init(id: Int, text: String, sourceRange: NSRange? = nil) {
+        self.id = id
+        self.text = text
+        self.sourceRange = sourceRange ?? NSRange(location: id, length: text.utf16.count)
+    }
 }
 
 /// Row IDs are offsets in the current source's chapter array. Volume headings
@@ -1636,9 +1643,10 @@ final class ReaderViewModel: ObservableObject {
         var position = 0
         var output: [ReaderParagraph] = []
         for line in content.components(separatedBy: .newlines) {
-            let text = media.items.isEmpty ? line : media.textForReading(body, range: NSRange(location: position, length: line.utf16.count))
+            let lineRange = NSRange(location: position, length: line.utf16.count)
+            let text = media.items.isEmpty ? line : media.textForReading(body, range: lineRange)
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                output.append(.init(id: position, text: text))
+                output.append(.init(id: position, text: text, sourceRange: lineRange))
             }
             position += line.utf16.count + 1
         }

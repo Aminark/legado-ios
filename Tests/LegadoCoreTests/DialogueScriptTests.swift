@@ -293,4 +293,29 @@ struct DialogueScriptTests {
         }
         #expect(roles("顾平说：“别动！”沈岚抬起头。", names: people) == [.named("顾平")])
     }
+
+    @Test func lineRangesPreserveExactSourceSpansAcrossImagesAndSplits() throws {
+        let image = #"<mip-img src="/map.png,{"key":"a>b"}">"#
+        let text = "林安说：“东" + image + "西。”  \n叶青答：“好。”"
+        let source = text as NSString
+        let lines = DialogueScript(text: text).lines()
+        #expect(lines.map(\.text) == ["林安说：", "“东西。”", "叶青答：", "“好。”"])
+        #expect(lines.map { source.substring(with: $0.range) } == [
+            "林安说：",
+            "“东" + image + "西。”",
+            "叶青答：",
+            "“好。”"
+        ])
+
+        let first = "“" + String(repeating: "山", count: 125) + "。"
+        let second = String(repeating: "海", count: 70) + "，" + String(repeating: "云", count: 90) + "！”"
+        let inlineImage = #"<img src="https://assets.test/🌻.jpg">"#
+        let longText = "林安说：" + first + "   " + inlineImage + "　" + second
+        let longSource = longText as NSString
+        let cue = try #require(DialogueScript(text: longText).cues.last)
+        let splitLines = DialogueScript(text: longText).lines(in: cue.range)
+        #expect(splitLines.count == 2)
+        #expect(longSource.substring(with: splitLines[0].range) == first)
+        #expect(longSource.substring(with: splitLines[1].range) == second)
+    }
 }

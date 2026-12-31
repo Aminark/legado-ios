@@ -683,6 +683,7 @@ struct ReaderView: View {
         if needsInitialPosition { readerPosition = model.requestedPosition }
         await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [])
         guard !Task.isCancelled, generation == model.chapterLoadGeneration else { return }
+        let hadExplicitTarget = pendingEPUBAnchor != nil || pendingHighlightJump != nil
         var preciseSpeechStart: Int?
         if let anchor = pendingEPUBAnchor {
             let content = model.content
@@ -724,6 +725,16 @@ struct ReaderView: View {
             configureSpeech()
             startSpeechTimers()
             startConfiguredSpeech(from: preciseSpeechStart)
+        } else if isListeningCurrentBook, speech.hasActivePlayback, !speech.awaitsContinuation,
+                  followTracker.isFollowing, !hadExplicitTarget,
+                  let targetOffset = activeSpokenSpan?.range.location ?? (speech.isReadingByPage ? followTracker.spokenOffset : nil) {
+            let spokenPosition = pageAnimation == 3
+                ? continuousPosition(targetOffset, content: model.content)
+                : min(targetOffset, max(model.content.utf16.count - 1, 0))
+            followTracker.beginSession(chapterIndex: model.currentIndex, offset: spokenPosition)
+            listeningManager.updateSpokenOffset(spokenPosition, chapterIndex: model.currentIndex, chapterTitle: model.title)
+            readerPosition = spokenPosition
+            readerJumpPosition = spokenPosition
         }
         // Keep progress writes ordered without holding up playback.
         await pending?.value
@@ -1356,6 +1367,34 @@ struct ReaderView: View {
         }
     }
 
+    private var activeSpokenSpan: ReaderSpokenSpan? {
+        let spokenChapter = listeningManager.session?.chapterIndex ?? model.currentIndex
+        let isActive = isListeningCurrentBook
+            && speech.hasActivePlayback
+            && !speech.awaitsContinuation
+            && spokenChapter == model.currentIndex
+            && model.hasLoadedCurrentChapter
+            && model.currentChapterError == nil
+            && !model.hasImageContent
+        let effectivePages = speechPageRanges.isEmpty ? readerPageRanges : speechPageRanges
+        let effectivePageIndex = speechPageRanges.isEmpty
+            ? (readerPageRanges.firstIndex { followTracker.spokenOffset < NSMaxRange($0) } ?? 0)
+            : speechPageIndex
+        return ReaderSpokenSpan.resolve(
+            isActive: isActive,
+            chapterIndex: spokenChapter,
+            content: model.content,
+            paragraphs: model.paragraphs,
+            segmentIndex: speech.currentSegmentIndex,
+            speechStartPoint: speechStartPoint,
+            castRange: speech.castRange,
+            readByPage: speech.isReadingByPage,
+            pageRanges: effectivePages,
+            pageIndex: effectivePageIndex,
+            spokenOffset: followTracker.spokenOffset
+        )
+    }
+
     @ViewBuilder private var selectionDismissArea: some View {
         if textSelection != nil {
             Color.clear.contentShape(Rectangle()).onTapGesture { textSelection = nil }
@@ -1634,6 +1673,7 @@ struct ReaderView: View {
             paperColor: palette.resolved.base.background, paperImage: palette.backgroundImage, adjacentChapterIndex: model.navigationIndex,
             chapterPreview: model.pageTurnPreview,
             highlights: visibleHighlights,
+            spokenSpan: activeSpokenSpan,
             selection: textSelection,
             onSelectionChange: updateSelection
         )
