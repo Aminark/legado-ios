@@ -399,6 +399,28 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertEqual(chapterChanges, 1)
     }
 
+    func testBrokenPhraseParagraphsMergeIntoSingleHTTPSegmentAndTrackParagraphRange() {
+        let controller = ReaderSpeechController(httpService: .init(transport: FailingStreamTransport()))
+        defer { controller.stop() }
+        let engine = HttpTTS(name: "测试", url: "https://tts.example/audio")
+        let text = "首段正常。\n张来福先问了一件事：「在黑沙口的时候，你见过殷\n玉姝吗？」\n尾段正常。"
+        controller.speakHTTP(engine: engine, text: text, startSegment: 0)
+        XCTAssertEqual(controller.currentSegmentIndex, 0)
+        XCTAssertEqual(controller.currentSegmentParagraphRange, 0..<1)
+
+        controller.nextSegment()
+        XCTAssertEqual(controller.currentSegmentIndex, 1)
+        XCTAssertEqual(controller.currentSegmentParagraphRange, 1..<3)
+
+        controller.nextSegment()
+        XCTAssertEqual(controller.currentSegmentIndex, 3)
+        XCTAssertEqual(controller.currentSegmentParagraphRange, 3..<4)
+
+        controller.previousSegment()
+        XCTAssertEqual(controller.currentSegmentIndex, 1)
+        XCTAssertEqual(controller.currentSegmentParagraphRange, 1..<3)
+    }
+
     func testChangingReadingModeWhilePausedWaitsForResumeAndHonorsStop() {
         let controller = ReaderSpeechController(httpService: .init(transport: FailingStreamTransport()))
         defer { controller.stop() }

@@ -95,4 +95,57 @@ struct ListeningFollowAndCatalogIndexTests {
         #expect(q1.map(\.id) == [s2.id])
         #expect(q2 == q1)
     }
+
+    @Test func speechSegmentMergerJoinsBrokenMidWordAndDialogueLinesWithoutMergingNormalLines() throws {
+        let broken = [
+            "张来福先问了一件事：「在黑沙口的时候，你见过殷",
+            "玉姝吗？」",
+            "他没忘了殷玉姝的嘱托，进门必须要把路走",
+            "丢。",
+            "，??",
+            "而这名看守的心智明显存在问题，我们也打算直接灭",
+            "口"
+        ].joined(separator: "\n")
+
+        let merged = try #require(SpeechSegmentMerger.merge(text: broken, byPage: false))
+        #expect(merged.units.map(\.text) == [
+            "张来福先问了一件事：「在黑沙口的时候，你见过殷玉姝吗？」",
+            "他没忘了殷玉姝的嘱托，进门必须要把路走丢。",
+            "而这名看守的心智明显存在问题，我们也打算直接灭口"
+        ])
+        #expect(merged.units.map(\.paragraphRange) == [0..<2, 2..<5, 5..<7])
+
+        // Starting explicitly at paragraph 1 acts as a merge barrier so earlier lines are not replayed.
+        let midStart = try #require(SpeechSegmentMerger.merge(text: broken, byPage: false, startParagraph: 1))
+        #expect(midStart.startUnitIndex == 1)
+        #expect(midStart.units[1].text == "玉姝吗？」")
+        #expect(midStart.units[1].paragraphRange == 1..<2)
+
+        // Plain unpunctuated labels, ASCII lines, and two-line poetry stay separate.
+        let labels = try #require(SpeechSegmentMerger.merge(text: "第一段\n\n第二段\n第三段", byPage: false, startParagraph: 2))
+        #expect(labels.units.map(\.text) == ["第一段", "第二段", "第三段"])
+        #expect(labels.startUnitIndex == 2)
+
+        let ascii = try #require(SpeechSegmentMerger.merge(text: "line1\nline2\nline3", byPage: false))
+        #expect(ascii.units.map(\.text) == ["line1", "line2", "line3"])
+
+        let poem = try #require(SpeechSegmentMerger.merge(text: "床前明月光，疑是地上霜\n举头望明月，低头思故乡", byPage: false))
+        #expect(poem.units.count == 2)
+
+        // Barrier landing on a pure-symbol line must not merge across it or produce overlapping ranges.
+        let symbolBarrierText = [
+            "他没忘了殷玉姝的嘱托，进门",
+            "必须要把路走",
+            "，??",
+            "丢。"
+        ].joined(separator: "\n")
+        let symbolBarrier = try #require(SpeechSegmentMerger.merge(text: symbolBarrierText, byPage: false, startParagraph: 2))
+        #expect(symbolBarrier.startUnitIndex == 1)
+        #expect(symbolBarrier.units.map(\.text) == ["他没忘了殷玉姝的嘱托，进门必须要把路走", "丢。"])
+        #expect(symbolBarrier.units.map(\.paragraphRange) == [0..<2, 2..<4])
+
+        let trailingBarrier = try #require(SpeechSegmentMerger.merge(text: "首段。\n，??\n***", byPage: false, startParagraph: 1))
+        #expect(trailingBarrier.startUnitIndex == 1)
+        #expect(trailingBarrier.units.map(\.paragraphRange) == [0..<1, 1..<3])
+    }
 }
