@@ -218,6 +218,7 @@ struct ReaderTextView: UIViewRepresentable {
     var adjacentChapterIndex: (Int) -> Int? = { _ in nil }
     var chapterPreview: (Int) async -> ReaderScrollChapter? = { _ in nil }
     var highlights: [ReaderHighlightSpan] = []
+    var spokenSpan: ReaderSpokenSpan?
     var selection: ReaderTextSelection?
     var onSelectionChange: (ReaderTextSelection?) -> Void = { _ in }
 
@@ -278,6 +279,7 @@ struct ReaderTextView: UIViewRepresentable {
         rendered.append(media.render(text, inline: inline, attributes: typography.bodyAttributes,
                                      width: width - CGFloat(paddingLeft + paddingRight + 8), chapter: chapterIndex))
         applyHighlights(to: rendered, chapter: chapterIndex, text: text, bodyStart: start, inline: inline)
+        applySpokenHighlight(to: rendered, chapter: chapterIndex, text: text, bodyStart: start, inline: inline)
         return (start, inline)
     }
 
@@ -466,6 +468,13 @@ struct ReaderTextView: UIViewRepresentable {
                 headingTopSpacing: startsWithHeading ? typography.titleTopSpacing : 0
             )
             view.textStorage.setAttributedString(rendered)
+            context.coordinator.appliedSpokenState = resolvedSpokenState(
+                chapter: chapterIndex,
+                text: text,
+                bodyStart: body.start,
+                renderedLimit: context.coordinator.currentBodyEnd,
+                inline: body.inline
+            )
             // Finish UITextView's offset adjustments before restoring the target.
             // Equal-height chapters may never trigger another size notification.
             if chapterChanged, effectivePageAnimation != 3 { view.layoutIfNeeded() }
@@ -486,6 +495,7 @@ struct ReaderTextView: UIViewRepresentable {
                 coordinator?.reportPageRanges(in: view)
             }
         }
+        context.coordinator.updateSpokenHighlight(in: view)
         if let jumpPosition, context.coordinator.lastJumpPosition != jumpPosition {
             context.coordinator.lastJumpPosition = jumpPosition
             context.coordinator.scroll(to: jumpPosition, in: view)
@@ -525,6 +535,7 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         var styleKey = ""
+        var appliedSpokenState: ReaderAppliedSpokenState?
         var renderedPrefixLength = 0
         var currentSectionStart = 0
         var currentBodyEnd = 0
@@ -735,6 +746,43 @@ struct ReaderTextView: UIViewRepresentable {
 
         func invalidatePaperBackdropCache() {
             cachedPaperBackdrop = nil
+        }
+
+        func updateSpokenHighlight(in view: UITextView) {
+            guard !needsDeferredRender else { return }
+            let renderedLimit = min(currentBodyEnd, view.textStorage.length)
+            let nextState = parent.resolvedSpokenState(
+                chapter: parent.chapterIndex,
+                text: parent.text,
+                bodyStart: renderedPrefixLength,
+                renderedLimit: renderedLimit,
+                inline: inline
+            )
+            guard nextState != appliedSpokenState else { return }
+            let storage = view.textStorage
+            let wasApplying = isApplyingContent
+            isApplyingContent = true
+            defer { isApplyingContent = wasApplying }
+            storage.beginEditing()
+            if let previous = appliedSpokenState {
+                parent.restoreBaseAttributesAfterSpoken(
+                    in: storage,
+                    previous: previous,
+                    chapter: parent.chapterIndex,
+                    text: parent.text,
+                    bodyStart: renderedPrefixLength,
+                    inline: inline
+                )
+            }
+            if let nextState {
+                parent.applySpokenAttributes(to: storage, state: nextState)
+            }
+            storage.endEditing()
+            appliedSpokenState = nextState
+            view.setNeedsDisplay()
+            if let facingPage, !facingPage.isHidden {
+                facingPage.setNeedsDisplay()
+            }
         }
 
         func updateAutoRead(isRunning: Bool, isPaused: Bool, secondsPerScreen: Double) {

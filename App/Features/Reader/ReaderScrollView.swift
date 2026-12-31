@@ -202,13 +202,21 @@ struct ReaderScrollView: UIViewRepresentable {
                 #endif
                 reachedEnd = false
             }
-            if styleChanged || backgroundChanged || !changedChapters.isEmpty {
+            var spokenChangedChapters = Set<Int>()
+            for (chapterID, layout) in chapterLayouts {
+                if layout.updateSpokenHighlight(configuration: config) {
+                    spokenChangedChapters.insert(chapterID)
+                }
+            }
+            if styleChanged || backgroundChanged || !changedChapters.isEmpty || !spokenChangedChapters.isEmpty {
                 for cell in view.visibleCells {
                     guard let cell = cell as? ReaderScrollCell,
                           let index = view.indexPath(for: cell)?.item, blocks.indices.contains(index) else { continue }
                     let block = blocks[index]
                     if styleChanged || backgroundChanged || changedChapters.contains(block.id.chapter) {
                         configure(cell, with: block)
+                    } else if spokenChangedChapters.contains(block.id.chapter) {
+                        cell.canvas.setNeedsDisplay()
                     }
                 }
             }
@@ -556,6 +564,7 @@ final class ReaderScrollChapterLayout {
     let left: CGFloat
     static let commentsHeight: CGFloat = 44
     private let headingSpacingDelegate = ReaderHeadingTopSpacingDelegate()
+    private var appliedSpokenState: ReaderAppliedSpokenState?
     private var fragments: [(range: NSRange, top: CGFloat, height: CGFloat)] = []
     var blocks: [ReaderScrollBlock] {
         fragments.map { .init(chapter: self, glyphRange: $0.range, top: $0.top, height: $0.height) }
@@ -580,6 +589,9 @@ final class ReaderScrollChapterLayout {
                                                       width: textWidth, chapter: chapter.id))
         if chapter.error == nil, !chapter.content.isEmpty {
             configuration.applyHighlights(to: attributed, chapter: chapter.id, text: body, bodyStart: bodyStart, inline: inline)
+            appliedSpokenState = configuration.applySpokenHighlight(
+                to: attributed, chapter: chapter.id, text: body, bodyStart: bodyStart, inline: inline
+            )
         }
         headingSpacingDelegate.topSpacing = hasHeading ? typography.titleTopSpacing : 0
         manager.delegate = headingSpacingDelegate
@@ -602,11 +614,40 @@ final class ReaderScrollChapterLayout {
             + (chapter.hasComments ? Self.commentsHeight : 0)
         fragments.append((NSRange(location: startGlyph, length: count - startGlyph), top, max(bottom - top, 1)))
     }
+
+    func updateSpokenHighlight(configuration: ReaderTextView) -> Bool {
+        guard chapter.error == nil, !chapter.content.isEmpty else { return false }
+        let nextState = configuration.resolvedSpokenState(
+            chapter: chapter.id,
+            text: chapter.content,
+            bodyStart: bodyStart,
+            renderedLimit: storage.length,
+            inline: inline
+        )
+        guard nextState != appliedSpokenState else { return false }
+        storage.beginEditing()
+        if let previous = appliedSpokenState {
+            configuration.restoreBaseAttributesAfterSpoken(
+                in: storage,
+                previous: previous,
+                chapter: chapter.id,
+                text: chapter.content,
+                bodyStart: bodyStart,
+                inline: inline
+            )
+        }
+        if let nextState {
+            configuration.applySpokenAttributes(to: storage, state: nextState)
+        }
+        storage.endEditing()
+        appliedSpokenState = nextState
+        return true
+    }
 }
 
 @MainActor
 private final class ReaderScrollCell: UICollectionViewCell {
-    private let canvas = ReaderScrollCanvas()
+    fileprivate let canvas = ReaderScrollCanvas()
     private let comments = UIButton(type: .system)
     private var onOpenComments: ((Int) -> Void)?
 

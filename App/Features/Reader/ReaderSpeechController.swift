@@ -139,6 +139,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     @Published private(set) var errorMessage: String?
     @Published private(set) var currentSegmentIndex = 0
     @Published private(set) var castPosition: Int?
+    @Published private(set) var castRange: NSRange?
+    @Published private(set) var isReadingByPage = false
     @Published private(set) var speaker: String?
     @Published private(set) var playbackNotice: String?
     @Published private(set) var sleepTimerRemainingSeconds = 0
@@ -180,7 +182,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private var streamsHTTPAudio = true
     private var voiceIdentifier = ""
     private var continuesAcrossChapters = false
-    private(set) var awaitsContinuation = false
+    @Published private(set) var awaitsContinuation = false
     private var pendingContinuation: (() -> Void)?
     private var continuationBackgroundTask = UIBackgroundTaskIdentifier.invalid
     private var notificationTokens: [NSObjectProtocol] = []
@@ -482,6 +484,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         castPrefetch?.task.cancel()
         castPrefetch = nil
         castPosition = nil
+        castRange = nil
+        isReadingByPage = false
         speaker = nil
         castParts = []
         castIndex = 0
@@ -572,6 +576,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         guard !values.isEmpty else { stop(); return nil }
         clearPlayback()
         if !audioSessionActive { activateAudioSession() }
+        isReadingByPage = readByPage
         continuesAcrossChapters = continuous
         return (values, min(max(start, 0), values.count - 1))
     }
@@ -1339,6 +1344,7 @@ extension ReaderSpeechController {
         isPaused = false
         speaker = part.line.role.label
         castPosition = part.line.offset
+        castRange = part.line.range
         currentSegmentIndex = castIndex
         playbackNotice = nil
         if case let .system(id, pitch) = part.voice {

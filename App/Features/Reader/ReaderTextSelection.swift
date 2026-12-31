@@ -16,6 +16,20 @@ struct ReaderHighlightSpan: Hashable, Sendable {
     let bookmark: Bookmark
 }
 
+struct ReaderAppliedSpokenState: Equatable {
+    let renderedRange: NSRange
+    let foregroundColor: UIColor
+    let isEInkMode: Bool
+    let underlineMode: Int
+    let usesDarkPaper: Bool
+}
+
+enum ReaderSpokenHighlightPalette {
+    // 对齐上游日间 #E53935 与夜间 #FE4D55 朗读强调色
+    static let dayText = UIColor(red: 0xE5 / 255.0, green: 0x39 / 255.0, blue: 0x35 / 255.0, alpha: 1)
+    static let nightText = UIColor(red: 0xFE / 255.0, green: 0x4D / 255.0, blue: 0x55 / 255.0, alpha: 1)
+}
+
 /// Keep the resolved source range on the rendered characters so taps use
 /// exactly the match the reader sees, even after a purification rule moved it.
 private final class ReaderRenderedHighlight: NSObject {
@@ -60,6 +74,91 @@ extension ReaderTextView {
                 attributes[.underlineColor] = tint.withAlphaComponent(0.85)
             }
             rendered.addAttributes(attributes, range: range)
+        }
+    }
+
+    func resolvedSpokenState(
+        chapter: Int,
+        text: String,
+        bodyStart: Int,
+        renderedLimit: Int,
+        inline: ChapterInlineMedia
+    ) -> ReaderAppliedSpokenState? {
+        guard let span = spokenSpan, span.chapterIndex == chapter else { return nil }
+        let sourceLength = (text as NSString).length
+        guard sourceLength > 0, span.range.location != NSNotFound,
+              span.range.location >= 0, span.range.length > 0, span.range.location < sourceLength else { return nil }
+        let clamped = NSRange(location: span.range.location, length: min(span.range.length, sourceLength - span.range.location))
+        let range = inline.renderedRange(clamped, bodyStart: bodyStart)
+        guard range.location >= bodyStart, range.length > 0, NSMaxRange(range) <= renderedLimit else { return nil }
+        return ReaderAppliedSpokenState(
+            renderedRange: range,
+            foregroundColor: foregroundColor,
+            isEInkMode: isEInkMode,
+            underlineMode: underlineMode,
+            usesDarkPaper: usesDarkPaper
+        )
+    }
+
+    func applySpokenAttributes(to rendered: NSMutableAttributedString, state: ReaderAppliedSpokenState) {
+        guard state.renderedRange.length > 0, NSMaxRange(state.renderedRange) <= rendered.length else { return }
+        let attributes: [NSAttributedString.Key: Any]
+        if state.isEInkMode {
+            let style: NSUnderlineStyle = state.underlineMode == 0 ? .single : .thick
+            attributes = [.underlineStyle: style.rawValue, .underlineColor: state.foregroundColor]
+        } else {
+            attributes = [.foregroundColor: state.usesDarkPaper ? ReaderSpokenHighlightPalette.nightText : ReaderSpokenHighlightPalette.dayText]
+        }
+        rendered.enumerateAttribute(.attachment, in: state.renderedRange, options: []) { value, subrange, _ in
+            guard value == nil else { return }
+            rendered.addAttributes(attributes, range: subrange)
+        }
+    }
+
+    @discardableResult
+    func applySpokenHighlight(
+        to rendered: NSMutableAttributedString,
+        chapter: Int,
+        text: String,
+        bodyStart: Int,
+        inline: ChapterInlineMedia
+    ) -> ReaderAppliedSpokenState? {
+        guard let state = resolvedSpokenState(
+            chapter: chapter, text: text, bodyStart: bodyStart, renderedLimit: rendered.length, inline: inline
+        ) else { return nil }
+        applySpokenAttributes(to: rendered, state: state)
+        return state
+    }
+
+    func restoreBaseAttributesAfterSpoken(
+        in rendered: NSMutableAttributedString,
+        previous: ReaderAppliedSpokenState,
+        chapter: Int,
+        text: String,
+        bodyStart: Int,
+        inline: ChapterInlineMedia
+    ) {
+        guard previous.renderedRange.location >= 0, previous.renderedRange.location < rendered.length else { return }
+        let restoreRange = NSRange(
+            location: previous.renderedRange.location,
+            length: min(previous.renderedRange.length, rendered.length - previous.renderedRange.location)
+        )
+        guard restoreRange.length > 0 else { return }
+        rendered.enumerateAttribute(.attachment, in: restoreRange, options: []) { value, subrange, _ in
+            guard value == nil else { return }
+            rendered.addAttribute(.foregroundColor, value: foregroundColor, range: subrange)
+            guard previous.isEInkMode else { return }
+            if underlineMode != 0 {
+                var underline = NSUnderlineStyle.single
+                if underlineMode == 2 { underline.insert(.patternDash) }
+                rendered.addAttributes([.underlineStyle: underline.rawValue, .underlineColor: foregroundColor], range: subrange)
+            } else {
+                rendered.removeAttribute(.underlineStyle, range: subrange)
+                rendered.removeAttribute(.underlineColor, range: subrange)
+            }
+        }
+        if previous.isEInkMode, highlights.contains(where: { $0.chapterIndex == chapter && !$0.bookmark.content.isEmpty }) {
+            applyHighlights(to: rendered, chapter: chapter, text: text, bodyStart: bodyStart, inline: inline)
         }
     }
 }

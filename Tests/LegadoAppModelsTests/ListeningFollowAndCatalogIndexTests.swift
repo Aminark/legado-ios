@@ -95,4 +95,116 @@ struct ListeningFollowAndCatalogIndexTests {
         #expect(q1.map(\.id) == [s2.id])
         #expect(q2 == q1)
     }
+
+    @Test("ReaderSpokenSpan resolves paragraph, mid-paragraph, cast, page, and inactive states")
+    @MainActor
+    func spokenSpanResolvesAcrossModesAndInlineMedia() {
+        let image = #"<img src="https://assets.test/pic.png">"#
+        let content = "　　\(image)第一段🌙海上👨‍👩‍👧日出  \n\n第二段\(image)正文内容。\n第三段结尾。"
+        let nsContent = content as NSString
+        let book = Book(bookUrl: "demo://spoken", name: "听书标红", origin: "local")
+        let chapter = BookChapter(url: "demo://spoken/1", title: "第一章", bookUrl: book.bookUrl, index: 2)
+        let model = ReaderViewModel(demoBook: book, chapters: [chapter], initialIndex: 0, content: content)
+        #expect(model.paragraphs.count == 3)
+
+        // Initial segment (index 0) trims leading image and outer whitespace.
+        let first = ReaderSpokenSpan.resolve(
+            isActive: true,
+            chapterIndex: 2,
+            content: content,
+            paragraphs: model.paragraphs,
+            segmentIndex: 0,
+            speechStartPoint: nil,
+            castRange: nil,
+            readByPage: false,
+            pageRanges: [],
+            pageIndex: 0,
+            spokenOffset: 0
+        )
+        #expect(first?.chapterIndex == 2)
+        #expect(first.map { nsContent.substring(with: $0.range) } == "第一段🌙海上👨‍👩‍👧日出")
+
+        // Mid-paragraph start aligns to composed character sequence and highlights to paragraph end.
+        let familyLoc = nsContent.range(of: "👨‍👩‍👧").location
+        let midStart = ReaderSpokenSpan.resolve(
+            isActive: true,
+            chapterIndex: 2,
+            content: content,
+            paragraphs: model.paragraphs,
+            segmentIndex: 0,
+            speechStartPoint: (segment: 0, position: familyLoc + 1),
+            castRange: nil,
+            readByPage: false,
+            pageRanges: [],
+            pageIndex: 0,
+            spokenOffset: familyLoc + 1
+        )
+        #expect(midStart.map { nsContent.substring(with: $0.range) } == "👨‍👩‍👧日出")
+
+        // Advancing to segment 1 keeps inline image inside the spoken range.
+        let second = ReaderSpokenSpan.resolve(
+            isActive: true,
+            chapterIndex: 2,
+            content: content,
+            paragraphs: model.paragraphs,
+            segmentIndex: 1,
+            speechStartPoint: (segment: 0, position: familyLoc),
+            castRange: nil,
+            readByPage: false,
+            pageRanges: [],
+            pageIndex: 0,
+            spokenOffset: model.paragraphs[1].id
+        )
+        #expect(second.map { nsContent.substring(with: $0.range) } == "第二段\(image)正文内容。")
+
+        // Multi-voice castRange takes priority over paragraph index.
+        let quoteRange = nsContent.range(of: "正文内容。")
+        let castSpan = ReaderSpokenSpan.resolve(
+            isActive: true,
+            chapterIndex: 2,
+            content: content,
+            paragraphs: model.paragraphs,
+            segmentIndex: 1,
+            speechStartPoint: nil,
+            castRange: quoteRange,
+            readByPage: false,
+            pageRanges: [],
+            pageIndex: 0,
+            spokenOffset: quoteRange.location
+        )
+        #expect(castSpan == ReaderSpokenSpan(chapterIndex: 2, range: quoteRange))
+
+        // Read-by-page uses [max(page.location, spokenOffset), pageEnd).
+        let page = NSRange(location: model.paragraphs[1].id, length: nsContent.length - model.paragraphs[1].id)
+        let pageSpan = ReaderSpokenSpan.resolve(
+            isActive: true,
+            chapterIndex: 2,
+            content: content,
+            paragraphs: model.paragraphs,
+            segmentIndex: 0,
+            speechStartPoint: nil,
+            castRange: nil,
+            readByPage: true,
+            pageRanges: [page],
+            pageIndex: 0,
+            spokenOffset: quoteRange.location
+        )
+        #expect(pageSpan.map { nsContent.substring(with: $0.range) } == "正文内容。\n第三段结尾。")
+
+        // Inactive or awaiting-continuation states always clear the highlight.
+        let stopped = ReaderSpokenSpan.resolve(
+            isActive: false,
+            chapterIndex: 2,
+            content: content,
+            paragraphs: model.paragraphs,
+            segmentIndex: 1,
+            speechStartPoint: nil,
+            castRange: quoteRange,
+            readByPage: false,
+            pageRanges: [page],
+            pageIndex: 0,
+            spokenOffset: quoteRange.location
+        )
+        #expect(stopped == nil)
+    }
 }

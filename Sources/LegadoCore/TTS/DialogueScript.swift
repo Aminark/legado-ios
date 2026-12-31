@@ -26,6 +26,16 @@ struct DialogueScript: Sendable {
         let text: String
         let role: Role
         let offset: Int
+        let length: Int
+
+        var range: NSRange { NSRange(location: offset, length: length) }
+
+        init(text: String, role: Role, offset: Int, length: Int? = nil) {
+            self.text = text
+            self.role = role
+            self.offset = offset
+            self.length = length ?? text.utf16.count
+        }
     }
 
     let text: String
@@ -104,7 +114,15 @@ struct DialogueScript: Sendable {
                 if part.contains(where: { $0.isLetter || $0.isNumber || $0.isSymbol }) {
                     let text = cut == words.endIndex && offset == overlap.location
                         ? words : part.trimmingCharacters(in: .whitespacesAndNewlines)
-                    lines.append(Line(text: text, role: role, offset: offset))
+                    var lineEnd = offset
+                    var remainingUnits = text.utf16.count
+                    while lineEnd < NSMaxRange(overlap), remainingUnits > 0 {
+                        if units[lineEnd] != Self.attachment {
+                            remainingUnits -= 1
+                        }
+                        lineEnd += 1
+                    }
+                    lines.append(Line(text: text, role: role, offset: offset, length: max(0, lineEnd - offset)))
                 }
                 guard cut != words.endIndex else { break }
                 let next = remaining[cut...].drop(while: \.isWhitespace)
