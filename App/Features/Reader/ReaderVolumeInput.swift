@@ -33,6 +33,7 @@ struct ReaderVolumeInput: UIViewRepresentable {
             super.didMoveToWindow()
             guard window != nil else { stop(); return }
             guard observation == nil, slider != nil else { return }
+            guard !ReaderAudioFocus.hasActiveSession else { return }
             let audio = AVAudioSession.sharedInstance()
             let previous = (audio.category, audio.mode, audio.categoryOptions)
             do {

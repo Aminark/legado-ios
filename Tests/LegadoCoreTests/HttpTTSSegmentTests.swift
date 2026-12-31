@@ -131,6 +131,59 @@ struct HttpTTSSegmentTests {
         #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Speaker") == "M" })
     }
 
+    @Test func concurrentRequestsForSameSegmentCoalesceAndSurviveSingleCallerCancellation() async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = DelayedCoalescingTransport(payload: Data([0x49, 0x44, 0x33, 0x01]))
+        let service = HttpTTSService(networkPolicy: .init(), transport: transport, cache: .init(directory: directory))
+        let engine = HttpTTS(id: 3102, name: "合并", url: "https://tts.example/coalesce?speed={{speakSpeed}}")
+
+        let first = Task { try await service.audio(engine: engine, text: "并发合并测试", speechRate: 15) }
+        await transport.waitUntilStarted()
+        let second = Task {
+            let stream = try await service.audioStream(engine: engine, text: "并发合并测试", speechRate: 15)
+            #expect(!stream.isIncremental)
+            return try await collect(stream)
+        }
+        while try await service.inflightWaiterCount(engine: engine, text: "并发合并测试", speechRate: 15) < 2 {
+            await Task.yield()
+        }
+        first.cancel()
+        await transport.releaseAll()
+
+        let surviving = try await second.value
+        #expect(surviving == Data([0x49, 0x44, 0x33, 0x01]))
+        #expect(await transport.requestCount == 1)
+        do {
+            _ = try await first.value
+            Issue.record("Expected cancelled caller to throw CancellationError")
+        } catch is CancellationError {
+            // Expected for the cancelled caller.
+        }
+
+        let cancelledStream = Task { try await service.audioStream(engine: engine, text: "回退并发测试", speechRate: 15) }
+        await transport.waitUntilStarted()
+        cancelledStream.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelledStream.value
+        }
+
+        let nextStream = Task {
+            let stream = try await service.audioStream(engine: engine, text: "回退并发测试", speechRate: 15)
+            #expect(!stream.isIncremental)
+            return try await collect(stream)
+        }
+        await transport.waitUntilStarted()
+        let nextAudio = Task { try await service.audio(engine: engine, text: "回退并发测试", speechRate: 15).data }
+        while try await service.inflightWaiterCount(engine: engine, text: "回退并发测试", speechRate: 15) < 2 {
+            await Task.yield()
+        }
+        await transport.releaseAll()
+
+        #expect(try await nextStream.value == Data([0x49, 0x44, 0x33, 0x01]))
+        #expect(try await nextAudio.value == Data([0x49, 0x44, 0x33, 0x01]))
+        #expect(await transport.requestCount == 3)
+    }
+
     private func collect(_ stream: HttpTTSAudioStream) async throws -> Data {
         var result = Data()
         for try await chunk in stream.chunks { result.append(chunk) }
@@ -172,5 +225,34 @@ private actor SegmentTransport: StreamingHTTPTransport {
                          for chunk in value.chunks { continuation.yield(chunk) }
                          continuation.finish(throwing: value.error)
                      })
+    }
+}
+
+private actor DelayedCoalescingTransport: HTTPTransport {
+    private let payload: Data
+    private(set) var requestCount = 0
+    private let started = AsyncStream<Void>.makeStream()
+    private var gates: [AsyncStream<Void>.Continuation] = []
+
+    init(payload: Data) { self.payload = payload }
+
+    func waitUntilStarted() async {
+        for await _ in started.stream { break }
+    }
+
+    func releaseAll() {
+        gates.forEach { $0.finish() }
+        gates.removeAll()
+    }
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        requestCount += 1
+        let gate = AsyncStream<Void>.makeStream()
+        gates.append(gate.continuation)
+        started.continuation.yield(())
+        for await _ in gate.stream { break }
+        try Task.checkCancellation()
+        return .init(data: payload, statusCode: 200, headers: ["Content-Type": "audio/mpeg"],
+                     finalURL: try #require(request.url))
     }
 }

@@ -39,7 +39,7 @@ struct ReaderView: View {
     @StateObject private var cast = ReaderCast()
 
     private var isListeningCurrentBook: Bool {
-        speech.hasActivePlayback && listeningManager.isTracking(bookURL: book.bookUrl)
+        (speech.hasActivePlayback || speech.awaitsContinuation) && listeningManager.isTracking(bookURL: book.bookUrl)
     }
     @State private var castLoad: Task<Void, Never>?
     @State private var castEdit: (offset: Int, resume: Bool, generation: Int)?
@@ -498,7 +498,7 @@ struct ReaderView: View {
         ReaderHardwareInputView(input: hardwareInput, isActive: hardwarePaging && acceptsPageInput,
                                 reversedHorizontal: model.hasImageContent && comicMode == .rightToLeft)
             .frame(width: 1, height: 1)
-        if volumePaging && acceptsPageInput && !speech.isSpeaking && !speech.isPaused && !model.hasImageContent {
+        if volumePaging && acceptsPageInput && !speech.hasActivePlayback && !speech.awaitsContinuation && !model.hasImageContent {
             ReaderVolumeInput(input: hardwareInput).frame(width: 1, height: 1)
         }
     }
@@ -514,6 +514,11 @@ struct ReaderView: View {
             installForegroundSpeechHandlers()
             if resumed.chapterIndex != model.currentIndex, model.chapters.indices.contains(resumed.chapterIndex) {
                 model.select(index: resumed.chapterIndex, position: resumed.spokenOffset)
+            } else if speech.awaitsContinuation, model.hasLoadedCurrentChapter {
+                speech.continueWhenReady {
+                    configureSpeech()
+                    startConfiguredSpeech(from: resumed.spokenOffset)
+                }
             }
             followTracker.beginSession(chapterIndex: resumed.chapterIndex, offset: resumed.spokenOffset)
         } else if !speech.hasActivePlayback {
@@ -554,7 +559,7 @@ struct ReaderView: View {
         let keepBackgroundListening = isListeningCurrentBook && !model.hasImageContent
         if keepBackgroundListening {
             listeningManager.updateSpokenOffset(
-                followTracker.spokenOffset,
+                speech.awaitsContinuation ? readerPosition : followTracker.spokenOffset,
                 chapterIndex: model.currentIndex,
                 chapterTitle: model.title
             )
@@ -562,6 +567,8 @@ struct ReaderView: View {
         } else if isListeningCurrentBook || (!speech.hasActivePlayback && listeningManager.isTracking(bookURL: book.bookUrl)) {
             stopSpeechIfNeeded()
         }
+        castLoad?.cancel()
+        castLoad = nil
         speechChapterLoad?.task.cancel()
         speechChapterLoad = nil
         model.stopBackgroundReading()
@@ -583,6 +590,7 @@ struct ReaderView: View {
             UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
         }
         if !keepBackgroundListening && !listeningManager.showsFloatingDock {
+            speech.onNearPlaybackUnitEnd = nil
             speech.onNextChapter = nil
             speech.onPreviousChapter = nil
             speech.onRemoteStop = nil
@@ -711,7 +719,7 @@ struct ReaderView: View {
             checkedCloudBook = book.id
             cloud.check(progress)
         }
-        if continuingSpeech {
+        if continuingSpeech || (speech.awaitsContinuation && listeningManager.isTracking(bookURL: book.bookUrl)) {
             speech.continueWhenReady {
                 guard generation == model.chapterLoadGeneration else { return }
                 configureSpeech()
@@ -879,6 +887,9 @@ struct ReaderView: View {
             .onChange(of: ttsChapterTimer) { chapters in
                 guard isListeningCurrentBook || pendingPageSpeechPosition != nil else { return }
                 speechChaptersRemaining = chapters
+            }
+            .onChange(of: "\(ignoreAudioFocus):\(pauseReadAloudWhilePhoneCalls):\(ttsResumeAfterInterruption):\(mediaButtonPerNext):\(ttsFollowSystem):\(ttsSpeechRate):\(streamReadAloudAudio):\(systemTTSVoice)") { _ in
+                if isListeningCurrentBook { configureSpeech() }
             }
     }
 
@@ -3761,6 +3772,11 @@ struct ReaderView: View {
                     Toggle("朗读时保持亮屏", isOn: $readAloudWakeLock)
                     Toggle("导航/提示中断后自动续播", isOn: $ttsResumeAfterInterruption)
                     Toggle("忽略音频焦点", isOn: $ignoreAudioFocus)
+                    if ignoreAudioFocus {
+                        Text("开启后可与其他应用音频混音，iOS 会将锁屏与蓝牙耳机控制交给主音频应用。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     Toggle("忽略焦点时仍在来电时暂停", isOn: $pauseReadAloudWhilePhoneCalls)
                         .disabled(!ignoreAudioFocus)
                     Toggle("媒体上一首/下一首切换章节", isOn: $mediaButtonPerNext)
@@ -4347,6 +4363,7 @@ struct ReaderView: View {
         followTracker.reset()
         if isListeningCurrentBook || !speech.hasActivePlayback {
             speech.onPlaybackUnitFinished = nil
+            speech.onNearPlaybackUnitEnd = nil
             speech.stop()
             if listeningManager.isTracking(bookURL: book.bookUrl) {
                 listeningManager.clearSession()
@@ -4448,6 +4465,16 @@ struct ReaderView: View {
             if byPage { continueSpeechToNextPage() }
             else { continueSpeechToNextChapter() }
         }
+        speech.onNearPlaybackUnitEnd = {
+            guard generation == model.chapterLoadGeneration,
+                  chapter == model.currentIndex,
+                  content == model.content,
+                  let engine = selectedHTTPEngine,
+                  !cast.profile.enabled else {
+                return
+            }
+            prefetchNextSpeechUnit(engine: engine, byPage: byPage)
+        }
         if byPage {
             // The next chapter can start before UIKit has laid out its pages.
             speechPageRanges = position == nil && !readerPageRanges.isEmpty
@@ -4483,7 +4510,6 @@ struct ReaderView: View {
                 continuesAcrossChapters: true,
                 startSegment: start
             )
-            prefetchNextChapterSpeech(engine: engine)
         } else {
             speech.speak(text, continuesAcrossChapters: true, startSegment: start)
         }
@@ -4559,22 +4585,52 @@ struct ReaderView: View {
         speakPage(at: nextPage, from: nextPosition)
     }
 
-    private func prefetchNextChapterSpeech(engine: HttpTTS) {
+    private func prefetchNextSpeechUnit(engine: HttpTTS, byPage: Bool) {
+        if byPage,
+           speechPageRanges.indices.contains(speechPageIndex),
+           let nextPage = speechPageRanges.firstIndex(where: { NSMaxRange($0) > NSMaxRange(speechPageRanges[speechPageIndex]) }),
+           NSMaxRange(speechPageRanges[nextPage]) <= model.content.utf16.count {
+            let pageText = ChapterInlineMedia(model.content)
+                .textForReading(model.content as NSString, range: speechPageRanges[nextPage])
+            if !pageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                speech.prefetchHTTP(engine: engine, texts: [pageText])
+                return
+            }
+        }
+        prefetchNextChapterSpeech(engine: engine, byPage: byPage)
+    }
+
+    private func prefetchNextChapterSpeech(engine: HttpTTS, byPage: Bool) {
+        guard speechChaptersRemaining != 1 else { return }
         let generation = model.chapterLoadGeneration
         let speechGeneration = speechStartGeneration
         let bookURL = model.book.bookUrl
         let chapterIndex = model.currentIndex
         Task {
-            guard let content = await model.nextSpeechContent(
+            guard let next = await model.nextSpeechChapter(
                 rules: model.usesReplaceRules ? replaceRules.rules : []
             ), selectedHTTPEngine?.id == engine.id,
                generation == model.chapterLoadGeneration,
                speechGeneration == speechStartGeneration,
-               bookURL == model.book.bookUrl, chapterIndex == model.currentIndex else { return }
-            let body = content as NSString
-            let prose = ChapterInlineMedia(content).textForReading(body, range: NSRange(location: 0, length: body.length))
-            guard speech.isSpeaking, !cast.profile.enabled else { return }
-            speech.prefetchHTTP(engine: engine, text: prose, limit: 1)
+               bookURL == model.book.bookUrl, chapterIndex == model.currentIndex,
+               speech.isSpeaking, !cast.profile.enabled else { return }
+            let body = next.content as NSString
+            let media = ChapterInlineMedia(next.content)
+            if byPage {
+                let ranges = readerTextConfiguration(spreadGap: readerViewport.gap).speechPageRanges(
+                    title: next.title, text: next.content, index: 0,
+                    viewport: readerViewport.size, volume: next.chapter.isVolume
+                )
+                if let firstPageText = ranges.lazy
+                    .filter({ NSMaxRange($0) <= body.length })
+                    .map({ media.textForReading(body, range: $0) })
+                    .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                    speech.prefetchHTTP(engine: engine, texts: [firstPageText])
+                }
+                return
+            }
+            let prose = media.textForReading(body, range: NSRange(location: 0, length: body.length))
+            speech.prefetchHTTPNextUnit(engine: engine, text: prose)
         }
     }
 

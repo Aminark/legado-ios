@@ -58,17 +58,19 @@ final class ListeningSessionManager: ObservableObject {
     @Published private(set) var isReaderAttached = false
     @Published private(set) var isSpeaking = false
     @Published private(set) var isPaused = false
+    @Published private(set) var awaitsContinuation = false
     @Published private(set) var speakerName: String?
     @Published private(set) var sleepRemainingSeconds = 0
     @Published var reopenRequest: ActiveSession?
 
     var showsFloatingDock: Bool {
-        session != nil && (isSpeaking || isPaused) && !isReaderAttached
+        session != nil && (isSpeaking || isPaused || awaitsContinuation) && !isReaderAttached
     }
 
     private var cancellables: Set<AnyCancellable> = []
     private var backgroundConfig: BackgroundContinuationConfig?
     private var backgroundLoadTask: Task<Void, Never>?
+    private var backgroundPrefetchTask: Task<Void, Never>?
     private let chapterCoordinator = ChapterContentCoordinator()
     private let localBookService = LocalBookService()
 
@@ -82,6 +84,12 @@ final class ListeningSessionManager: ObservableObject {
         speech.$isPaused
             .sink { [weak self] value in
                 self?.isPaused = value
+                self?.cleanupIfStopped()
+            }
+            .store(in: &cancellables)
+        speech.$awaitsContinuation
+            .sink { [weak self] value in
+                self?.awaitsContinuation = value
                 self?.cleanupIfStopped()
             }
             .store(in: &cancellables)
@@ -106,8 +114,7 @@ final class ListeningSessionManager: ObservableObject {
         spokenOffset: Int,
         engineLabel: String
     ) {
-        backgroundLoadTask?.cancel()
-        backgroundLoadTask = nil
+        cancelBackgroundTasks()
         isReaderAttached = true
         session = ActiveSession(
             book: book,
@@ -130,21 +137,23 @@ final class ListeningSessionManager: ObservableObject {
 
     func attachReader(bookURL: String) -> ActiveSession? {
         guard isTracking(bookURL: bookURL) else { return nil }
-        backgroundLoadTask?.cancel()
-        backgroundLoadTask = nil
+        cancelBackgroundTasks()
         isReaderAttached = true
         return session
     }
 
     func detachReader(config: BackgroundContinuationConfig) {
-        guard session != nil, speech.hasActivePlayback else {
+        guard let active = session, speech.hasActivePlayback || speech.awaitsContinuation else {
             isReaderAttached = false
-            if !speech.hasActivePlayback { clearSession() }
+            if !speech.hasActivePlayback && !speech.awaitsContinuation { clearSession() }
             return
         }
         isReaderAttached = false
         backgroundConfig = config
         installBackgroundHandlers()
+        if speech.awaitsContinuation {
+            startBackgroundChapterLoad(active: active, config: config, targetIndex: active.chapterIndex, skipDirection: 1)
+        }
     }
 
     func togglePause() {
@@ -152,10 +161,8 @@ final class ListeningSessionManager: ObservableObject {
     }
 
     func stopSession() {
-        backgroundLoadTask?.cancel()
-        backgroundLoadTask = nil
-        backgroundConfig = nil
         speech.onPlaybackUnitFinished = nil
+        speech.onNearPlaybackUnitEnd = nil
         speech.onNextChapter = nil
         speech.onPreviousChapter = nil
         speech.onRemoteStop = nil
@@ -170,21 +177,31 @@ final class ListeningSessionManager: ObservableObject {
     }
 
     func clearSession() {
+        cancelBackgroundTasks()
         session = nil
         isReaderAttached = false
         backgroundConfig = nil
     }
 
+    private func cancelBackgroundTasks() {
+        backgroundLoadTask?.cancel()
+        backgroundLoadTask = nil
+        backgroundPrefetchTask?.cancel()
+        backgroundPrefetchTask = nil
+    }
+
     private func cleanupIfStopped() {
-        if !speech.isSpeaking && !speech.isPaused && !speech.awaitsContinuation && !isReaderAttached {
-            session = nil
-            backgroundConfig = nil
+        if !speech.hasActivePlayback && !speech.awaitsContinuation && !isReaderAttached {
+            clearSession()
         }
     }
 
     private func installBackgroundHandlers() {
         speech.onPlaybackUnitFinished = { [weak self] in
             self?.handleBackgroundUnitFinished()
+        }
+        speech.onNearPlaybackUnitEnd = { [weak self] in
+            self?.prefetchNextBackgroundChapterIfNeeded()
         }
         speech.onNextChapter = { [weak self] in
             self?.moveBackgroundChapter(direction: 1)
@@ -197,6 +214,35 @@ final class ListeningSessionManager: ObservableObject {
         }
         speech.onSleepTimerExpired = { [weak self] in
             self?.stopSession()
+        }
+    }
+
+    private func prefetchNextBackgroundChapterIfNeeded() {
+        guard !isReaderAttached,
+              let active = session,
+              let config = backgroundConfig,
+              config.remainingChapters != 1,
+              case .http(let engine) = config.engineKind,
+              let targetIndex = nextReadableChapterIndex(from: active.chapterIndex, direction: 1, in: active.chapters) else {
+            return
+        }
+        let bookURL = active.book.bookUrl
+        let chapterIndex = active.chapterIndex
+        backgroundPrefetchTask?.cancel()
+        backgroundPrefetchTask = Task(priority: .utility) { [weak self] in
+            guard let self,
+                  let prose = await self.loadBackgroundSpeechProse(
+                      active: active, config: config, targetIndex: targetIndex
+                  ),
+                  !Task.isCancelled,
+                  !self.isReaderAttached,
+                  self.speech.isSpeaking,
+                  self.session?.book.bookUrl == bookURL,
+                  self.session?.chapterIndex == chapterIndex,
+                  !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return
+            }
+            self.speech.prefetchHTTPNextUnit(engine: engine, text: prose)
         }
     }
 
@@ -227,54 +273,51 @@ final class ListeningSessionManager: ObservableObject {
             return
         }
         let chapter = active.chapters[targetIndex]
-        let nextChapterURL = nextReadableChapterIndex(from: targetIndex, direction: 1, in: active.chapters)
-            .map { active.chapters[$0].url }
-
-        backgroundLoadTask?.cancel()
+        var updatedBook = active.book
+        updatedBook.durChapterIndex = targetIndex
+        updatedBook.durChapterTitle = chapter.title
+        updatedBook.durChapterPos = 0
+        let nextSession = ActiveSession(
+            book: updatedBook,
+            source: active.source,
+            chapters: active.chapters,
+            chapterIndex: targetIndex,
+            chapterTitle: chapter.title,
+            spokenOffset: 0,
+            engineLabel: active.engineLabel
+        )
+        session = nextSession
+        cancelBackgroundTasks()
         speech.beginContinuation()
+        startBackgroundChapterLoad(active: nextSession, config: config, targetIndex: targetIndex, skipDirection: direction)
+    }
 
+    private func startBackgroundChapterLoad(
+        active: ActiveSession,
+        config: BackgroundContinuationConfig,
+        targetIndex: Int,
+        skipDirection: Int
+    ) {
+        guard active.chapters.indices.contains(targetIndex) else {
+            stopSession()
+            return
+        }
+        let chapter = active.chapters[targetIndex]
+        cancelBackgroundTasks()
         backgroundLoadTask = Task { [weak self] in
             guard let self else { return }
-            let rawText = await self.loadChapterText(
-                book: active.book,
-                chapter: chapter,
-                source: active.source,
-                nextChapterURL: nextChapterURL
+            let prose = await self.loadBackgroundSpeechProse(
+                active: active, config: config, targetIndex: targetIndex
             )
             guard !Task.isCancelled, !self.isReaderAttached, self.speech.awaitsContinuation else { return }
-            guard let rawText, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard let prose else {
                 self.stopSession()
                 return
             }
-            let sanitized = ContentSanitizer().process(
-                book: active.book,
-                chapter: chapter,
-                content: rawText,
-                rules: config.usesReplaceRules ? config.replaceRules : [],
-                chineseConverterMode: config.chineseConverterMode
-            )
-            let prose = ChapterInlineMedia(sanitized.content).textForReading(
-                sanitized.content as NSString,
-                range: NSRange(location: 0, length: sanitized.content.utf16.count)
-            )
             guard !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                self.moveBackgroundChapter(direction: direction)
+                self.moveBackgroundChapter(direction: skipDirection)
                 return
             }
-
-            var updatedBook = active.book
-            updatedBook.durChapterIndex = targetIndex
-            updatedBook.durChapterTitle = chapter.title
-            updatedBook.durChapterPos = 0
-            self.session = ActiveSession(
-                book: updatedBook,
-                source: active.source,
-                chapters: active.chapters,
-                chapterIndex: targetIndex,
-                chapterTitle: chapter.title,
-                spokenOffset: 0,
-                engineLabel: active.engineLabel
-            )
             if let library = config.library {
                 await library.updateProgress(for: active.book, chapter: chapter, position: 0)
             }
@@ -318,6 +361,35 @@ final class ListeningSessionManager: ObservableObject {
             cursor += direction
         }
         return nil
+    }
+
+    private func loadBackgroundSpeechProse(
+        active: ActiveSession,
+        config: BackgroundContinuationConfig,
+        targetIndex: Int
+    ) async -> String? {
+        let chapter = active.chapters[targetIndex]
+        let nextChapterURL = nextReadableChapterIndex(from: targetIndex, direction: 1, in: active.chapters)
+            .map { active.chapters[$0].url }
+        guard let rawText = await loadChapterText(
+            book: active.book,
+            chapter: chapter,
+            source: active.source,
+            nextChapterURL: nextChapterURL
+        ), !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let sanitized = ContentSanitizer().process(
+            book: active.book,
+            chapter: chapter,
+            content: rawText,
+            rules: config.usesReplaceRules ? config.replaceRules : [],
+            chineseConverterMode: config.chineseConverterMode
+        )
+        return ChapterInlineMedia(sanitized.content).textForReading(
+            sanitized.content as NSString,
+            range: NSRange(location: 0, length: sanitized.content.utf16.count)
+        )
     }
 
     private func loadChapterText(

@@ -1,5 +1,6 @@
 import Combine
 import CryptoKit
+import MediaPlayer
 import UniformTypeIdentifiers
 import XCTest
 @testable import Legado
@@ -165,9 +166,10 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertEqual(retry.elapsed, 4.25)
         XCTAssertNil(retry.nextDelay(for: URLError(.badURL)))
         XCTAssertNil(retry.nextDelay(for: URLError(.cancelled)))
+        XCTAssertNil(retry.nextDelay(for: URLError(.serverCertificateUntrusted)))
         XCTAssertNil(retry.nextDelay(for: HTTPClientError.statusCode(401)))
         XCTAssertNil(retry.nextDelay(for: HTTPClientError.statusCode(429)))
-        XCTAssertEqual(retry.nextDelay(for: URLError(.networkConnectionLost)), 0.6)
+        XCTAssertEqual(retry.nextDelay(for: URLError(.secureConnectionFailed)), 0.6)
         XCTAssertEqual(retry.nextDelay(for: HTTPClientError.statusCode(503)), 1.5)
         XCTAssertEqual(retry.nextDelay(for: URLError(.timedOut)), 3.5)
         XCTAssertNil(retry.nextDelay(for: URLError(.timedOut)))
@@ -544,6 +546,184 @@ final class ReaderSpeechControllerTests: XCTestCase {
         XCTAssertEqual(expiredCount, 1)
     }
 
+    func testHTTPTTSPublishesNowPlayingImmediatelyAndHandlesRemoteCommandsDuringLoading() {
+        let controller = ReaderSpeechController(httpService: .init(transport: HangingVoiceTransport()))
+        defer { controller.stop() }
+        controller.configure(
+            followsSystemRate: true,
+            speechRate: 5,
+            readByPage: false,
+            bookName: "测试书名",
+            chapterTitle: "第一章",
+            author: "测试作者"
+        )
+        let engine = HttpTTS(name: "在线语音", url: "https://tts.example/loading")
+        controller.speakHTTP(engine: engine, text: "第一段\n第二段")
+
+        XCTAssertTrue(controller.isSpeaking)
+        XCTAssertEqual(controller.lastNowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "第一章")
+        XCTAssertEqual(controller.lastNowPlayingInfo?[MPNowPlayingInfoPropertyDefaultPlaybackRate] as? Double, 1.0)
+        XCTAssertEqual(controller.lastNowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.0)
+
+        XCTAssertEqual(controller.handleRemotePause(), .success)
+        XCTAssertTrue(controller.isPaused)
+        XCTAssertFalse(controller.isSpeaking)
+        XCTAssertEqual(controller.lastNowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0.0)
+
+        XCTAssertEqual(controller.handleRemotePlay(), .success)
+        XCTAssertTrue(controller.isSpeaking)
+        XCTAssertFalse(controller.isPaused)
+        XCTAssertEqual(controller.lastNowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.0)
+
+        XCTAssertEqual(controller.handleRemoteTogglePlayPause(), .success)
+        XCTAssertTrue(controller.isPaused)
+        XCTAssertEqual(controller.lastNowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0.0)
+
+        controller.stop()
+        XCTAssertNil(controller.lastNowPlayingInfo)
+        XCTAssertEqual(controller.handleRemoteTogglePlayPause(), .noActionableNowPlayingItem)
+    }
+
+    func testPreviewSpeechPausesPrimaryHTTPTTSWithoutReleasingPrimaryAudioFocus() {
+        let primary = ReaderSpeechController(httpService: .init(transport: HangingVoiceTransport()))
+        let preview = ReaderSpeechController(httpService: .init(transport: HangingVoiceTransport()), preview: true)
+        defer {
+            preview.stop()
+            primary.stop()
+        }
+        primary.configure(
+            followsSystemRate: true,
+            speechRate: 5,
+            readByPage: false,
+            bookName: "测试书名",
+            chapterTitle: "第二章",
+            author: "测试作者"
+        )
+        let engine = HttpTTS(name: "在线语音", url: "https://tts.example/primary")
+        primary.speakHTTP(engine: engine, text: "正文第一段")
+        XCTAssertTrue(primary.isSpeaking)
+        XCTAssertTrue(ReaderAudioFocus.hasActiveSession)
+
+        preview.speakHTTP(engine: engine, text: "试听文本")
+        XCTAssertTrue(preview.isSpeaking)
+        XCTAssertTrue(primary.isPaused)
+        XCTAssertNil(preview.lastNowPlayingInfo)
+        XCTAssertEqual(primary.lastNowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "第二章")
+
+        preview.stop()
+        XCTAssertTrue(ReaderAudioFocus.hasActiveSession)
+        XCTAssertTrue(primary.isPaused)
+        XCTAssertEqual(primary.lastNowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "第二章")
+        XCTAssertEqual(primary.lastNowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0.0)
+
+        XCTAssertEqual(primary.handleRemotePlay(), .success)
+        XCTAssertTrue(primary.isSpeaking)
+        XCTAssertEqual(primary.lastNowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.0)
+    }
+
+    func testHTTPLookaheadWindowExpandsAcrossShortLinesAndAlignmentMatchesTTSServerBaseline() async {
+        let transport = CountingVoiceTransport()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = ReaderSpeechController(httpService: .init(transport: transport, cache: .init(directory: directory)))
+        defer { controller.stop() }
+
+        controller.configure(followsSystemRate: true, speechRate: 5, readByPage: false, streamsHTTPAudio: false)
+        XCTAssertEqual(controller.effectiveHTTPSpeechRate, 15)
+        controller.configure(followsSystemRate: false, speechRate: 0, readByPage: false, streamsHTTPAudio: false)
+        XCTAssertEqual(controller.effectiveHTTPSpeechRate, 8)
+        controller.configure(followsSystemRate: false, speechRate: 5, readByPage: false, streamsHTTPAudio: false)
+        XCTAssertEqual(controller.effectiveHTTPSpeechRate, 15)
+        controller.configure(followsSystemRate: false, speechRate: 10, readByPage: false, streamsHTTPAudio: false)
+        XCTAssertEqual(controller.effectiveHTTPSpeechRate, 23)
+        controller.configure(followsSystemRate: false, speechRate: 15, readByPage: false, streamsHTTPAudio: false)
+        XCTAssertEqual(controller.effectiveHTTPSpeechRate, 30)
+
+        let shortLines = ["一", "二", "三", "四", "五", "六", "七", "八"]
+        let shortWindow = HTTPLookaheadPolicy.windowIndices(in: shortLines, after: 0)
+        XCTAssertEqual(shortWindow.indices, [1, 2, 3, 4, 5, 6])
+        XCTAssertFalse(shortWindow.reachesEnd)
+
+        let longLines = ["首段", String(repeating: "甲", count: 140), String(repeating: "乙", count: 140), "尾段"]
+        let longWindow = HTTPLookaheadPolicy.windowIndices(in: longLines, after: 0)
+        XCTAssertEqual(longWindow.indices, [1, 2])
+        XCTAssertFalse(longWindow.reachesEnd)
+        let tailWindow = HTTPLookaheadPolicy.windowIndices(in: longLines, after: 1)
+        XCTAssertEqual(tailWindow.indices, [2, 3])
+        XCTAssertTrue(tailWindow.reachesEnd)
+
+        let singlePage = HTTPLookaheadPolicy.windowIndices(in: ["整页内容"], after: 0)
+        XCTAssertEqual(singlePage.indices, [])
+        XCTAssertTrue(singlePage.reachesEnd)
+
+        let chapterPrefix = HTTPLookaheadPolicy.crossChapterPrefix(
+            in: ["第一章 风起", String(repeating: "正", count: 240), "第三段", "第四段"]
+        )
+        XCTAssertEqual(chapterPrefix.count, 2)
+
+        controller.configure(followsSystemRate: true, speechRate: 5, readByPage: false, streamsHTTPAudio: false)
+        let nearEnd = expectation(description: "Lookahead reaches end of short-dialogue chapter")
+        var nearEndCount = 0
+        controller.onNearPlaybackUnitEnd = {
+            nearEndCount += 1
+            if nearEndCount == 1 { nearEnd.fulfill() }
+        }
+        let engine = HttpTTS(name: "语音", url: "https://tts.test/line?text={{speakText}}&speed={{speakSpeed}}")
+        controller.speakHTTP(engine: engine, text: "line1\nline2\nline3\nline4", continuesAcrossChapters: true)
+        await fulfillment(of: [nearEnd], timeout: 5)
+
+        let urls = await transport.files
+        XCTAssertEqual(urls, [
+            "https://tts.test/line?text=line1&speed=15",
+            "https://tts.test/line?text=line2&speed=15",
+            "https://tts.test/line?text=line3&speed=15",
+            "https://tts.test/line?text=line4&speed=15"
+        ])
+        XCTAssertEqual(nearEndCount, 1)
+    }
+
+    func testHTTPPauseResumeRestartsLookaheadAndCrossChapterPrefetchSurvivesContinuation() async {
+        let transport = CountingVoiceTransport(failOnceSubstring: "text=line2")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = ReaderSpeechController(httpService: .init(transport: transport, cache: .init(directory: directory)))
+        defer { controller.stop() }
+        controller.configure(followsSystemRate: true, speechRate: 5, readByPage: false, streamsHTTPAudio: false)
+        let engine = HttpTTS(name: "语音", url: "https://tts.test/line?text={{speakText}}&speed={{speakSpeed}}")
+
+        let initialNearEnd = expectation(description: "Initial lookahead reaches chapter end")
+        var initialHit = false
+        controller.onNearPlaybackUnitEnd = {
+            if !initialHit { initialHit = true; initialNearEnd.fulfill() }
+        }
+        controller.speakHTTP(engine: engine, text: "line1\nline2", continuesAcrossChapters: true)
+        await fulfillment(of: [initialNearEnd], timeout: 5)
+
+        let resumedNearEnd = expectation(description: "Resume restarts lookahead and re-notifies near end")
+        var resumedHit = false
+        controller.onNearPlaybackUnitEnd = {
+            if !resumedHit { resumedHit = true; resumedNearEnd.fulfill() }
+        }
+        XCTAssertEqual(controller.handleRemotePause(), .success)
+        XCTAssertEqual(controller.handleRemotePlay(), .success)
+        await fulfillment(of: [resumedNearEnd], timeout: 5)
+
+        let nextChapterNearEnd = expectation(description: "Cross-chapter prefetch survives continuation without duplicate synthesis")
+        var nextHit = false
+        controller.onNearPlaybackUnitEnd = {
+            if !nextHit { nextHit = true; nextChapterNearEnd.fulfill() }
+        }
+        controller.prefetchHTTPNextUnit(engine: engine, text: "next1\nnext2")
+        controller.beginContinuation()
+        controller.speakHTTP(engine: engine, text: "next1\nnext2", continuesAcrossChapters: true)
+        await fulfillment(of: [nextChapterNearEnd], timeout: 5)
+
+        let allURLs = await transport.files
+        XCTAssertEqual(allURLs.filter { $0 == "https://tts.test/line?text=line2&speed=15" }.count, 2)
+        XCTAssertEqual(allURLs.filter { $0 == "https://tts.test/line?text=next1&speed=15" }.count, 1)
+        XCTAssertEqual(allURLs.filter { $0 == "https://tts.test/line?text=next2&speed=15" }.count, 1)
+    }
+
     func testOfflineSynthesizerFallsBackAcrossMirrorsHandles200And206ResumeAndReportsProgress() async throws {
         let tokenData = Data("token-content".utf8)
         let modelData = Data((0..<4096).map { UInt8($0 & 0xff) })
@@ -809,13 +989,13 @@ private actor InterruptedVoiceTransport: StreamingHTTPTransport {
     func data(for request: URLRequest) async throws -> HTTPResponse {
         guard let url = request.url else { throw URLError(.badURL) }
         files.append(url.absoluteString)
-        return .init(data: wave, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url)
+        return .init(data: Self.wave, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url)
     }
 
     func stream(for request: URLRequest) async throws -> HTTPStreamResponse {
         guard let url = request.url else { throw URLError(.badURL) }
         streamCount += 1
-        let data = wave
+        let data = Self.wave
         return .init(statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url,
                      expectedContentLength: Int64(data.count), chunks: AsyncThrowingStream {
             $0.yield(data.prefix(48))
@@ -823,26 +1003,26 @@ private actor InterruptedVoiceTransport: StreamingHTTPTransport {
         })
     }
 
-    // A half second of 8 kHz mono PCM. AVAudioPlayer consumes the actual file.
-    private var wave: Data {
-        var bytes = Data()
-        func append(_ value: Int, length: Int = 4) {
-            for offset in 0..<length { bytes.append(UInt8(truncatingIfNeeded: value >> (8 * offset))) }
+    private static let wave = OfflineSpeechSynthesizer.wave(Data(repeating: 0, count: 8000), sampleRate: 8000)
+}
+
+private actor CountingVoiceTransport: HTTPTransport {
+    private static let wave = OfflineSpeechSynthesizer.wave(Data(repeating: 0, count: 48_000), sampleRate: 8000)
+    private(set) var files: [String] = []
+    private var failOnceSubstring: String?
+
+    init(failOnceSubstring: String? = nil) {
+        self.failOnceSubstring = failOnceSubstring
+    }
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        guard let url = request.url else { throw URLError(.badURL) }
+        files.append(url.absoluteString)
+        if let target = failOnceSubstring, url.absoluteString.contains(target) {
+            failOnceSubstring = nil
+            throw URLError(.secureConnectionFailed)
         }
-        bytes.append(Data("RIFF".utf8))
-        append(8036)
-        bytes.append(Data("WAVEfmt ".utf8))
-        append(16)
-        append(1, length: 2)
-        append(1, length: 2)
-        append(8000)
-        append(16000)
-        append(2, length: 2)
-        append(16, length: 2)
-        bytes.append(Data("data".utf8))
-        append(8000)
-        bytes.append(Data(repeating: 0, count: 8000))
-        return bytes
+        return .init(data: Self.wave, statusCode: 200, headers: ["Content-Type": "audio/wav"], finalURL: url)
     }
 }
 

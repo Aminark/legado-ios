@@ -106,6 +106,7 @@ public actor HttpTTSService {
     private let networkPolicy: SourceNetworkPolicy
     private let transport: any HTTPTransport
     private let cache: HttpTTSAudioCache
+    private var inflight: [String: (id: UUID, task: Task<HttpTTSAudio, Error>, waiters: Set<UUID>)] = [:]
 
     public init(
         urlBuilder: LegadoURLBuilder = .init(),
@@ -122,7 +123,7 @@ public actor HttpTTSService {
     private static let timeout: TimeInterval = 30
     private static let maximumSegmentBytes = 32 * 1_024 * 1_024
 
-    private struct Segment: Encodable {
+    private struct Segment: Encodable, Sendable {
         let engine: HttpTTS
         let text: String
         let speechRate: Int
@@ -164,8 +165,7 @@ public actor HttpTTSService {
             try await RuleExecutionWorker.run {
                 var context = URLTemplateContext(key: segment.text, variables: segment.variables, source: source)
                 context.cancellation = cancellation
-                context.cancellation = cancellation
-        context.requestTimeout = Self.timeout
+                context.requestTimeout = Self.timeout
                 context.maximumResponseBytes = Self.maximumSegmentBytes
                 let headers = try BookSourceHeaderResolver().resolve(
                     source, cancellation: cancellation, requestTimeout: Self.timeout, maximumResponseBytes: Self.maximumSegmentBytes,
@@ -183,12 +183,61 @@ public actor HttpTTSService {
 
     public func audio(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") async throws -> HttpTTSAudio {
         let segment = try Segment(engine: engine, text: text, speechRate: speechRate, voice: voice)
-        let key = try segment.cacheKey()
-        if let data = await cache.data(for: key) {
-            try Task.checkCancellation()
-            return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
+        return try await coalescedLoad(segment: segment, key: try segment.cacheKey())
+    }
+
+    func inflightWaiterCount(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") throws -> Int {
+        inflight[try Segment(engine: engine, text: text, speechRate: speechRate, voice: voice).cacheKey()]?.waiters.count ?? 0
+    }
+
+    private func coalescedLoad(
+        segment: Segment,
+        key: String,
+        prepared: PreparedRequest? = nil
+    ) async throws -> HttpTTSAudio {
+        try Task.checkCancellation()
+        let waiter = UUID()
+        let entryID: UUID
+        let task: Task<HttpTTSAudio, Error>
+        if var existing = inflight[key] {
+            existing.waiters.insert(waiter)
+            inflight[key] = existing
+            entryID = existing.id
+            task = existing.task
+        } else {
+            let id = UUID()
+            let created = Task {
+                defer { if self.inflight[key]?.id == id { self.inflight[key] = nil } }
+                if let data = await self.cache.data(for: key) {
+                    try Task.checkCancellation()
+                    return HttpTTSAudio(data: data, contentType: segment.engine.contentType, finalURL: self.cacheURL(engine: segment.engine))
+                }
+                let request = if let prepared { prepared } else { try await self.prepare(segment) }
+                return try await self.load(segment, request: request, key: key)
+            }
+            inflight[key] = (id, created, [waiter])
+            entryID = id
+            task = created
         }
-        return try await load(segment, request: try await prepare(segment), key: key)
+        return try await withTaskCancellationHandler {
+            defer { removeWaiter(waiter, for: key, id: entryID, cancelIfEmpty: false) }
+            let value = try await task.value
+            try Task.checkCancellation()
+            return value
+        } onCancel: {
+            Task { await self.removeWaiter(waiter, for: key, id: entryID, cancelIfEmpty: true) }
+        }
+    }
+
+    private func removeWaiter(_ waiter: UUID, for key: String, id: UUID, cancelIfEmpty: Bool) {
+        guard var entry = inflight[key], entry.id == id else { return }
+        entry.waiters.remove(waiter)
+        if entry.waiters.isEmpty {
+            inflight[key] = nil
+            if cancelIfEmpty { entry.task.cancel() }
+        } else {
+            inflight[key] = entry
+        }
     }
 
     private func load(_ segment: Segment, request: PreparedRequest, key: String) async throws -> HttpTTSAudio {
@@ -223,16 +272,29 @@ public actor HttpTTSService {
     public func audioStream(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") async throws -> HttpTTSAudioStream {
         let segment = try Segment(engine: engine, text: text, speechRate: speechRate, voice: voice)
         let cacheKey = try segment.cacheKey()
+        if inflight[cacheKey] != nil {
+            let value = try await coalescedLoad(segment: segment, key: cacheKey)
+            return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
+        }
         if let data = await cache.data(for: cacheKey) {
             try Task.checkCancellation()
             return Self.bufferedStream(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
         }
-        let request = try await prepare(segment)
         let requiresLogin = engine.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        guard !requiresLogin, let streamingTransport = transport as? any StreamingHTTPTransport,
+        guard inflight[cacheKey] == nil, !requiresLogin,
+              let streamingTransport = transport as? any StreamingHTTPTransport else {
+            let value = try await coalescedLoad(segment: segment, key: cacheKey)
+            return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
+        }
+        let request = try await prepare(segment)
+        if let data = await cache.data(for: cacheKey) {
+            try Task.checkCancellation()
+            return Self.bufferedStream(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
+        }
+        guard inflight[cacheKey] == nil,
               request.url.scheme?.lowercased() != "data", !request.useWebView,
               request.bodyJavaScript == nil, request.responseType == nil, request.proxy == nil else {
-            let value = try await load(segment, request: request, key: cacheKey)
+            let value = try await coalescedLoad(segment: segment, key: cacheKey, prepared: request)
             return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
         }
         let response = try await networkPolicy.executeStream(

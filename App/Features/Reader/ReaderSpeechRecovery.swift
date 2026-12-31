@@ -32,7 +32,7 @@ struct SpeechRecovery {
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             return [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
-                    .dnsLookupFailed, .notConnectedToInternet]
+                    .dnsLookupFailed, .notConnectedToInternet, .secureConnectionFailed]
                 .contains(URLError.Code(rawValue: ns.code))
         }
         if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError,
