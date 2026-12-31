@@ -42,6 +42,56 @@ struct SpeechInterruptionTests {
         #expect(coordinator.phase == .pausedByUser)
     }
 
+    @Test func ignoresAudioFocusStillRecoversWhenSystemSuspendsPlayer() {
+        var coordinator = SpeechInterruptionCoordinator()
+        coordinator.didStartPlaying()
+
+        // Mixable overlap where player keeps running stays untouched.
+        #expect(coordinator.handleInterruptionBegan(
+            ignoresAudioFocus: true,
+            pausesForPhoneCalls: false,
+            systemSuspendedPlayback: false
+        ) == .none)
+        #expect(coordinator.phase == .playing)
+
+        // Exclusive iOS interruption forcibly suspends playback; must sync pause and auto-resume on end.
+        #expect(coordinator.handleInterruptionBegan(
+            ignoresAudioFocus: true,
+            pausesForPhoneCalls: false,
+            systemSuspendedPlayback: true
+        ) == .pause)
+        #expect(coordinator.phase == .pausedByInterruption)
+        #expect(coordinator.handleInterruptionEnded(
+            shouldResume: false,
+            ignoresAudioFocus: true,
+            pausesForPhoneCalls: false,
+            resumeTransientWithoutHint: false
+        ) == .resume)
+        #expect(coordinator.phase == .playing)
+    }
+
+    @Test func ignoresAudioFocusWithPhoneCallPauseDoesNotAutoResumeWithoutHint() {
+        var coordinator = SpeechInterruptionCoordinator()
+        coordinator.didStartPlaying()
+
+        #expect(coordinator.handleInterruptionBegan(
+            ignoresAudioFocus: true,
+            pausesForPhoneCalls: true,
+            systemSuspendedPlayback: true
+        ) == .pause)
+        #expect(coordinator.phase == .pausedByInterruption)
+        #expect(coordinator.pendingAutoResume == true)
+
+        #expect(coordinator.handleInterruptionEnded(
+            shouldResume: false,
+            ignoresAudioFocus: true,
+            pausesForPhoneCalls: true,
+            resumeTransientWithoutHint: false
+        ) == .none)
+        #expect(coordinator.phase == .pausedByUser)
+        #expect(coordinator.pendingAutoResume == false)
+    }
+
     @Test func resolvesRelocatedLocalBookAfterContainerUUIDChange() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("legado-relocate-\(UUID().uuidString)", isDirectory: true)

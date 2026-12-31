@@ -6,13 +6,27 @@ import UniformTypeIdentifiers
 
 private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.legado.tts.stream-loader")
+    private let stateLock = NSLock()
     private let contentType: String?
     private let expectedLength: Int64
     private var data = Data()
     private var pending: [AVAssetResourceLoadingRequest] = []
-    private var finished = false
+    private var populatedInfoRequests: Set<ObjectIdentifier> = []
+    private var finishedFlag = false
     private var failure: Error?
     private var consumeTask: Task<Void, Never>?
+
+    var isFinished: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return finishedFlag
+    }
+
+    private func markFinished() {
+        stateLock.lock()
+        finishedFlag = true
+        stateLock.unlock()
+    }
 
     init(stream: HttpTTSAudioStream, onFailure: @escaping @Sendable (Error) -> Void) {
         contentType = stream.contentType
@@ -28,7 +42,7 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
                     }
                 }
                 self?.queue.async { [weak self] in
-                    self?.finished = true
+                    self?.markFinished()
                     self?.processPendingRequests()
                 }
             } catch {
@@ -36,7 +50,7 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
                 onFailure(error)
                 self?.queue.async { [weak self] in
                     self?.failure = error
-                    self?.finished = true
+                    self?.markFinished()
                     self?.processPendingRequests()
                 }
             }
@@ -48,9 +62,9 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
     func cancel() {
         consumeTask?.cancel()
         queue.async { [weak self] in
-            guard let self, !finished else { return }
+            guard let self, !isFinished else { return }
             failure = CancellationError()
-            finished = true
+            markFinished()
             processPendingRequests()
         }
     }
@@ -72,22 +86,30 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
         _ resourceLoader: AVAssetResourceLoader,
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {
+        populatedInfoRequests.remove(ObjectIdentifier(loadingRequest))
         pending.removeAll { $0 === loadingRequest }
     }
 
     private func processPendingRequests() {
+        let done = isFinished
         pending.removeAll { request in
-            if let info = request.contentInformationRequest {
+            let requestID = ObjectIdentifier(request)
+            if let info = request.contentInformationRequest, populatedInfoRequests.insert(requestID).inserted {
                 info.contentType = contentType.flatMap { UTType(mimeType: $0)?.identifier }
                 info.contentLength = expectedLength
                 info.isByteRangeAccessSupported = false
             }
             if let failure {
+                populatedInfoRequests.remove(requestID)
                 request.finishLoading(with: failure)
                 return true
             }
             guard let dataRequest = request.dataRequest else {
-                if finished { request.finishLoading(); return true }
+                if request.contentInformationRequest != nil || done {
+                    populatedInfoRequests.remove(requestID)
+                    request.finishLoading()
+                    return true
+                }
                 return false
             }
             let offset = max(Int(dataRequest.currentOffset), Int(dataRequest.requestedOffset))
@@ -98,7 +120,8 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
                 if end > offset { dataRequest.respond(with: data.subdata(in: offset..<end)) }
             }
             let deliveredEnd = max(Int(dataRequest.currentOffset), Int(dataRequest.requestedOffset))
-            if (!dataRequest.requestsAllDataToEndOfResource && deliveredEnd >= requestedEnd) || finished {
+            if (!dataRequest.requestsAllDataToEndOfResource && deliveredEnd >= requestedEnd) || done {
+                populatedInfoRequests.remove(requestID)
                 request.finishLoading()
                 return true
             }
@@ -138,6 +161,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     @Published private(set) var isPaused = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var currentSegmentIndex = 0
+    @Published private(set) var currentSegmentParagraphRange: Range<Int>?
     @Published private(set) var castPosition: Int?
     @Published private(set) var speaker: String?
     @Published private(set) var playbackNotice: String?
@@ -153,6 +177,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private var castRequest: Task<Void, Never>?
     private var recovery = SpeechRecovery()
     private var stallWatch: Task<Void, Never>?
+    private var bufferedWatch: Task<Void, Never>?
+    private var interruptionResumeTask: Task<Void, Never>?
+    private var segmentParagraphRanges: [Range<Int>] = []
     var hasActivePlayback: Bool { isSpeaking || isPaused }
     private var synthesizer: AVSpeechSynthesizer?
     private var audioSessionActive = false
@@ -214,6 +241,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         sleepExpiryTimer?.cancel()
         sleepTickTask?.cancel()
         stallWatch?.cancel()
+        bufferedWatch?.cancel()
+        interruptionResumeTask?.cancel()
         httpLookahead?.task.cancel()
         castRequest?.cancel()
         castPrefetch?.task.cancel()
@@ -473,6 +502,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private func clearPlayback() {
         awaitsContinuation = false
         pendingContinuation = nil
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = nil
+        segmentParagraphRanges = []
+        currentSegmentParagraphRange = nil
         if currentUtterance != nil || synthesizer?.isSpeaking == true || synthesizer?.isPaused == true {
             currentUtterance = nil
             synthesizer?.stopSpeaking(at: .immediate)
@@ -568,17 +601,27 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     private func preparePlayback(_ text: String, continuous: Bool, start: Int) -> ([String], Int)? {
         errorMessage = nil
-        let values = segments(for: text)
-        guard !values.isEmpty else { stop(); return nil }
+        guard let merged = SpeechSegmentMerger.merge(text: text, byPage: readByPage, startParagraph: start) else {
+            stop()
+            return nil
+        }
         clearPlayback()
-        if !audioSessionActive { activateAudioSession() }
+        if !audioSessionActive { _ = activateAudioSession() }
         continuesAcrossChapters = continuous
-        return (values, min(max(start, 0), values.count - 1))
+        segmentParagraphRanges = merged.units.map(\.paragraphRange)
+        return (merged.units.map(\.text), merged.startUnitIndex)
+    }
+
+    private func updateActiveSegmentIndex(for unitIndex: Int) {
+        let range = segmentParagraphRanges.indices.contains(unitIndex)
+            ? segmentParagraphRanges[unitIndex] : (unitIndex..<(unitIndex + 1))
+        currentSegmentParagraphRange = range
+        currentSegmentIndex = range.lowerBound
     }
 
     func prefetchHTTP(engine: HttpTTS, text: String, limit: Int = 10) {
-        let values = Array(segments(for: text).prefix(max(limit, 0)))
-        prefetchHTTP(engine: engine, texts: values)
+        let units = SpeechSegmentMerger.merge(text: text, byPage: readByPage)?.units.map(\.text) ?? []
+        prefetchHTTP(engine: engine, texts: Array(units.prefix(max(limit, 0))))
     }
 
     func togglePlaybackPause() {
@@ -591,24 +634,36 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         }
     }
 
-    private func segments(for text: String) -> [String] {
-        let values = readByPage ? [text] : text.components(separatedBy: .newlines)
-        return values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    @discardableResult
+    private func applyAudioSessionCategory() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .spokenAudio, options: ignoresAudioFocus ? [.mixWithOthers] : [])
+            try session.setActive(true)
+            return true
+        } catch {
+            return false
+        }
     }
 
-    private func activateAudioSession() {
+    @discardableResult
+    private func activateAudioSession() -> Bool {
         ReaderAudioFocus.claim(self)
         if notificationTokens.isEmpty {
             observeAudioSession()
         }
         if !preview && remoteCommandTargets.isEmpty { installRemoteCommands() }
         audioSessionActive = true
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: ignoresAudioFocus ? [.mixWithOthers] : [])
-        try? session.setActive(true)
+        return applyAudioSessionCategory()
     }
 
     private func pausePlayback() {
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = nil
+        bufferedWatch?.cancel()
+        bufferedWatch = nil
+        stallWatch?.cancel()
+        stallWatch = nil
         if let audioPlayer {
             audioPlayer.pause()
         } else if let streamPlayer {
@@ -637,9 +692,15 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         updateNowPlaying()
     }
 
-    private func resumePlayback() {
+    private func resumePlayback(fromInterruption: Bool = false, retryAttempt: Int = 0) {
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = nil
         if enforceSleepTimerIfExpired() { return }
-        activateAudioSession()
+        let sessionReady = activateAudioSession()
+        if fromInterruption && !sessionReady {
+            scheduleInterruptionResumeRetry(attempt: retryAttempt)
+            return
+        }
         if awaitsContinuation {
             beginContinuationBackgroundTask()
             isPaused = false
@@ -652,14 +713,20 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             return
         } else if let audioPlayer {
             guard audioPlayer.play() else {
+                if fromInterruption {
+                    scheduleInterruptionResumeRetry(attempt: retryAttempt)
+                    return
+                }
                 errorMessage = "无法恢复朗读播放"
                 stop()
                 return
             }
             isSpeaking = true
+            startBufferedPlaybackWatch(for: audioPlayer)
         } else if let streamPlayer {
             streamPlayer.play()
             isSpeaking = true
+            startStreamStallWatch(for: streamPlayer)
         } else if currentUtterance != nil, let synthesizer, synthesizer.isPaused {
             synthesizer.continueSpeaking()
             isSpeaking = true
@@ -684,6 +751,23 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         updateNowPlaying()
     }
 
+    private func scheduleInterruptionResumeRetry(attempt: Int) {
+        let delays: [UInt64] = [350_000_000, 1_000_000_000]
+        guard attempt < delays.count else {
+            interruptionCoordinator.didPauseByUser()
+            isPaused = true
+            isSpeaking = false
+            updateNowPlaying()
+            return
+        }
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: delays[attempt]) } catch { return }
+            guard let self, self.audioSessionActive, self.isPaused, !self.isSpeaking, !Task.isCancelled else { return }
+            self.resumePlayback(fromInterruption: true, retryAttempt: attempt + 1)
+        }
+    }
+
     private func observeAudioSession() {
         let center = NotificationCenter.default
         notificationTokens.append(center.addObserver(
@@ -703,6 +787,42 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             Task { @MainActor in self?.handleRouteChange(reason: reason) }
         })
+        notificationTokens.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleMediaServicesReset() }
+        })
+    }
+
+    private func handleMediaServicesReset() {
+        synthesizer = nil
+        currentUtterance = nil
+        castPrefetch?.task.cancel()
+        castPrefetch = nil
+        synthesisPrefetch?.task.cancel()
+        synthesisPrefetch = nil
+        httpLookahead?.task.cancel()
+        httpLookahead = nil
+        guard audioSessionActive else { return }
+        let wasSpeaking = isSpeaking && !isPaused
+        let httpElapsed = audioPlayer?.currentTime ?? streamPlayer?.currentTime().seconds ?? 0
+        castRequest?.cancel()
+        castRequest = nil
+        stopCurrentSynthesisPlayback()
+        stopCurrentHTTPPlayback(keepProgress: true)
+        guard wasSpeaking else { return }
+        _ = applyAudioSessionCategory()
+        if !castParts.isEmpty {
+            playCastPart()
+        } else if httpEngine != nil {
+            playCurrentHTTPSegment(initialResumeAt: httpElapsed)
+        } else if synthesisEngine != nil {
+            playCurrentSynthesisSegment()
+        } else if !systemSegments.isEmpty {
+            playCurrentSystemSegment()
+        }
     }
 
     private func handleAudioInterruption(type raw: UInt?, options rawOptions: UInt) {
@@ -710,9 +830,13 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
+            let suspended = isSpeaking || awaitsContinuation
+                || audioPlayer != nil || streamPlayer != nil || currentUtterance != nil
+                || httpTask != nil || synthesisTask != nil || castRequest != nil
             let action = interruptionCoordinator.handleInterruptionBegan(
                 ignoresAudioFocus: ignoresAudioFocus,
-                pausesForPhoneCalls: pausesForPhoneCalls
+                pausesForPhoneCalls: pausesForPhoneCalls,
+                systemSuspendedPlayback: suspended
             )
             if action == .pause { pausePlayback() }
         case .ended:
@@ -723,7 +847,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 pausesForPhoneCalls: pausesForPhoneCalls,
                 resumeTransientWithoutHint: resumeTransientInterruptions
             )
-            if action == .resume { resumePlayback() }
+            if action == .resume { resumePlayback(fromInterruption: true) }
         @unknown default:
             break
         }
@@ -792,7 +916,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             finishNaturally()
             return
         }
-        currentSegmentIndex = systemSegmentIndex
+        updateActiveSegmentIndex(for: systemSegmentIndex)
         speakLocally(systemSegments[systemSegmentIndex], voice: voiceIdentifier, pitch: 100)
     }
 
@@ -870,6 +994,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func stopCurrentSynthesisPlayback() {
+        bufferedWatch?.cancel()
+        bufferedWatch = nil
         audioPlayer?.stop()
         audioPlayer = nil
         synthesisTask?.cancel()
@@ -879,6 +1005,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private func stopCurrentHTTPPlayback(keepProgress: Bool = false) {
         stallWatch?.cancel()
         stallWatch = nil
+        bufferedWatch?.cancel()
+        bufferedWatch = nil
         if !keepProgress {
             recovery = .init()
             playbackNotice = nil
@@ -920,7 +1048,13 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             info[MPMediaItemPropertyPlaybackDuration] = player.duration
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentTime
         } else {
-            let total = max(castParts.count, synthesisSegments.count, httpSegments.count, systemSegments.count)
+            let total = max(
+                castParts.count,
+                segmentParagraphRanges.last?.upperBound ?? 0,
+                synthesisSegments.count,
+                httpSegments.count,
+                systemSegments.count
+            )
             let current = currentSegmentIndex
             if total > 0 {
                 info[MPMediaItemPropertyPlaybackDuration] = Double(total)
@@ -942,7 +1076,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         interruptionCoordinator.didStartPlaying()
         isSpeaking = true
         isPaused = false
-        currentSegmentIndex = index
+        updateActiveSegmentIndex(for: index)
         beginContinuationBackgroundTask()
 
         let prepared = synthesisPrefetch?.index == index ? synthesisPrefetch?.task : nil
@@ -986,7 +1120,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         }
     }
 
-    private func playCurrentHTTPSegment() {
+    private func playCurrentHTTPSegment(initialResumeAt: TimeInterval = 0) {
         guard let engine = httpEngine, httpSegments.indices.contains(httpSegmentIndex) else {
             stop()
             return
@@ -995,7 +1129,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         interruptionCoordinator.didStartPlaying()
         isSpeaking = true
         isPaused = false
-        currentSegmentIndex = httpSegmentIndex
+        updateActiveSegmentIndex(for: httpSegmentIndex)
         beginContinuationBackgroundTask()
         let rate = speechRate + 5
         let prepared = httpLookahead?.index == httpSegmentIndex ? httpLookahead?.task : nil
@@ -1005,7 +1139,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             httpLookahead?.task.cancel()
             httpLookahead = nil
         }
-        let useStream = prepared == nil && streamsHTTPAudio && recovery.attempts == 0
+        let resumeOffset = max(initialResumeAt.isFinite ? initialResumeAt : 0, recovery.elapsed)
+        let useStream = prepared == nil && streamsHTTPAudio && recovery.attempts == 0 && resumeOffset <= 0
         httpTask?.cancel()
         httpTask = Task { [weak self] in
             guard let self else { return }
@@ -1034,7 +1169,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                     }
                     try Task.checkCancellation()
                     guard !self.enforceSleepTimerIfExpired() else { return }
-                    try playBufferedAudio(audio.data, resumeAt: recovery.elapsed)
+                    try playBufferedAudio(audio.data, resumeAt: resumeOffset)
                 }
                 playbackNotice = nil
                 let next = httpSegmentIndex + 1
@@ -1076,6 +1211,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func playBufferedAudio(_ data: Data, resumeAt: TimeInterval = 0) throws {
+        bufferedWatch?.cancel()
+        bufferedWatch = nil
         let player = try AVAudioPlayer(data: data)
         player.delegate = self
         player.prepareToPlay()
@@ -1084,7 +1221,41 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         }
         audioPlayer = player
         isSpeaking = player.play()
-        if isSpeaking { endContinuationBackgroundTask() }
+        if isSpeaking {
+            endContinuationBackgroundTask()
+            startBufferedPlaybackWatch(for: player)
+        }
+    }
+
+    private func startBufferedPlaybackWatch(for player: AVAudioPlayer) {
+        bufferedWatch?.cancel()
+        bufferedWatch = Task { [weak self, weak player] in
+            var idleTicks = 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 900_000_000) } catch { return }
+                guard let self, let player, self.audioPlayer === player else { return }
+                guard self.isSpeaking, !self.isPaused, self.interruptionCoordinator.phase == .playing,
+                      !player.isPlaying else {
+                    idleTicks = 0
+                    continue
+                }
+                idleTicks += 1
+                guard idleTicks >= 2 else { continue }
+                // Recover from silent CoreAudio drops (e.g. Bluetooth multipoint or ignored exclusive focus)
+                // instead of stranding playback in a false speaking state.
+                if self.applyAudioSessionCategory() && player.play() {
+                    idleTicks = 0
+                    continue
+                }
+                _ = self.interruptionCoordinator.handleInterruptionBegan(
+                    ignoresAudioFocus: self.ignoresAudioFocus,
+                    pausesForPhoneCalls: self.pausesForPhoneCalls,
+                    systemSuspendedPlayback: true
+                )
+                self.pausePlayback()
+                return
+            }
+        }
     }
 
     private func playIncrementalHTTPStream(_ stream: HttpTTSAudioStream) {
@@ -1119,12 +1290,30 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         ) { [weak self, weak item] _ in
             Task { @MainActor in self?.incrementalPlayerDidFail(item) }
         })
+        streamNotificationTokens.append(center.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self, weak player] _ in
+            Task { @MainActor in
+                guard let self, let player, self.streamPlayer === player,
+                      self.isSpeaking, !self.isPaused, self.streamLoader?.isFinished == true else { return }
+                _ = self.applyAudioSessionCategory()
+                player.play()
+            }
+        })
         streamStatusObservation = item.observe(\.status, options: [.initial, .new]) { @Sendable [weak self] item, _ in
             guard item.status == .failed else { return }
             Task { @MainActor in self?.incrementalPlayerDidFail(item) }
         }
         player.play()
         isSpeaking = true
+        startStreamStallWatch(for: player)
+        endContinuationBackgroundTask()
+    }
+
+    private func startStreamStallWatch(for player: AVPlayer) {
+        stallWatch?.cancel()
         stallWatch = Task { [weak self, weak player] in
             var previous: Double = -1
             var idle = 0
@@ -1135,13 +1324,17 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 if isPaused || (now.isFinite && now > previous + 0.01) { idle = 0 }
                 else { idle += 1 }
                 if now.isFinite { previous = now }
+                if (idle == 2 || idle == 6), !isPaused, isSpeaking,
+                   player.timeControlStatus != .playing, streamLoader?.isFinished == true {
+                    _ = applyAudioSessionCategory()
+                    player.play()
+                }
                 if idle >= 15 {
                     retryHTTP(URLError(.timedOut))
                     return
                 }
             }
         }
-        endContinuationBackgroundTask()
     }
 
     private func incrementalPlayerDidFail(_ item: AVPlayerItem?) {
@@ -1174,6 +1367,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         guard audioPlayer === player else { return }
+        bufferedWatch?.cancel()
+        bufferedWatch = nil
         audioPlayer = nil
         guard !enforceSleepTimerIfExpired() else { return }
         if !castParts.isEmpty {
@@ -1254,6 +1449,8 @@ extension ReaderSpeechController {
     }
 
     private func moveCast(to index: Int) {
+        bufferedWatch?.cancel()
+        bufferedWatch = nil
         currentUtterance = nil
         synthesizer?.stopSpeaking(at: .immediate)
         audioPlayer?.stop()
@@ -1360,6 +1557,7 @@ extension ReaderSpeechController {
                 audioPlayer = player
                 guard player.play() else { throw CocoaError(.fileReadCorruptFile) }
                 endContinuationBackgroundTask()
+                startBufferedPlaybackWatch(for: player)
                 updateNowPlaying()
                 prepareFollowingPart()
             } catch {

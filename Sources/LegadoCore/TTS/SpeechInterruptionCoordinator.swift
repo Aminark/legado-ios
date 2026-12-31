@@ -27,41 +27,40 @@ public struct SpeechInterruptionCoordinator: Sendable, Equatable {
     }
 
     public private(set) var phase: Phase = .idle
-    public private(set) var pendingAutoResume = false
+    public var pendingAutoResume: Bool { phase == .pausedByInterruption }
 
     public init() {}
 
     public mutating func didStartPlaying() {
         phase = .playing
-        pendingAutoResume = false
     }
 
     public mutating func didPauseByUser() {
-        pendingAutoResume = false
         if phase != .idle {
             phase = .pausedByUser
         }
     }
 
     public mutating func didResumeByUser() {
-        pendingAutoResume = false
         phase = .playing
     }
 
     public mutating func didStop() {
         phase = .idle
-        pendingAutoResume = false
     }
 
-    public mutating func handleInterruptionBegan(ignoresAudioFocus: Bool, pausesForPhoneCalls: Bool) -> Action {
-        if ignoresAudioFocus && !pausesForPhoneCalls {
+    public mutating func handleInterruptionBegan(
+        ignoresAudioFocus: Bool,
+        pausesForPhoneCalls: Bool,
+        systemSuspendedPlayback: Bool = false
+    ) -> Action {
+        if ignoresAudioFocus && !pausesForPhoneCalls && !systemSuspendedPlayback {
             return .none
         }
         guard phase == .playing else {
             return .none
         }
         phase = .pausedByInterruption
-        pendingAutoResume = true
         return .pause
     }
 
@@ -71,16 +70,11 @@ public struct SpeechInterruptionCoordinator: Sendable, Equatable {
         pausesForPhoneCalls: Bool,
         resumeTransientWithoutHint: Bool = false
     ) -> Action {
-        if ignoresAudioFocus && !pausesForPhoneCalls {
-            return .none
-        }
         guard phase == .pausedByInterruption else {
-            pendingAutoResume = false
             return .none
         }
-        let allowResume = pendingAutoResume && (shouldResume || resumeTransientWithoutHint)
-        pendingAutoResume = false
-        if allowResume {
+        let forceResumeIgnoredFocus = ignoresAudioFocus && !pausesForPhoneCalls
+        if shouldResume || resumeTransientWithoutHint || forceResumeIgnoredFocus {
             phase = .playing
             return .resume
         }
@@ -89,7 +83,6 @@ public struct SpeechInterruptionCoordinator: Sendable, Equatable {
     }
 
     public mutating func handleRouteDisconnected() -> Action {
-        pendingAutoResume = false
         guard phase == .playing || phase == .pausedByInterruption else {
             return .none
         }
